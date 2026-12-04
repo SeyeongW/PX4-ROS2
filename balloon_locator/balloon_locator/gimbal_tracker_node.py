@@ -17,30 +17,38 @@ from std_msgs.msg import Bool, Float32
 from vision_msgs.msg import Detection2DArray
 
 
+# ── 파라미터 기본값 ─────────────────────────────────────────────────────
+# 여기 값을 고치면 노드 기본값이 바뀐다. launch/YAML(config/balloon_locator.yaml)에 같은 이름이 있으면 그 값이 우선한다.
+PARAMS = {
+    'image_width': 1920.0,
+    'image_height': 1080.0,
+    'kp_yaw': 60.0,                    # 정규화 오차(-1..1) 1.0일 때 속도 명령
+    'kp_pitch': 60.0,
+    'yaw_sign': 1.0,                   # 풍선이 오른쪽일 때 + 속도가 오른쪽으로 도는지 실기 확인
+    'pitch_sign': -1.0,                # 풍선이 아래일 때 + 속도가 아래로 도는지 실기 확인
+    'deadband': 0.03,
+    'max_rate': 60.0,
+    'lost_timeout_sec': 0.5,
+    'zoom_gain': 1.0,                  # 줌이 클수록 속도를 줄임: rate / zoom^zoom_gain
+
+    # Sky Search -> Lock-On 파라미터 (실기체 SIYI A8 mini 탐색용)
+    'enable_search': False,
+    'lock_confirm_frames': 3,
+    'search_resume_timeout_sec': 2.0,
+    'search_yaw_rate': 18.0,
+    'search_pitch_rate': 8.0,
+    'search_period_sec': 11.0,
+    'search_yaw_limit_deg': 40.0,
+    'search_pitch_min_deg': 5.0,
+    'search_pitch_max_deg': 45.0,
+}
+
+
 class GimbalTrackerNode(Node):
     def __init__(self):
         super().__init__('gimbal_tracker_node')
-        self.declare_parameter('image_width', 1920.0)
-        self.declare_parameter('image_height', 1080.0)
-        self.declare_parameter('kp_yaw', 60.0)         # 정규화 오차(-1..1) 1.0일 때 속도 명령
-        self.declare_parameter('kp_pitch', 60.0)
-        self.declare_parameter('yaw_sign', 1.0)        # 풍선이 오른쪽일 때 + 속도가 오른쪽으로 도는지 실기 확인
-        self.declare_parameter('pitch_sign', -1.0)     # 풍선이 아래일 때 + 속도가 아래로 도는지 실기 확인
-        self.declare_parameter('deadband', 0.03)
-        self.declare_parameter('max_rate', 60.0)
-        self.declare_parameter('lost_timeout_sec', 0.5)
-        self.declare_parameter('zoom_gain', 1.0)       # 줌이 클수록 속도를 줄임: rate / zoom^zoom_gain
-
-        # Sky Search -> Lock-On 파라미터 (실기체 SIYI A8 mini 탐색용)
-        self.declare_parameter('enable_search', False)
-        self.declare_parameter('lock_confirm_frames', 3)
-        self.declare_parameter('search_resume_timeout_sec', 2.0)
-        self.declare_parameter('search_yaw_rate', 18.0)
-        self.declare_parameter('search_pitch_rate', 8.0)
-        self.declare_parameter('search_period_sec', 11.0)
-        self.declare_parameter('search_yaw_limit_deg', 40.0)
-        self.declare_parameter('search_pitch_min_deg', 5.0)
-        self.declare_parameter('search_pitch_max_deg', 45.0)
+        for name, value in PARAMS.items():
+            self.declare_parameter(name, value)
 
         self.zoom = 1.0
         self.last_det = None

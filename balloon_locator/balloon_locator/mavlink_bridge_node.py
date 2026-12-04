@@ -31,27 +31,34 @@ from .geo import ned_to_global
 M = mavutil.mavlink
 
 
+# ── 파라미터 기본값 ─────────────────────────────────────────────────────
+# 여기 값을 고치면 노드 기본값이 바뀐다. launch/YAML(config/balloon_locator.yaml)에 같은 이름이 있으면 그 값이 우선한다.
+PARAMS = {
+    'topic': '/balloon/position_ned',
+    'status_topic': '/balloon/status',
+    'launch_approval_topic': '/balloon/launch_approved',
+    'require_launch_approval': False,
+    'expect_frame_id': 'local_ned',
+    'min_samples': 30,
+    'max_sigma_m': 2.0,
+    'max_age_sec': 1.0,                                   # 위치/상태가 이보다 오래되면 송신 중지
+    'cam_lat_deg': float('nan'),                          # 카메라 회전중심 위도 (현장 실측 필수)
+    'cam_lon_deg': float('nan'),                          # 카메라 회전중심 경도 (현장 실측 필수)
+    'cam_height_above_home_m': float('nan'),              # 카메라 회전중심 높이 - 드론 이륙지점 지면 높이
+    'declination_deg': 0.0,                               # base_heading_deg를 자북으로 쟀으면 편각(동+, 한국 약 -8.5)
+    'device': '/dev/ttyUSB0',                             # PC 쪽 SiK 모뎀 (또는 udpout:...)
+    'baud': 57600,
+    'rate_hz': 10.0,                                      # 6-DOF UKF 발행 주기(10 Hz)와 동기화
+    'target_system': 1,
+    'target_component': 191,                              # 온보드 컴퓨터 (tailsitter_onboard)
+}
+
+
 class MavlinkBridgeNode(Node):
     def __init__(self):
         super().__init__('mavlink_bridge_node')
-        d = self.declare_parameter
-        d('topic', '/balloon/position_ned')
-        d('status_topic', '/balloon/status')
-        d('launch_approval_topic', '/balloon/launch_approved')
-        d('require_launch_approval', False)
-        d('expect_frame_id', 'local_ned')
-        d('min_samples', 30)
-        d('max_sigma_m', 2.0)
-        d('max_age_sec', 1.0)                         # 위치/상태가 이보다 오래되면 송신 중지
-        d('cam_lat_deg', float('nan'))                # 카메라 회전중심 위도 (현장 실측 필수)
-        d('cam_lon_deg', float('nan'))                # 카메라 회전중심 경도 (현장 실측 필수)
-        d('cam_height_above_home_m', float('nan'))    # 카메라 회전중심 높이 - 드론 이륙지점 지면 높이
-        d('declination_deg', 0.0)                     # base_heading_deg를 자북으로 쟀으면 편각(동+, 한국 약 -8.5)
-        d('device', '/dev/ttyUSB0')                   # PC 쪽 SiK 모뎀 (또는 udpout:...)
-        d('baud', 57600)
-        d('rate_hz', 10.0)                            # 6-DOF UKF 발행 주기(10 Hz)와 동기화
-        d('target_system', 1)
-        d('target_component', 191)                    # 온보드 컴퓨터 (tailsitter_onboard)
+        for name, value in PARAMS.items():
+            self.declare_parameter(name, value)
 
         p = lambda n: self.get_parameter(n).value
         self.cam = (p('cam_lat_deg'), p('cam_lon_deg'), p('cam_height_above_home_m'))

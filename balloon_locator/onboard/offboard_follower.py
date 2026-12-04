@@ -23,20 +23,36 @@ from common import (
 )
 
 
+# ── 파라미터 ───────────────────────────────────────────────────────────
+# 여기 값을 고치면 기본값이 바뀐다. 실행 옵션(--이름)으로 주면 그 값이 우선한다.
+URL = 'udpin:0.0.0.0:14601'
+BAUD = 921600
+GROUND_SYS = 250
+RATE = 20.0
+TIMEOUT = 1.0
+LOST = 5.0
+MAX_DIST = 150.0
+MIN_ALT = 5.0
+MAX_ALT = 60.0
+MAX_JUMP = 10.0
+CONFIRM = 10
+ALT_OFFSET = 0.0
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--url', default='udpin:0.0.0.0:14601')
-    ap.add_argument('--baud', type=int, default=921600)
-    ap.add_argument('--ground-sys', type=int, default=250)
-    ap.add_argument('--rate', type=float, default=20.0)
-    ap.add_argument('--timeout', type=float, default=1.0)
-    ap.add_argument('--lost', type=float, default=5.0)
-    ap.add_argument('--max-dist', type=float, default=150.0)
-    ap.add_argument('--min-alt', type=float, default=5.0)
-    ap.add_argument('--max-alt', type=float, default=60.0)
-    ap.add_argument('--max-jump', type=float, default=10.0)
-    ap.add_argument('--confirm', type=int, default=10)
-    ap.add_argument('--alt-offset', type=float, default=0.0)
+    ap.add_argument('--url', default=URL)
+    ap.add_argument('--baud', type=int, default=BAUD)
+    ap.add_argument('--ground-sys', type=int, default=GROUND_SYS)
+    ap.add_argument('--rate', type=float, default=RATE)
+    ap.add_argument('--timeout', type=float, default=TIMEOUT)
+    ap.add_argument('--lost', type=float, default=LOST)
+    ap.add_argument('--max-dist', type=float, default=MAX_DIST)
+    ap.add_argument('--min-alt', type=float, default=MIN_ALT)
+    ap.add_argument('--max-alt', type=float, default=MAX_ALT)
+    ap.add_argument('--max-jump', type=float, default=MAX_JUMP)
+    ap.add_argument('--confirm', type=int, default=CONFIRM)
+    ap.add_argument('--alt-offset', type=float, default=ALT_OFFSET)
     a = ap.parse_args()
 
     mav = mavutil.mavlink_connection(a.url, baud=a.baud, source_system=1, source_component=191)

@@ -18,14 +18,22 @@ from std_srvs.srv import Trigger
 from . import siyi_protocol as sp
 
 
+# ── 파라미터 기본값 ─────────────────────────────────────────────────────
+# 여기 값을 고치면 노드 기본값이 바뀐다. launch/YAML(config/balloon_locator.yaml)에 같은 이름이 있으면 그 값이 우선한다.
+PARAMS = {
+    'ip': '192.168.144.25',
+    'port': 37260,
+    'poll_hz': 20.0,
+    'cmd_timeout_sec': 0.3,       # 이 시간 동안 속도 명령이 없으면 정지
+    'attitude_latency_sec': 0.0,  # 보고값이 실제보다 늦다면 보정
+}
+
+
 class SiyiGimbalNode(Node):
     def __init__(self):
         super().__init__('siyi_gimbal_node')
-        self.declare_parameter('ip', '192.168.144.25')
-        self.declare_parameter('port', 37260)
-        self.declare_parameter('poll_hz', 20.0)
-        self.declare_parameter('cmd_timeout_sec', 0.3)   # 이 시간 동안 속도 명령이 없으면 정지
-        self.declare_parameter('attitude_latency_sec', 0.0)  # 보고값이 실제보다 늦다면 보정
+        for name, value in PARAMS.items():
+            self.declare_parameter(name, value)
 
         self.addr = (self.get_parameter('ip').value, int(self.get_parameter('port').value))
         self.latency = float(self.get_parameter('attitude_latency_sec').value)

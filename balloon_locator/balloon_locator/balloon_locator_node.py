@@ -31,22 +31,60 @@ from .geometry import (calibrated_intrinsics, focal_px, gimbal_to_azel,
 from .static_estimator import StaticTargetEstimator
 
 
+# ── 파라미터 기본값 ─────────────────────────────────────────────────────
+# 여기 값을 고치면 노드 기본값이 바뀐다. launch/YAML(config/balloon_locator.yaml)에 같은 이름이 있으면 그 값이 우선한다.
+PARAMS = {
+    'image_width': 1920.0,
+    'image_height': 1080.0,
+    'hfov_deg_at_1x': 80.0,
+    'balloon_diameter_m': .30,
+    'base_heading_deg': 0.0,
+    'yaw_sign': 1.0,
+    'yaw_zero_deg': 0.0,
+    'pitch_sign': 1.0,
+    'pitch_zero_deg': 0.0,
+    'roll_sign': 1.0,
+    'roll_zero_deg': 0.0,
+    'gimbal_rotation_order': 'zxy',
+    'offset_ned': [0.,0.,0.],
+    'pixel_sigma_px': 1.0,
+    'diameter_rel_sigma': .05,
+    'focal_rel_sigma': .01,
+    'diameter_bias_sigma_px': .25,
+    'angle_sigma_deg': .2,
+    'extrinsic_translation_std_m': .02,
+    'camera_time_std_s': .001,
+    'max_range_m': 300.0,
+    'min_diameter_px': 8.0,
+    'max_attitude_gap_sec': .3,
+    'forget': 1.0,
+    'min_gate_samples': 5,
+    'position_topic': '/balloon/position_ned',
+    'frame_id': 'local_ned',
+    'pose_source': 'gimbal',
+    'fixed_frame': 'world',
+    'camera_info_topic': '/camera/camera_info',
+    'max_measurement_age_sec': .8,
+    'min_samples': 3,
+    'max_sigma_m': .5,
+    'center_tolerance_deg': 1.0,
+    'calibration_valid': False,
+    'require_camera_info': True,
+}
+
+# pose_source='tf'일 때만 선언되는 카메라 장착 TF 파라미터
+CAMERA_MOUNT_PARAMS = {
+    'camera_mount_parent': '',
+    'camera_mount_child': '',
+    'camera_mount_xyz': [0., 0., 0.],
+    'camera_mount_rpy': [0., 0., 0.],
+}
+
+
 class BalloonLocatorNode(Node):
     def __init__(self):
         super().__init__('balloon_locator_node')
-        defaults = dict(image_width=1920.0,image_height=1080.0,hfov_deg_at_1x=80.0,
-            balloon_diameter_m=.30,base_heading_deg=0.0,yaw_sign=1.0,yaw_zero_deg=0.0,
-            pitch_sign=1.0,pitch_zero_deg=0.0,roll_sign=1.0,roll_zero_deg=0.0,
-            gimbal_rotation_order='zxy',offset_ned=[0.,0.,0.],pixel_sigma_px=1.0,
-            diameter_rel_sigma=.05,focal_rel_sigma=.01,diameter_bias_sigma_px=.25,
-            angle_sigma_deg=.2,extrinsic_translation_std_m=.02,
-            camera_time_std_s=.001,max_range_m=300.0,min_diameter_px=8.0,
-            max_attitude_gap_sec=.3,forget=1.0,min_gate_samples=5,position_topic='/balloon/position_ned',
-            frame_id='local_ned',pose_source='gimbal',fixed_frame='world',
-            camera_info_topic='/camera/camera_info',max_measurement_age_sec=.8,
-            min_samples=3,max_sigma_m=.5,center_tolerance_deg=1.0,calibration_valid=False,
-            require_camera_info=True)
-        for name,value in defaults.items():self.declare_parameter(name,value)
+        for name,value in PARAMS.items():self.declare_parameter(name,value)
         self.pose_source=self.value('pose_source')
         if self.pose_source not in ('gimbal','tf'):raise ValueError('pose_source must be gimbal or tf')
         positive=('image_width','image_height','balloon_diameter_m','pixel_sigma_px',
@@ -81,10 +119,7 @@ class BalloonLocatorNode(Node):
 
     def _inject_camera_mount_tf(self):
         if not self.tf:return
-        self.declare_parameter('camera_mount_parent','')
-        self.declare_parameter('camera_mount_child','')
-        self.declare_parameter('camera_mount_xyz',[0.,0.,0.])
-        self.declare_parameter('camera_mount_rpy',[0.,0.,0.])
+        for name,value in CAMERA_MOUNT_PARAMS.items():self.declare_parameter(name,value)
         parent=self.get_parameter('camera_mount_parent').value
         child=self.get_parameter('camera_mount_child').value
         if not parent or not child:return

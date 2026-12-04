@@ -31,33 +31,60 @@ from common import (
 from guidance import BearingPN, quat_to_rot
 
 
+# ── 파라미터 ───────────────────────────────────────────────────────────
+# 여기 값을 고치면 기본값이 바뀐다. 실행 옵션(--이름)으로 주면 그 값이 우선한다.
+URL = 'udpin:0.0.0.0:14601'
+BAUD = 921600
+GROUND_SYS = 250
+UDP_PORT = 15760
+RATE = 60.0
+TIMEOUT = 1.0
+LOST = 5.0
+MAX_DIST = 150.0
+MIN_ALT = 5.0
+MAX_ALT = 60.0
+MAX_JUMP = 10.0
+CONFIRM = 10
+ALT_OFFSET = 0.0
+LOCK_DIST = 5.0
+OVERSHOOT_DIST = 3.0
+COAST_TIMEOUT = 1.0          # 비전 끊김 시 마지막 방향으로 유지하는 시간 [s]
+PN_GAIN = 4.0
+PN_AMAX = 15.0
+PN_FORWARD_ACC = 5.0
+FX = 400.0
+FY = 400.0
+TAKEOFF_ALT = 5.0            # 최소 이륙 고도 [m]. 이 고도 도달 후 OFFBOARD 진입, 표적 고도는 비행 중 상승
+LOG = ''                     # 비행 로그 파일 경로 (비어있으면 stdout만)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--url', default='udpin:0.0.0.0:14601')
-    ap.add_argument('--baud', type=int, default=921600)
-    ap.add_argument('--ground-sys', type=int, default=250)
-    ap.add_argument('--udp-port', type=int, default=15760)
-    ap.add_argument('--rate', type=float, default=60.0)
-    ap.add_argument('--timeout', type=float, default=1.0)
-    ap.add_argument('--lost', type=float, default=5.0)
-    ap.add_argument('--max-dist', type=float, default=150.0)
-    ap.add_argument('--min-alt', type=float, default=5.0)
-    ap.add_argument('--max-alt', type=float, default=60.0)
-    ap.add_argument('--max-jump', type=float, default=10.0)
-    ap.add_argument('--confirm', type=int, default=10)
-    ap.add_argument('--alt-offset', type=float, default=0.0)
-    ap.add_argument('--lock-dist', type=float, default=5.0)
-    ap.add_argument('--overshoot-dist', type=float, default=3.0)
-    ap.add_argument('--coast-timeout', type=float, default=1.0,
+    ap.add_argument('--url', default=URL)
+    ap.add_argument('--baud', type=int, default=BAUD)
+    ap.add_argument('--ground-sys', type=int, default=GROUND_SYS)
+    ap.add_argument('--udp-port', type=int, default=UDP_PORT)
+    ap.add_argument('--rate', type=float, default=RATE)
+    ap.add_argument('--timeout', type=float, default=TIMEOUT)
+    ap.add_argument('--lost', type=float, default=LOST)
+    ap.add_argument('--max-dist', type=float, default=MAX_DIST)
+    ap.add_argument('--min-alt', type=float, default=MIN_ALT)
+    ap.add_argument('--max-alt', type=float, default=MAX_ALT)
+    ap.add_argument('--max-jump', type=float, default=MAX_JUMP)
+    ap.add_argument('--confirm', type=int, default=CONFIRM)
+    ap.add_argument('--alt-offset', type=float, default=ALT_OFFSET)
+    ap.add_argument('--lock-dist', type=float, default=LOCK_DIST)
+    ap.add_argument('--overshoot-dist', type=float, default=OVERSHOOT_DIST)
+    ap.add_argument('--coast-timeout', type=float, default=COAST_TIMEOUT,
                     help='비전 끊김 시 마지막 방향으로 유지하는 시간 [s]')
-    ap.add_argument('--pn-gain', type=float, default=4.0)
-    ap.add_argument('--pn-amax', type=float, default=15.0)
-    ap.add_argument('--pn-forward-acc', type=float, default=5.0)
-    ap.add_argument('--fx', type=float, default=400.0)
-    ap.add_argument('--fy', type=float, default=400.0)
-    ap.add_argument('--takeoff-alt', type=float, default=5.0,
+    ap.add_argument('--pn-gain', type=float, default=PN_GAIN)
+    ap.add_argument('--pn-amax', type=float, default=PN_AMAX)
+    ap.add_argument('--pn-forward-acc', type=float, default=PN_FORWARD_ACC)
+    ap.add_argument('--fx', type=float, default=FX)
+    ap.add_argument('--fy', type=float, default=FY)
+    ap.add_argument('--takeoff-alt', type=float, default=TAKEOFF_ALT,
                     help='최소 이륙 고도 [m]. 이 고도 도달 후 OFFBOARD 진입, 표적 고도는 비행 중 상승')
-    ap.add_argument('--log', default='', help='비행 로그 파일 경로 (비어있으면 stdout만)')
+    ap.add_argument('--log', default=LOG, help='비행 로그 파일 경로 (비어있으면 stdout만)')
     a = ap.parse_args()
 
     logf = open(a.log, 'w') if a.log else None

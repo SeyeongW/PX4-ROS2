@@ -45,6 +45,24 @@ import numpy as np
 from balloon_detector import Detection, detect_balloons, parse_hsv_ranges
 
 
+# ── 파라미터 ───────────────────────────────────────────────────────────
+# 여기 값을 고치면 기본값이 바뀐다. 실행 옵션(--이름)으로 주면 그 값이 우선한다.
+DEVICE = '/dev/video0'
+WIDTH = 640
+HEIGHT = 480
+FPS = 30
+HOST = '127.0.0.1'
+PORT = 15760
+HSV_RANGES = [0, 120, 70, 10, 255, 255, 170, 120, 70, 180, 255, 255]  # HSV 범위, 6개씩 [lo_H lo_S lo_V hi_H hi_S hi_V ...]. 독스트링 색상표 참고.
+MIN_RADIUS = 10.0                                                     # 최소 반지름 [px] — 잡음 제거
+MAX_RADIUS = 400.0                                                    # 최대 반지름 [px] — 오검출 제거
+MIN_CIRCULARITY = 0.6                                                 # 원형도 하한 [0-1]
+MIN_FILL = 0.55                                                       # 채움비 하한 [0-1]
+HEF_PATH = str(Path.home() / 'balloon.hef')                           # Hailo-8 YOLO 모델(.hef, NMS 포함) 경로. 기본 검출기 (기본값: ~/balloon.hef)
+CONF = 0.3                                                            # YOLO 신뢰도 하한 [0-1]
+CLASSES = None                                                        # YOLO에서 풍선으로 볼 클래스 ID (기본: 전부)
+
+
 # Camera Module 3(imx708) 전체 화각 센서 모드. 이 모드로 고정해야 출력 해상도별 fx가 정해진다.
 # 640x360 출력이면 fx = fy ≈ 470 px (4.74 mm / 1.4 um / 2304*2 * 640, 데이터시트 기준 근사).
 PICAM_SENSOR_SIZE = (2304, 1296)
@@ -236,37 +254,37 @@ def main():
     ap = argparse.ArgumentParser(
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__)
-    ap.add_argument('--device', default='/dev/video0')
+    ap.add_argument('--device', default=DEVICE)
     ap.add_argument('--picamera2', action='store_true',
                     help='Pi CSI 카메라(Camera Module 3 등)를 Picamera2로 읽음. --device 무시. '
                          '640x360 권장 (interceptor --fx 470 --fy 470)')
-    ap.add_argument('--width',  type=int, default=640)
-    ap.add_argument('--height', type=int, default=480)
-    ap.add_argument('--fps',    type=int, default=30)
-    ap.add_argument('--host',   default='127.0.0.1')
-    ap.add_argument('--port',   type=int, default=15760)
+    ap.add_argument('--width',  type=int, default=WIDTH)
+    ap.add_argument('--height', type=int, default=HEIGHT)
+    ap.add_argument('--fps',    type=int, default=FPS)
+    ap.add_argument('--host',   default=HOST)
+    ap.add_argument('--port',   type=int, default=PORT)
 
     # 빨강 풍선 기본값 (0-10 + 170-180)
     ap.add_argument(
         '--hsv-ranges', type=int, nargs='+',
-        default=[0, 120, 70, 10, 255, 255, 170, 120, 70, 180, 255, 255],
+        default=HSV_RANGES,
         metavar='INT',
         help='HSV 범위, 6개씩 [lo_H lo_S lo_V hi_H hi_S hi_V ...]. 독스트링 색상표 참고.')
 
-    ap.add_argument('--min-radius',      type=float, default=10.0,
+    ap.add_argument('--min-radius',      type=float, default=MIN_RADIUS,
                     help='최소 반지름 [px] — 잡음 제거')
-    ap.add_argument('--max-radius',      type=float, default=400.0,
+    ap.add_argument('--max-radius',      type=float, default=MAX_RADIUS,
                     help='최대 반지름 [px] — 오검출 제거')
-    ap.add_argument('--min-circularity', type=float, default=0.6,
+    ap.add_argument('--min-circularity', type=float, default=MIN_CIRCULARITY,
                     help='원형도 하한 [0-1]')
-    ap.add_argument('--min-fill',        type=float, default=0.55,
+    ap.add_argument('--min-fill',        type=float, default=MIN_FILL,
                     help='채움비 하한 [0-1]')
-    ap.add_argument('--hef', default=str(Path.home() / 'balloon.hef'),
+    ap.add_argument('--hef', default=HEF_PATH,
                     help='Hailo-8 YOLO 모델(.hef, NMS 포함) 경로. 기본 검출기 (기본값: ~/balloon.hef)')
     ap.add_argument('--hsv', action='store_true',
                     help='YOLO 대신 HSV 색 검출 사용 (--hsv-ranges, --min-circularity, --min-fill 적용)')
-    ap.add_argument('--conf', type=float, default=0.3, help='YOLO 신뢰도 하한 [0-1]')
-    ap.add_argument('--classes', type=int, nargs='+', default=None, metavar='ID',
+    ap.add_argument('--conf', type=float, default=CONF, help='YOLO 신뢰도 하한 [0-1]')
+    ap.add_argument('--classes', type=int, nargs='+', default=CLASSES, metavar='ID',
                     help='YOLO에서 풍선으로 볼 클래스 ID (기본: 전부)')
     ap.add_argument('--display', action='store_true',
                     help='디버그 창 (헤드리스 환경에서는 끌 것)')

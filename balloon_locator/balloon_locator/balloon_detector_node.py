@@ -9,19 +9,27 @@ from .balloon_detector import detect_balloons, parse_hsv_ranges
 from .ros_utils import image_to_bgr
 
 
+# ── 파라미터 기본값 ─────────────────────────────────────────────────────
+# 여기 값을 고치면 노드 기본값이 바뀐다. launch/YAML(config/balloon_locator.yaml)에 같은 이름이 있으면 그 값이 우선한다.
+PARAMS = {
+    'image_topic': '/camera/image_raw',
+    'detections_topic': '/balloon/detections',
+    # 기본값: 빨강 풍선 (색상이 0/180에서 갈라지므로 범위 2개). 풍선 색에 맞게 바꿀 것.
+    'hsv_ranges': [0, 120, 70, 10, 255, 255, 170, 120, 70, 180, 255, 255],
+    'min_diameter_px': 6.0,
+    'max_diameter_px': 1000.0,
+    'min_circularity': 0.6,
+    'min_fill': 0.55,
+    'process_scale': 0.5,                                                   # 4K 같은 큰 영상은 줄여서 처리
+    'max_detections': 3,
+}
+
+
 class BalloonDetectorNode(Node):
     def __init__(self):
         super().__init__('balloon_detector_node')
-        self.declare_parameter('image_topic', '/camera/image_raw')
-        self.declare_parameter('detections_topic', '/balloon/detections')
-        # 기본값: 빨강 풍선 (색상이 0/180에서 갈라지므로 범위 2개). 풍선 색에 맞게 바꿀 것.
-        self.declare_parameter('hsv_ranges', [0, 120, 70, 10, 255, 255, 170, 120, 70, 180, 255, 255])
-        self.declare_parameter('min_diameter_px', 6.0)
-        self.declare_parameter('max_diameter_px', 1000.0)
-        self.declare_parameter('min_circularity', 0.6)
-        self.declare_parameter('min_fill', 0.55)
-        self.declare_parameter('process_scale', 0.5)   # 4K 같은 큰 영상은 줄여서 처리
-        self.declare_parameter('max_detections', 3)
+        for name, value in PARAMS.items():
+            self.declare_parameter(name, value)
 
         self.ranges = parse_hsv_ranges(self.get_parameter('hsv_ranges').value)
         self.pub = self.create_publisher(Detection2DArray, str(self.get_parameter('detections_topic').value), 10)

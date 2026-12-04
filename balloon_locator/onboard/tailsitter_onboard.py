@@ -37,6 +37,32 @@ from common import (
 from guidance import quat_to_rot
 
 
+# ── 파라미터 ───────────────────────────────────────────────────────────
+# 여기 값을 고치면 기본값이 바뀐다. 실행 옵션(--이름)으로 주면 그 값이 우선한다.
+URL = 'udpin:0.0.0.0:14601'  # FCU MAVLink 연결 경로 (예: /dev/ttyACM0, /dev/ttyTHS1, udpin:0.0.0.0:14601)
+BAUD = 921600
+GROUND_SYS = 250
+UDP_PORT = 15760             # 온보드 detector.py로부터 16B 패킷을 수신할 로컬 UDP 포트
+RATE = 50.0                  # 자세/추력 제어 루프 주파수 [Hz] (권장 50Hz)
+TIMEOUT = 1.5                # 지상국 표적 패킷 유효 시간 [s]
+LOST = 5.0                   # 지상국 표적 장기 두절 시 Hold 전환 시간 [s]
+MAX_DIST = 200.0
+MIN_ALT = 5.0
+MAX_ALT = 80.0
+MAX_JUMP = 12.0
+CONFIRM = 5
+ALT_OFFSET = 0.0
+TAKEOFF_ALT = 20.0           # 수직 이륙 목표 상대고도 [m]
+CRUISE_SPEED = 14.0          # 테일시터 전진 추적 목표 속도 [m/s]
+TERMINAL_DIST = 40.0         # 온보드 카메라 종말 비전 유도 전환 거리 [m]
+PASS_RADIUS = 2.2            # 풍선 통과 판정 Condition 1 진입 반경 [m]
+HOVER_THRUST = 0.68          # 수직 호버링 기준 추력 [0.3 ~ 0.9]
+BALLOON_DIAMETER = 0.30      # 실제 풍선 직경 [m] (근접 광학 거리 R_opt 계산용)
+FX = 640.0                   # 온보드 노즈콘 카메라 수평 초점거리 [px]
+FY = 640.0                   # 온보드 노즈콘 카메라 수직 초점거리 [px]
+LOG = ''                     # 비행 로그 텍스트 파일 저장 경로
+
+
 # ---------------------------------------------------------------------------
 # SO(3) 쿼드 테일시터 자세/추력 및 3D LOS/PN 수학 함수
 # ---------------------------------------------------------------------------
@@ -223,41 +249,41 @@ def send_attitude_target(mav, q_wxyz, thrust: float):
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add_execution_options(ap)
-    ap.add_argument('--url', default='udpin:0.0.0.0:14601',
+    ap.add_argument('--url', default=URL,
                     help='FCU MAVLink 연결 경로 (예: /dev/ttyACM0, /dev/ttyTHS1, udpin:0.0.0.0:14601)')
-    ap.add_argument('--baud', type=int, default=921600)
-    ap.add_argument('--ground-sys', type=int, default=250)
-    ap.add_argument('--udp-port', type=int, default=15760,
+    ap.add_argument('--baud', type=int, default=BAUD)
+    ap.add_argument('--ground-sys', type=int, default=GROUND_SYS)
+    ap.add_argument('--udp-port', type=int, default=UDP_PORT,
                     help='온보드 detector.py로부터 16B 패킷을 수신할 로컬 UDP 포트')
-    ap.add_argument('--rate', type=float, default=50.0,
+    ap.add_argument('--rate', type=float, default=RATE,
                     help='자세/추력 제어 루프 주파수 [Hz] (권장 50Hz)')
-    ap.add_argument('--timeout', type=float, default=1.5,
+    ap.add_argument('--timeout', type=float, default=TIMEOUT,
                     help='지상국 표적 패킷 유효 시간 [s]')
-    ap.add_argument('--lost', type=float, default=5.0,
+    ap.add_argument('--lost', type=float, default=LOST,
                     help='지상국 표적 장기 두절 시 Hold 전환 시간 [s]')
-    ap.add_argument('--max-dist', type=float, default=200.0)
-    ap.add_argument('--min-alt', type=float, default=5.0)
-    ap.add_argument('--max-alt', type=float, default=80.0)
-    ap.add_argument('--max-jump', type=float, default=12.0)
-    ap.add_argument('--confirm', type=int, default=5)
-    ap.add_argument('--alt-offset', type=float, default=0.0)
-    ap.add_argument('--takeoff-alt', type=float, default=20.0,
+    ap.add_argument('--max-dist', type=float, default=MAX_DIST)
+    ap.add_argument('--min-alt', type=float, default=MIN_ALT)
+    ap.add_argument('--max-alt', type=float, default=MAX_ALT)
+    ap.add_argument('--max-jump', type=float, default=MAX_JUMP)
+    ap.add_argument('--confirm', type=int, default=CONFIRM)
+    ap.add_argument('--alt-offset', type=float, default=ALT_OFFSET)
+    ap.add_argument('--takeoff-alt', type=float, default=TAKEOFF_ALT,
                     help='수직 이륙 목표 상대고도 [m]')
-    ap.add_argument('--cruise-speed', type=float, default=14.0,
+    ap.add_argument('--cruise-speed', type=float, default=CRUISE_SPEED,
                     help='테일시터 전진 추적 목표 속도 [m/s]')
-    ap.add_argument('--terminal-dist', type=float, default=40.0,
+    ap.add_argument('--terminal-dist', type=float, default=TERMINAL_DIST,
                     help='온보드 카메라 종말 비전 유도 전환 거리 [m]')
-    ap.add_argument('--pass-radius', type=float, default=2.2,
+    ap.add_argument('--pass-radius', type=float, default=PASS_RADIUS,
                     help='풍선 통과 판정 Condition 1 진입 반경 [m]')
-    ap.add_argument('--hover-thrust', type=float, default=0.68,
+    ap.add_argument('--hover-thrust', type=float, default=HOVER_THRUST,
                     help='수직 호버링 기준 추력 [0.3 ~ 0.9]')
-    ap.add_argument('--balloon-diameter', type=float, default=0.30,
+    ap.add_argument('--balloon-diameter', type=float, default=BALLOON_DIAMETER,
                     help='실제 풍선 직경 [m] (근접 광학 거리 R_opt 계산용)')
-    ap.add_argument('--fx', type=float, default=640.0,
+    ap.add_argument('--fx', type=float, default=FX,
                     help='온보드 노즈콘 카메라 수평 초점거리 [px]')
-    ap.add_argument('--fy', type=float, default=640.0,
+    ap.add_argument('--fy', type=float, default=FY,
                     help='온보드 노즈콘 카메라 수직 초점거리 [px]')
-    ap.add_argument('--log', default='', help='비행 로그 텍스트 파일 저장 경로')
+    ap.add_argument('--log', default=LOG, help='비행 로그 텍스트 파일 저장 경로')
     a = ap.parse_args(argv)
     try:
         validate_flight_options(a)
