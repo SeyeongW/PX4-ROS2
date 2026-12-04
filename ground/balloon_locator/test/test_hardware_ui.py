@@ -79,9 +79,14 @@ def process_check(program):
 @pytest.mark.parametrize('mode', ['usb', 'ethernet'])
 def test_field_layout_uses_only_gimbal_video_with_collapsed_details(screen, mode):
     node, window = screen(mode)
-    window.resize(1280, 800)
+    window.resize(1366, 768)
     QtWidgets.QApplication.processEvents()
-    assert window.camera_label.width() > .9 * window.width()
+    assert .35 * window.width() < window.camera_label.width() < .5 * window.width()
+    assert window.camera_label.width() / window.camera_label.height() == pytest.approx(16 / 9, abs=.02)
+    assert window.field_path.isVisible()
+    assert window.field_splitter.orientation() == QtCore.Qt.Horizontal
+    assert window.field_splitter.widget(1).isAncestorOf(window.field_path)
+    assert window.field_path.canvas.visibleRegion().boundingRect() == window.field_path.canvas.rect()
     assert not window.onboard_panel.isVisible()
     topics = {subscription.topic_name for subscription in node.subscriptions}
     assert '/jol/onboard_camera/image_raw' not in topics
@@ -93,13 +98,23 @@ def test_field_layout_uses_only_gimbal_video_with_collapsed_details(screen, mode
     assert window.static_buttons['static_launch'].isVisible()
     assert not window.static_buttons['static_launch'].isEnabled()
     assert not window.table.isVisible()
-    assert window.camera_label.height() > 550
+    assert window.camera_label.height() > 250
     window.details_button.click()
     assert window.field_details.isVisible()
-    assert window.field_details.tabText(1) == '경로'
-    assert window.field_details.widget(1).isAncestorOf(window.field_path)
+    assert window.field_details.tabText(1) == '경로 조건'
+    assert not window.field_details.widget(1).isAncestorOf(window.field_path)
+    assert window.field_path.isVisible()
     window.field_details.setCurrentIndex(3)
     assert window.turret_feedback.isVisible()
+
+
+def test_field_video_and_path_splitter_remains_user_resizable(screen):
+    _, window = screen()
+    before = window.field_splitter.sizes()
+    window.field_splitter.setSizes([350, 950])
+    QtWidgets.QApplication.processEvents()
+    assert window.field_splitter.sizes()[0] < before[0]
+    assert window.field_path.isVisible() and window.camera_label.isVisible()
 
 
 def test_sensor_sim_preserves_existing_layout_without_preflight(screen):
@@ -388,9 +403,16 @@ def test_rehearsal_is_manual_and_displays_only_separate_synthetic_path(screen):
     window.details_button.setChecked(True)
     window.field_details.setCurrentIndex(2)
     QtWidgets.QApplication.processEvents()
-    assert window.rehearsal_path.canvas.height() >= 180
+    window.rehearsal_path.canvas.draw()
+    assert window.rehearsal_path.canvas.height() >= 300
     assert all(axes.get_tightbbox(window.rehearsal_path.canvas.get_renderer()).y0 >= 0
-               for axes in (window.rehearsal_path.xy, window.rehearsal_path.height))
+               for axes in (window.rehearsal_path.xy, window.rehearsal_path.xyz))
+    scroll = window.field_details.widget(window.rehearsal_tab)
+    assert isinstance(scroll, QtWidgets.QScrollArea)
+    assert scroll.verticalScrollBar().maximum() > 0
+    scroll.ensureWidgetVisible(window.rehearsal_path.summary)
+    QtWidgets.QApplication.processEvents()
+    assert not window.rehearsal_path.summary.visibleRegion().isEmpty()
 
 
 @pytest.mark.parametrize('updates', [
@@ -495,22 +517,64 @@ def test_field_path_overview_retains_all_samples_and_uses_equal_xy_units(screen)
     plot = PathOverview()
     points = [[i / 2., (i / 4.) ** 2, .5 + i / 10.] for i in range(65)]
     plan = dict(samples=[dict(position=p, time_s=i*.1) for i, p in enumerate(points)], planning_ms=3.2)
-    plot.resize(1200, 250)
+    plot.resize(660, 600)
     plot.show()
     plot.set_path(plan, [32.5, 260., 7.], '모의 좌표')
     QtWidgets.QApplication.processEvents()
-    assert len(plot.xy_line.get_xdata()) == 65 and len(plot.height_line.get_xdata()) == 65
+    assert len(plot.xy_line.get_xdata()) == 65 and len(plot.xyz_line.get_data_3d()[0]) == 65
     assert plot.xy.get_aspect() == 1.
-    assert plot.height.get_ylabel() == 'World Z [m]'
-    assert plot.height_line.get_xdata()[0] == 0
-    assert plot.height_line.get_xdata()[-1] > 250
+    assert plot.xyz.get_zlabel() == 'Z [m]'
+    assert list(plot.xyz_line.get_data_3d()[2]) == [p[2] for p in points]
     assert all(word in plot.summary.text() for word in ('길이', '고도', '예상 이동 6.4 s', '계산 3.2 ms'))
     plot.set_path(dict(samples=[dict(position=p) for p in
                   ([0., 0., 0.], [5., 0., 1.], [10., 0., 2.])]), [5., 0., 1.])
-    target_distance = plot.markers[1][1].get_xdata()[0]
-    end_distance = plot.markers[2][1].get_xdata()[0]
-    assert target_distance == pytest.approx(end_distance / 2.)
+    assert tuple(list(axis) for axis in plot.markers[1][1].get_data_3d()) == ([5.], [0.], [1.])
+    plot.set_path({})
+    assert not len(plot.xy_line.get_xdata()) and not len(plot.xyz_line.get_data_3d()[0])
+    assert all(not len(line.get_data_3d()[0]) for _, line in plot.markers)
     plot.close()
+
+
+@pytest.mark.parametrize('details', [False, True])
+@pytest.mark.parametrize('points', [
+    [[3., 0., -1.], [3., 0., 2.], [45., 20., 18.]],
+    [[-1200., -800., -20.], [-1200., -800., 45.]],
+])
+def test_visible_xy_and_xyz_axes_fit_laptop_viewport(screen, points, details):
+    node, window = screen()
+    packet = rough_path_packet()
+    packet['path'] = dict(samples=[dict(position=p) for p in points])
+    packet['target_world'] = points[-1]
+    usb_workflow(node, rough_preview=packet)
+    window.resize(1366, 768)
+    window.details_button.setChecked(details)
+    window.field_details.setCurrentIndex(window.path_tab)
+    window.refresh()
+    QtWidgets.QApplication.processEvents()
+    plot = window.field_path
+    plot.canvas.draw()
+    renderer = plot.canvas.get_renderer()
+    bounds = plot.canvas.figure.bbox
+    for axes in (plot.xy, plot.xyz):
+        assert axes.get_visible()
+        ticks = axes.get_xticklabels()
+        assert any(tick.get_visible() and tick.get_text() for tick in ticks)
+        extent = axes.get_tightbbox(renderer)
+        assert extent.x0 >= bounds.x0 - 1 and extent.x1 <= bounds.x1 + 1
+        assert extent.y0 >= bounds.y0 - 1 and extent.y1 <= bounds.y1 + 1
+    assert plot.canvas.visibleRegion().boundingRect() == plot.canvas.rect()
+    assert window.size() == QtCore.QSize(1366, 768)
+
+
+def test_hardware_path_does_not_redraw_hidden_legacy_views(screen, monkeypatch):
+    node, window = screen()
+    usb_workflow(node, rough_preview=rough_path_packet())
+    def forbidden(*args, **kwargs):
+        pytest.fail('hidden legacy path redraw duplicates hardware plots')
+    monkeypatch.setattr(window.flight_3d, 'set_path', forbidden)
+    monkeypatch.setattr(window.plot, 'update', forbidden)
+    window.refresh()
+    assert window.field_path.planned
 
 
 def test_unchanged_path_is_validated_once_but_new_or_stale_status_replaces_it(screen, monkeypatch):
@@ -1402,7 +1466,7 @@ def test_rough_path_shows_geometry_without_becoming_mission_or_pi_prepare(screen
     assert 'HFOV 81' in window.world_summary.text() and '3×' in window.world_summary.text()
     assert 'FC 위치 아님' in window.world_summary.text()
     assert '카메라 교정' in window.path_requirements.toPlainText()
-    assert window.details_button.isChecked() and window.field_details.currentIndex() == window.path_tab
+    assert window.field_path.isVisible() and not window.field_details.isVisible()
     assert window._prepare_input() is None and window._current_prepare_binding() is None
     assert not window.prepare_button.isEnabled() and not window.start_prepare()
     assert not window.static_buttons['static_launch'].isEnabled()
@@ -1411,8 +1475,8 @@ def test_rough_path_shows_geometry_without_becoming_mission_or_pi_prepare(screen
     assert not window.onboard_panel.isVisible()
     window.resize(1280, 800)
     QtWidgets.QApplication.processEvents()
-    assert window.camera_label.width() > .9 * window.width()
-    assert window.world_summary.parentWidget().rect().contains(window.world_summary.geometry())
+    assert window.camera_label.width() < .5 * window.width()
+    assert window.field_path.rect().contains(window.field_path.summary.geometry())
     assert window.field_path.canvas.height() >= 180
 
     # A later packet or stale/fresh cycle must not reopen details after user closes it.
@@ -1439,6 +1503,18 @@ def test_calibrated_mission_path_takes_precedence_over_rough_preview(screen):
     assert '추정 경로' not in window.world_summary.text()
     assert not window.details_button.isChecked()
     assert window._prepare_input()['target_world'] == packet['mission']['target_world']
+
+
+def test_low_rough_target_explains_empty_path_without_enabling_flight(screen):
+    node, window = screen()
+    rough = rough_path_packet(state='waiting', geometry_ready=False, path=None,
+                              reason='target_too_low_for_preview_ascent')
+    usb_workflow(node, rough_preview=rough)
+    window.refresh()
+    assert '추정 목표 높이가 상승 경로 조건보다 낮음' in window.field_path.summary.text()
+    assert '미교정' in window.field_path.summary.text()
+    assert not window.field_path.planned and not window._prepare_input()
+    assert not window.static_buttons['static_launch'].isEnabled()
 
 
 @pytest.mark.parametrize('fresh, frozen', [(True, True), (False, True), (False, False)])
@@ -1563,7 +1639,7 @@ def test_path_prepare_opens_real_path_tab_and_keeps_blocked_inputs_visible(scree
     window.static_buttons['static_preview'].click()
     QtWidgets.QApplication.processEvents()
     assert window.details_button.isChecked() and window.field_details.isVisible()
-    assert window.field_details.tabText(window.field_details.currentIndex()) == '경로'
+    assert window.field_details.tabText(window.field_details.currentIndex()) == '경로 조건'
     assert window.path_requirements.isVisible()
     assert '기체 시작 위치' in window.path_requirements.toPlainText()
     assert '수동 출발점' in window.path_requirements.toPlainText()

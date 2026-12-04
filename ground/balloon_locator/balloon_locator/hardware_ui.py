@@ -96,100 +96,139 @@ def display_path_geometry(packet):
     return {}, None
 
 
+class CameraViewport(QtWidgets.QWidget):
+    """Fit the existing preview label to 16:9 without stretching its pixels."""
+    def __init__(self, label):
+        super().__init__()
+        self.label = label
+        label.setParent(self)
+        label.setMinimumSize(0, 0)
+        self.setMinimumSize(280, 158)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+
+    def resizeEvent(self, event):
+        width = min(self.width(), int(self.height() * 16 / 9))
+        height = int(width * 9 / 16)
+        self.label.setGeometry((self.width()-width)//2, (self.height()-height)//2, width, height)
+        super().resizeEvent(event)
+
+
 class PathOverview(QtWidgets.QWidget):
-    """Display geometry independently of permission to send aircraft commands."""
+    """Show the same display-only samples in XY and XYZ; never authorize flight."""
     def __init__(self):
         super().__init__()
         from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
         from matplotlib.figure import Figure
-        self.canvas = FigureCanvasQTAgg(Figure(figsize=(10, 2.8), facecolor='#28292c'))
-        self.canvas.setMinimumSize(400, 180)
-        self.xy, self.height = self.canvas.figure.subplots(1, 2, gridspec_kw={'width_ratios': [1, 1.5]})
-        for axes in (self.xy, self.height):
+        from matplotlib.ticker import MaxNLocator
+        self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 6), facecolor='#28292c'))
+        self.canvas.setMinimumSize(360, 300)
+        self.canvas.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
+        grid = self.canvas.figure.add_gridspec(2, 1, height_ratios=[1, 2])
+        self.xy = self.canvas.figure.add_subplot(grid[0])
+        self.xyz = self.canvas.figure.add_subplot(grid[1], projection='3d')
+        self.xy.set(xlabel='X [m]', ylabel='Y [m]', title='2D · XY')
+        self.xy.set_aspect('equal', adjustable='datalim')
+        self.xyz.set(xlabel='X [m]', ylabel='Y [m]', zlabel='Z [m]', title='3D · XYZ')
+        self.xyz.set_proj_type('ortho')
+        self.xyz.view_init(elev=24, azim=-60)
+        for axes in (self.xy, self.xyz):
             axes.set_facecolor('#28292c')
-            axes.tick_params(colors='#c5c8cd', labelsize=8)
+            axes.tick_params(colors='#c5c8cd', labelsize=8, pad=2)
+            axes.title.set_color('#f0f1f2')
+            axes.title.set_fontsize(10)
             for spine in axes.spines.values():
                 spine.set_color('#686a70')
             axes.grid(alpha=.2)
-        self.xy.set(xlabel='X [m]', ylabel='Y [m]')
-        self.xy.set_aspect('equal', adjustable='datalim')
-        self.height.set(xlabel='Path distance [m]', ylabel='World Z [m]')
-        for axes in (self.xy, self.height):
-            axes.xaxis.label.set_color('#c5c8cd')
-            axes.yaxis.label.set_color('#c5c8cd')
+            for axis in (axes.xaxis, axes.yaxis):
+                axis.label.set_color('#c5c8cd')
+                axis.label.set_fontsize(9)
+                axis.set_major_locator(MaxNLocator(nbins=4))
+                axis.get_offset_text().set_color('#c5c8cd')
+        self.xyz.zaxis.set_major_locator(MaxNLocator(nbins=4))
+        self.xyz.zaxis.label.set_color('#c5c8cd')
+        self.xyz.zaxis.label.set_fontsize(9)
+        for axis in (self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis):
+            axis.pane.set_facecolor('#28292c')
+            axis.pane.set_edgecolor('#686a70')
         self.xy_line, = self.xy.plot([], [], color='#edbd63', linewidth=2)
-        self.height_line, = self.height.plot([], [], color='#edbd63', linewidth=2)
+        self.xyz_line, = self.xyz.plot([], [], [], color='#edbd63', linewidth=2)
         self.markers = []
         for marker, color, label in (('o', '#69b1ff', 'Start'), ('x', '#ff8c91', 'Balloon'),
                                      ('D', '#72d6aa', 'End')):
             self.markers.append((self.xy.plot([], [], marker, color=color, label=label)[0],
-                                 self.height.plot([], [], marker, color=color)[0]))
+                                 self.xyz.plot([], [], [], marker, color=color)[0]))
         self.xy.legend(loc='upper left', fontsize=8, facecolor='#28292c', edgecolor='#686a70',
                        labelcolor='#f0f1f2', ncol=3)
-        self.canvas.figure.subplots_adjust(left=.055, right=.99, bottom=.23, top=.95, wspace=.2)
+        self.canvas.mpl_connect('resize_event', self._fit_axes)
+        self._fit_axes()
         self.summary = QtWidgets.QLabel('경로 입력 대기')
         self.summary.setTextFormat(QtCore.Qt.PlainText)
+        self.summary.setWordWrap(True)
+        self.summary.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.reset_button = QtWidgets.QPushButton('시점 초기화')
+        self.reset_button.clicked.connect(self.reset_view)
+        controls = QtWidgets.QHBoxLayout()
+        controls.addWidget(QtWidgets.QLabel('3D: 드래그로 회전'), 1)
+        controls.addWidget(self.reset_button)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(3)
+        layout.setSpacing(4)
         layout.addWidget(self.canvas, 1)
+        layout.addLayout(controls)
         layout.addWidget(self.summary)
         self.planned, self.actual, self.target = [], [], None
         self._signature = None
 
+    def _fit_axes(self, event=None):
+        # Keep text-sized margins when opening details reduces the plot height.
+        height = max(self.canvas.height(), 300)
+        self.canvas.figure.subplots_adjust(left=.13, right=.89, bottom=65/height,
+            top=1-30/height, hspace=110/max(height-150, 1))
+
+    def reset_view(self):
+        self.xyz.view_init(elev=24, azim=-60)
+        self.canvas.draw_idle()
+
     def set_path(self, plan, target=None, state=''):
-        samples = plan.get('samples', [])
-        points = [row['position'] for row in samples]
-        times = [row.get('time_s') for row in samples]
+        points = [row['position'] for row in plan.get('samples', [])]
+        times = [row.get('time_s') for row in plan.get('samples', [])]
         signature = (tuple(tuple(point) for point in points), tuple(times), tuple(target or ()), state)
         if signature == self._signature:
             return
         self._signature = signature
         self.planned, self.target = points, target
+        self.xy_line.set_data([p[0] for p in points], [p[1] for p in points])
+        self.xyz_line.set_data_3d(*zip(*points) if points else ([], [], []))
+        marker_points = (points[0], target, points[-1]) if points else (None, None, None)
+        for (xy, xyz), point in zip(self.markers, marker_points):
+            valid = vector(point)
+            xy.set_data([point[0]], [point[1]]) if valid else xy.set_data([], [])
+            xyz.set_data_3d([point[0]], [point[1]], [point[2]]) if valid else xyz.set_data_3d([], [], [])
         if not points:
-            self.xy_line.set_data([], [])
-            self.height_line.set_data([], [])
-            for pair in self.markers:
-                for line in pair:
-                    line.set_data([], [])
             self.summary.setText(state or '경로 입력 대기')
         else:
-            distance = [0.]
-            for a, b in zip(points, points[1:]):
-                distance.append(distance[-1] + math.dist(a, b))
-            self.xy_line.set_data([p[0] for p in points], [p[1] for p in points])
-            self.height_line.set_data(distance, [p[2] for p in points])
-            target_distance = None
-            target_projection_error = 0.
-            if vector(target):
-                projections = []
-                for i, (a, b) in enumerate(zip(points, points[1:])):
-                    delta = [q-p for p, q in zip(a, b)]
-                    norm2 = sum(value*value for value in delta)
-                    fraction = (max(0., min(1., sum((t-p)*d for t, p, d in zip(target, a, delta)) / norm2))
-                                if norm2 else 0.)
-                    projected = [p+fraction*d for p, d in zip(a, delta)]
-                    projections.append((math.dist(projected, target), distance[i]+fraction*math.sqrt(norm2)))
-                target_projection_error, target_distance = min(projections)
-            for (xy, height), point, along in zip(self.markers, (points[0], target, points[-1]),
-                                                 (0., target_distance, distance[-1])):
-                xy.set_data([point[0]], [point[1]]) if vector(point) else xy.set_data([], [])
-                height.set_data([along], [point[2]]) if vector(point) else height.set_data([], [])
-            for axes in (self.xy, self.height):
-                axes.relim()
-                axes.autoscale_view()
-                axes.margins(.12)
+            visible = points + ([target] if vector(target) else [])
+            self.xy.relim()
+            self.xy.autoscale_view()
+            self.xy.margins(.12)
+            spans = []
+            for axis, setter in enumerate((self.xyz.set_xlim, self.xyz.set_ylim, self.xyz.set_zlim)):
+                low, high = min(p[axis] for p in visible), max(p[axis] for p in visible)
+                span = max(high-low, 1.) * 1.2
+                center = (high+low)/2
+                setter(center-span/2, center+span/2)
+                spans.append(span)
+            self.xyz.set_box_aspect(spans, zoom=.92)
+            distance = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
             z = [point[2] for point in points]
-            summary = f'길이 {distance[-1]:.1f} m · 고도 {min(z):.1f}–{max(z):.1f} m'
+            summary = f'길이 {distance:.1f} m · 고도 {min(z):.1f}–{max(z):.1f} m'
             if times and all(type(t) in (int, float) and math.isfinite(t) for t in times):
                 summary += f' · 예상 이동 {times[-1] - times[0]:.1f} s'
             elapsed = plan.get('planning_ms')
             if type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0:
                 summary += f' · 계산 {elapsed:.1f} ms'
-            if target_projection_error > .05:
-                summary += ' · 표적은 경로 밖 (투영 표시)'
             self.summary.setText(summary + (' · ' + state if state else ''))
-            self.summary.setToolTip('풍선의 누적거리 표시는 경로에서 가장 가까운 구간에 투영한 위치입니다.')
+        self.summary.setToolTip(self.summary.text())
         self.canvas.draw_idle()
 
 
@@ -1113,7 +1152,6 @@ class StationDashboard(camera_dashboard(Dashboard)):
 
         old_panels = self.content_splitter.widget(0)
         gimbal_panel, world_panel = old_panels.widget(0), old_panels.widget(2)
-        self.camera_label.setMinimumSize(300, 160)
         box = gimbal_panel.layout()
         box.setContentsMargins(8, 8, 8, 8)
         box.itemAt(0).widget().setText('짐벌 카메라')
@@ -1121,7 +1159,26 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.field_video_meta.setText('미연결')
         self.field_video_meta.setWordWrap(False)
         self.camera_summary.hide()
-        layout.addWidget(gimbal_panel, 1)
+        box.removeWidget(self.camera_label)
+        self.camera_viewport = CameraViewport(self.camera_label)
+        box.insertWidget(2, self.camera_viewport, 1)
+        self.field_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self.field_splitter.setChildrenCollapsible(False)
+        self.field_splitter.setHandleWidth(6)
+        self.field_splitter.addWidget(gimbal_panel)
+        path_panel = QtWidgets.QFrame()
+        path_panel.setProperty('role', 'panel')
+        path_layout = QtWidgets.QVBoxLayout(path_panel)
+        path_layout.setContentsMargins(8, 8, 8, 8)
+        path_layout.setSpacing(4)
+        path_layout.addWidget(QtWidgets.QLabel('경로 · 2D / 3D'))
+        self.field_path = PathOverview()
+        path_layout.addWidget(self.field_path, 1)
+        self.field_splitter.addWidget(path_panel)
+        self.field_splitter.setStretchFactor(0, 45)
+        self.field_splitter.setStretchFactor(1, 55)
+        self.field_splitter.setSizes([630, 770])
+        layout.addWidget(self.field_splitter, 1)
         self._display_frame_times = deque(maxlen=90)
         self._display_frame_message = None
 
@@ -1142,13 +1199,11 @@ class StationDashboard(camera_dashboard(Dashboard)):
             self.check_detail_labels[key] = row
         checks_layout.addStretch()
         self.field_details.addTab(checks, '연결 점검')
-        world_panel.layout().itemAt(0).widget().setText('경로 미리보기')
+        world_panel.layout().itemAt(0).widget().setText('경로 준비 조건')
         world_panel.layout().itemAt(1).widget().hide()
         self.world_views.hide()
         for name in ('world3DButton', 'worldXYButton'):
             self.findChild(QtWidgets.QPushButton, name).hide()
-        self.field_path = PathOverview()
-        world_panel.layout().insertWidget(3, self.field_path, 1)
         self.path_requirements = QtWidgets.QPlainTextEdit()
         self.path_requirements.setObjectName('pathRequirements')
         self.path_requirements.setAccessibleName('경로 준비에 필요한 입력과 다음 조치')
@@ -1157,7 +1212,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.path_requirements.setMaximumHeight(84)
         world_panel.layout().addWidget(self.path_requirements)
         self.path_requirements.hide()
-        self.path_tab = self.field_details.addTab(world_panel, '경로')
+        self.path_tab = self.field_details.addTab(world_panel, '경로 조건')
         prepare_actions = QtWidgets.QHBoxLayout()
         self.prepare_button = QtWidgets.QPushButton('Pi 경로 준비')
         self.prepare_button.clicked.connect(self.start_prepare)
@@ -1194,7 +1249,10 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.rehearsal_layout.addWidget(self.rehearsal_summary)
         self.rehearsal_path = None
         self._shown_rehearsal_result = None
-        self.rehearsal_tab = self.field_details.addTab(rehearsal_panel, '통신 시험')
+        rehearsal_scroll = QtWidgets.QScrollArea()
+        rehearsal_scroll.setWidgetResizable(True)
+        rehearsal_scroll.setWidget(rehearsal_panel)
+        self.rehearsal_tab = self.field_details.addTab(rehearsal_scroll, '통신 시험')
         diagnostics = QtWidgets.QWidget()
         diagnostics_layout = QtWidgets.QVBoxLayout(diagnostics)
         for widget in (self.camera_status, self.turret_feedback, self.coordinate_summary, self.command_label):
@@ -1688,10 +1746,10 @@ class StationDashboard(camera_dashboard(Dashboard)):
             path_state = ('추정 경로 · 미교정 · 전송 불가'
                           + (' · 고정 경로' if rough['frozen'] else '')
                           + (' · 관측 유실' if not rough['fresh'] else ''))
-            if hasattr(self, 'field_details') and not getattr(self, '_rough_path_opened', False):
-                self._rough_path_opened = True
-                self.details_button.setChecked(True)
-                self.field_details.setCurrentIndex(self.path_tab)
+        elif (not prepared_plan and isinstance(rough, dict)
+              and rough.get('calibration_valid') is False and rough.get('command_ready') is False
+              and rough.get('reason') == 'target_too_low_for_preview_ascent'):
+            path_state = '추정 목표 높이가 상승 경로 조건보다 낮음 · 미교정'
         image = node.display_image()
         for action, button in self.static_buttons.items():
             button.setEnabled(node.static_action_allowed(action))
@@ -1859,7 +1917,8 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.plot.tracks = [dict(id=1, position=world, observed=not bool(prepared_plan))] if world else []
         self.plot.actual_path = []
         self.plot.observation_path = [row['position'] for row in prepared_plan.get('samples', [])]
-        self.plot.update()
+        if not hasattr(self, 'field_path'):
+            self.plot.update()
         self.render_image()
         if node.station_mode == 'sensor-sim' and hasattr(self, 'onboard_panel'):
             self.onboard_panel.update_feed(*node.onboard_display())
