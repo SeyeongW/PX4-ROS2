@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """온보드: 위방향 카메라로 풍선 검출 → (detected, dx_px, dy_px, radius_px) UDP 송신.
 
+검출기: 기본은 Hailo-8 YOLO(--hef, 기본 ~/balloon.hef). --hsv를 주면 아래 HSV 색 검출 사용.
+
 색 지정 방법 (--hsv-ranges):
   [lo_H lo_S lo_V hi_H hi_S hi_V] 6개씩, 여러 범위는 붙여서 12개·18개···
   빨강처럼 H=0/180 갈라진 색은 범위 두 쌍(12개) 사용.
@@ -31,21 +33,130 @@
 import argparse
 import socket
 import struct
+import sys
 import time
+from contextlib import ExitStack
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 
-from balloon_detector import detect_balloons, parse_hsv_ranges
+from balloon_detector import Detection, detect_balloons, parse_hsv_ranges
+
+
+# Camera Module 3(imx708) 전체 화각 센서 모드. 이 모드로 고정해야 출력 해상도별 fx가 정해진다.
+# 640x360 출력이면 fx = fy ≈ 470 px (4.74 mm / 1.4 um / 2304*2 * 640, 데이터시트 기준 근사).
+PICAM_SENSOR_SIZE = (2304, 1296)
+
+
+class Picamera2Capture:
+    """cv2.VideoCapture와 같은 read()/release()를 제공하는 Picamera2 래퍼 (Pi 5 CSI 카메라용)."""
+
+    def __init__(self, width, height, fps):
+        from picamera2 import Picamera2
+        self.cam = Picamera2()
+        cfg = self.cam.create_video_configuration(
+            main={'size': (width, height), 'format': 'RGB888'},   # RGB888 = 메모리상 BGR 순서 (OpenCV와 동일)
+            sensor={'output_size': PICAM_SENSOR_SIZE, 'bit_depth': 10},
+            controls={'FrameRate': float(fps)},
+        )
+        self.cam.configure(cfg)
+        self.cam.start()
+
+    def read(self):
+        return True, self.cam.capture_array('main')
+
+    def release(self):
+        self.cam.stop()
+        self.cam.close()
+
+
+# ── Hailo-8 YOLO (.hef) ─────────────────────────────────────────────────
+# HailoRT NMS가 HEF에 포함된 모델(Hailo Model Zoo/DFC 기본 YOLO 컴파일) 전용.
+# NMS 출력 (FLOAT32, by-class): results[name][배치][클래스] = (N, 5) [y_min, x_min, y_max, x_max, score],
+# 좌표는 모델 입력(레터박스 포함) 기준 0~1 정규화.
+# (x0, y0, x1, y1, score, class_id) 원본 프레임 픽셀 좌표
+Box = Tuple[float, float, float, float, float, int]
+
+
+def letterbox(img: np.ndarray, out_w: int, out_h: int):
+    """비율 유지 리사이즈 + 회색(114) 패딩. (패딩된 이미지, scale, pad_x, pad_y) 반환."""
+    h, w = img.shape[:2]
+    s = min(out_w / w, out_h / h)
+    nw, nh = int(round(w * s)), int(round(h * s))
+    px, py = (out_w - nw) // 2, (out_h - nh) // 2
+    out = np.full((out_h, out_w, 3), 114, np.uint8)
+    out[py:py + nh, px:px + nw] = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    return out, s, px, py
+
+
+def decode_nms(by_class, in_w: int, in_h: int, s: float, px: int, py: int,
+               conf: float, classes: Optional[Sequence[int]]) -> List[Box]:
+    """by-class NMS 출력(한 이미지분) -> 원본 프레임 좌표 박스 목록 (score 내림차순)."""
+    out: List[Box] = []
+    for cid, dets in enumerate(by_class):
+        if classes is not None and cid not in classes:
+            continue
+        for d in np.asarray(dets, dtype=np.float32).reshape(-1, 5):
+            y0, x0, y1, x1, sc = (float(v) for v in d)
+            if sc < conf:
+                continue
+            out.append(((x0 * in_w - px) / s, (y0 * in_h - py) / s,
+                        (x1 * in_w - px) / s, (y1 * in_h - py) / s, sc, cid))
+    out.sort(key=lambda b: b[4], reverse=True)
+    return out
+
+
+class HailoYolo:
+    def __init__(self, hef_path: str, conf: float = 0.3, classes: Optional[Sequence[int]] = None):
+        from hailo_platform import (HEF, ConfigureParams, FormatType, HailoStreamInterface,
+                                    InferVStreams, InputVStreamParams, OutputVStreamParams, VDevice)
+        self.conf, self.classes = conf, (set(classes) if classes else None)
+        self._stack = ExitStack()
+        hef = HEF(hef_path)
+        self._dev = self._stack.enter_context(VDevice())
+        ng = self._dev.configure(hef, ConfigureParams.create_from_hef(hef, interface=HailoStreamInterface.PCIe))[0]
+        in_info = hef.get_input_vstream_infos()[0]
+        out_infos = hef.get_output_vstream_infos()
+        if len(out_infos) != 1:
+            raise RuntimeError(f'HEF 출력이 {len(out_infos)}개: NMS가 포함된 HEF가 필요함 '
+                               f'({[o.name for o in out_infos]})')
+        self.in_name, self.out_name = in_info.name, out_infos[0].name
+        self.in_h, self.in_w = int(in_info.shape[0]), int(in_info.shape[1])
+        self._pipe = self._stack.enter_context(InferVStreams(
+            ng,
+            InputVStreamParams.make(ng, format_type=FormatType.UINT8),
+            OutputVStreamParams.make(ng, format_type=FormatType.FLOAT32)))
+        self._stack.enter_context(ng.activate(ng.create_params()))
+        print(f'[hailo] {hef_path} 입력 {self.in_w}x{self.in_h}, 출력 {self.out_name}', flush=True)
+
+    def detect(self, bgr: np.ndarray) -> List[Box]:
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)          # YOLO 학습 입력은 RGB
+        img, s, px, py = letterbox(rgb, self.in_w, self.in_h)
+        res = self._pipe.infer({self.in_name: img[np.newaxis]})
+        return decode_nms(res[self.out_name][0], self.in_w, self.in_h, s, px, py, self.conf, self.classes)
+
+    def close(self):
+        self._stack.close()
 
 
 def run(args):
-    cap = cv2.VideoCapture(args.device, cv2.CAP_V4L2)
-    if not cap.isOpened():
-        sys.exit(f'카메라 열기 실패: {args.device}')
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
-    cap.set(cv2.CAP_PROP_FPS, args.fps)
+    yolo = None
+    if not args.hsv:
+        if not Path(args.hef).expanduser().is_file():
+            sys.exit(f'모델 파일 없음: {args.hef} (--hef로 경로 지정, HSV로 돌리려면 --hsv)')
+        yolo = HailoYolo(str(Path(args.hef).expanduser()), conf=args.conf, classes=args.classes)
+
+    if args.picamera2:
+        cap = Picamera2Capture(args.width, args.height, args.fps)
+    else:
+        cap = cv2.VideoCapture(args.device, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            sys.exit(f'카메라 열기 실패: {args.device}')
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+        cap.set(cv2.CAP_PROP_FPS, args.fps)
 
     ranges = parse_hsv_ranges(args.hsv_ranges)
 
@@ -62,13 +173,21 @@ def run(args):
         h, w = frame.shape[:2]
         cx0, cy0 = w / 2.0, h / 2.0
 
-        dets = detect_balloons(
-            frame, ranges,
-            min_diameter_px=args.min_radius * 2,
-            max_diameter_px=args.max_radius * 2,
-            min_circularity=args.min_circularity,
-            min_fill=args.min_fill,
-        )
+        if yolo is not None:
+            dets = []
+            for x0, y0, x1, y1, sc, _ in yolo.detect(frame):     # score 내림차순
+                d = ((x1 - x0) + (y1 - y0)) / 2.0                # 풍선: 가로/세로 평균을 지름으로
+                if args.min_radius * 2 <= d <= args.max_radius * 2:
+                    dets.append(Detection((x0 + x1) / 2, (y0 + y1) / 2, d, 1.0, sc,
+                                          (x0, y0, x1 - x0, y1 - y0)))
+        else:
+            dets = detect_balloons(
+                frame, ranges,
+                min_diameter_px=args.min_radius * 2,
+                max_diameter_px=args.max_radius * 2,
+                min_circularity=args.min_circularity,
+                min_fill=args.min_fill,
+            )
 
         if dets:
             best = dets[0]                          # score 기준 가장 신뢰도 높은 것
@@ -78,7 +197,13 @@ def run(args):
             payload = struct.pack('<4f', 1.0, dx, dy, r)
 
             if args.display:
-                cv2.circle(frame, (int(best.cx), int(best.cy)), int(r), (0, 255, 0), 2)
+                if yolo is not None:
+                    bx, by, bw, bh = (int(v) for v in best.bbox)
+                    cv2.rectangle(frame, (bx, by), (bx + bw, by + bh), (0, 255, 0), 2)
+                    cv2.putText(frame, f'{best.score:.2f}', (bx, max(by - 5, 15)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                else:
+                    cv2.circle(frame, (int(best.cx), int(best.cy)), int(r), (0, 255, 0), 2)
                 cv2.putText(frame, f'r={r:.0f}px dx={dx:.0f} dy={dy:.0f}',
                             (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
         else:
@@ -101,6 +226,8 @@ def run(args):
                 break
 
     cap.release()
+    if yolo is not None:
+        yolo.close()
     if args.display:
         cv2.destroyAllWindows()
 
@@ -110,6 +237,9 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__)
     ap.add_argument('--device', default='/dev/video0')
+    ap.add_argument('--picamera2', action='store_true',
+                    help='Pi CSI 카메라(Camera Module 3 등)를 Picamera2로 읽음. --device 무시. '
+                         '640x360 권장 (interceptor --fx 470 --fy 470)')
     ap.add_argument('--width',  type=int, default=640)
     ap.add_argument('--height', type=int, default=480)
     ap.add_argument('--fps',    type=int, default=30)
@@ -131,6 +261,13 @@ def main():
                     help='원형도 하한 [0-1]')
     ap.add_argument('--min-fill',        type=float, default=0.55,
                     help='채움비 하한 [0-1]')
+    ap.add_argument('--hef', default=str(Path.home() / 'balloon.hef'),
+                    help='Hailo-8 YOLO 모델(.hef, NMS 포함) 경로. 기본 검출기 (기본값: ~/balloon.hef)')
+    ap.add_argument('--hsv', action='store_true',
+                    help='YOLO 대신 HSV 색 검출 사용 (--hsv-ranges, --min-circularity, --min-fill 적용)')
+    ap.add_argument('--conf', type=float, default=0.3, help='YOLO 신뢰도 하한 [0-1]')
+    ap.add_argument('--classes', type=int, nargs='+', default=None, metavar='ID',
+                    help='YOLO에서 풍선으로 볼 클래스 ID (기본: 전부)')
     ap.add_argument('--display', action='store_true',
                     help='디버그 창 (헤드리스 환경에서는 끌 것)')
 
