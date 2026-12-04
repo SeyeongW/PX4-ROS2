@@ -937,16 +937,31 @@ class UsbBalloonTracker(Node):
         return (left, top, crop_w, crop_h), max(960, self.args.yolo_imgsz)
 
     def infer(self, image, received, focus_roi=None, inference_imgsz=None):
+        visual_tracker = getattr(self.detector, 'visual_tracker', None)
+        previous = ((visual_tracker.count, visual_tracker.last_stamp)
+                    if visual_tracker is not None and visual_tracker.confirmed else None)
         candidates = self.detector.detect(image, self.ranges, stamp=received,
                                            focus_roi=focus_roi, inference_imgsz=inference_imgsz,
                                            measure=not self.args.photo_test,
                                            min_diameter_px=self.args.min_diameter, scale=.5)
         status = self.detector_status()
+        visual = self.detector.last_visual_target
+        motion = status['camera_motion']
+        # Preserve only the tracker's existing association, never infer identity
+        # again from nearby boxes. Reset/reacquisition starts confirmation anew.
+        status['visual_control_continuity'] = bool(
+            previous is not None and visual_tracker is getattr(self.detector, 'visual_tracker', None)
+            and visual_tracker.confirmed and visual is not None
+            and 0 < received-previous[1] <= .3
+            and motion.get('enabled') and motion.get('valid')
+            and not status['tracking_ambiguous'] and not status['visual_reacquired']
+            and (visual.source == 'detected' and visual_tracker.count > previous[0]
+                 or visual.source == 'predicted' and visual_tracker.count == previous[0]))
         # Snapshot current full YOLO observations on the owning worker. A KF
         # display prediction or a diameter measurement never becomes a command.
         status['aiming_proposals'] = [dict(bbox=tuple(proposal.bbox), confidence=float(proposal.confidence))
                                      for proposal in self.detector.last_aiming_proposals]
-        return (candidates, self.detector.last_visual_target,
+        return (candidates, visual,
                 list(self.detector.last_proposals), status)
 
     def finish_detection(self):
@@ -1095,6 +1110,28 @@ class UsbBalloonTracker(Node):
             return None
         return TargetContinuity._detected(contour)
 
+    def gimbal_visual_continuity(self, frame, visual, observations, aiming):
+        """Same confirmed visual identity; predictions remain empty commands."""
+        status = self._detector_status
+        motion = status.get('camera_motion', {})
+        previous = self._result_frame
+        if (not self.args.yolo_temporal_tracking or visual is None
+                or status.get('visual_control_continuity') is not True
+                or status.get('tracking_ambiguous') or status.get('visual_reacquired')
+                or not motion.get('enabled') or not motion.get('valid')
+                or previous is None or frame.sequence <= previous.sequence
+                or not 0 < frame.received_monotonic-previous.received_monotonic <= .3):
+            return False
+        if visual.source == 'predicted':
+            return (not observations and not aiming.detections
+                    and 0 <= visual.age_sec <= .3)
+        observed_box = status.get('visual_observed_bbox')
+        return (visual.source == 'detected' and visual.age_sec == 0.
+                and status.get('visual_observation_age_sec') == 0.
+                and len(observations) == len(aiming.detections) == 1
+                and observed_box is not None
+                and tuple(observations[0]['bbox']) == tuple(observed_box))
+
     def apply_detection(self, frame, image, result):
         if not self.frame_matches_zoom(frame):
             self.position = CameraPosition(False, 'frame_before_zoom_confirmation')
@@ -1145,7 +1182,8 @@ class UsbBalloonTracker(Node):
                     hypothesis.hypothesis.class_id, hypothesis.hypothesis.score = 'balloon', float(confidence)
                     observed.results.append(hypothesis)
                     aiming.detections.append(observed)
-            self.control.submit(aiming)
+            self.control.submit(aiming, continuity_ok=(not processing_stale
+                and self.gimbal_visual_continuity(frame, visual, observations, aiming)))
         if self.sync_zoom_generation():
             return
         self.update_rough_preview(frame, visual if not processing_stale else None)

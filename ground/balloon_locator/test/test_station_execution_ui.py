@@ -162,10 +162,22 @@ def test_opt_in_stages_without_automatic_start_then_binds_one_click_and_stop(exe
 
 
 @pytest.mark.parametrize('check', list(CONNECTION_CHECKS))
-def test_every_preflight_result_must_be_fresh_at_click(execution_screen, check):
+def test_completed_preflight_does_not_expire_when_live_execution_is_ready(execution_screen, check):
     _, window, _, _, _ = execution_screen
     commands = ready(execution_screen)
-    window.preflight.results[check]['checked_at'] -= 60.
+    window.preflight.results[check]['checked_at'] -= 61.
+    window.preflight.completed_at -= 61.
+    window.command('static_launch')
+    pump_until(commands.exists)
+    assert window.execution.start_sent
+    assert json.loads(commands.read_text().splitlines()[0])['action'] == 'start'
+
+
+@pytest.mark.parametrize('stamp', [None, True, -1., float('nan'), float('inf'), 'future'])
+def test_invalid_preflight_receipt_cannot_authorize_start(execution_screen, stamp):
+    _, window, _, _, _ = execution_screen
+    commands = ready(execution_screen)
+    window.preflight.results['fc']['checked_at'] = time.monotonic()+1. if stamp == 'future' else stamp
     window.command('static_launch')
     assert not window.execution.start_sent and not commands.exists()
     assert not window.static_buttons['static_launch'].isEnabled()
@@ -208,6 +220,10 @@ def test_dashboard_binds_preflight_to_the_same_config_path(execution_screen):
 def test_start_rechecks_observation_and_binding_at_click(execution_screen, invalid):
     node, window, packet, path, _ = execution_screen
     commands = ready(execution_screen)
+    # A completed check is history; live Pi/FC and optical evidence still gate START.
+    for result in window.preflight.results.values():
+        result['checked_at'] -= 61.
+    assert window._execution_ready()
     if invalid == 'stale_status':
         window.execution.received_at -= 2.1
     elif invalid == 'missing_pose':

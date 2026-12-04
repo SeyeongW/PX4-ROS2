@@ -84,6 +84,7 @@ class GimbalControl:
         self._video_at = self._observation_at = self._last_seen = None
         self._last_submitted_at = None
         self._centered_count = 0
+        self._confirmation_memory = None
         self._pitch_moving = False
         self._pitch_error = 0.
         self._pulse_until = [-math.inf, -math.inf]
@@ -389,6 +390,7 @@ class GimbalControl:
 
     def _clear_confirmation(self):
         self._centered_count = 0
+        self._confirmation_memory = None
         self._pitch_moving = False
         self._pitch_error = 0.
         for correction in self._lock_correction:
@@ -424,9 +426,17 @@ class GimbalControl:
 
     def _can_lock(self, state):
         return (self._workflow_enabled and not self.lock_requested
-                and not self._lock_lost and self._observation_fresh()
-                and self.tracker.locked and state['ready']
+                and not self._lock_lost and state['ready']
+                and (self._observation_fresh() and self.tracker.locked
+                     or self._confirmation_remembered())
                 and self._zoom_seen == 3. and self._zoom_matches(state, 3.))
+
+    def _confirmation_remembered(self):
+        memory = self._confirmation_memory
+        return (memory is not None and self._zoom_seen == self._zoom_target == 3.
+                and not self._zoom_sent and self._video_fresh()
+                and 0 <= time.monotonic()-memory['stamp'] <= .3
+                and 0 <= self._video_at-memory['stamp'] <= .3)
 
     @staticmethod
     def _zoom_matches(state, target):
@@ -459,6 +469,7 @@ class GimbalControl:
 
     def _select_zoom(self, target):
         if target != self._zoom_target or self._zoom_failed:
+            self._confirmation_memory = None
             self._zoom_target = target
             self._zoom_sent = False
             self._zoom_failed = None
@@ -500,6 +511,7 @@ class GimbalControl:
             self.phase, self.status, self.reason = 'idle', 'ready', 'observation control stopped'
         elif action in ('patrol', 'unlock'):
             have_target = self._observation_fresh()
+            self._confirmation_memory = None
             self._workflow_enabled = True
             self.lock_requested = self._lock_lost = False
             self._lock_recovery = False
@@ -511,6 +523,7 @@ class GimbalControl:
                 self._last_seen = None
                 self._clear_confirmation()
             self._select_zoom(3. if action == 'unlock' and have_target else 1.)
+            self.reason = f'{action} requested; waiting for control update'
         else:
             return False
         return True
@@ -556,6 +569,10 @@ class GimbalControl:
         state = self.driver.snapshot()
         self._sync_serial_session(state)
         now = time.monotonic()
+        if self._confirmation_memory is not None and (
+                not self._confirmation_remembered() or not state['ready']):
+            self._clear_confirmation()
+            self._cancel_pending_lock()
         was_patrolling = self.phase == 'patrolling'
         if not self._workflow_enabled:
             self.phase, self.status = ('idle', 'ready') if state['ready'] else ('waiting', 'waiting')
@@ -644,8 +661,8 @@ class GimbalControl:
                 or self.phase == 'centering' and not self.tracker.locked):
             self._stop()
 
-    def submit(self, detections):
-        """Empty detections stop tracking; do not resubmit a frozen image."""
+    def submit(self, detections, *, continuity_ok=False):
+        """Empty frames stop motion; trusted identity may retain 3x intent for .3s."""
         if self.tracker is not None and not self._closed:
             if self._serial:
                 self._sync_serial_session(self.driver.snapshot())
@@ -659,10 +676,23 @@ class GimbalControl:
                 if self._last_submitted_at is not None and self._video_at <= self._last_submitted_at:
                     return
                 self._last_submitted_at = self._video_at
+            memory = self._confirmation_memory if self._serial else None
+            if memory is not None and (continuity_ok is not True
+                                       or not self._confirmation_remembered()):
+                self._clear_confirmation()
+                self._cancel_pending_lock()
+                memory = None
             previous = self.tracker.last_stamp
             self.tracker._on_det(detections)
             if self._serial and self.tracker.last_stamp != previous:
                 if self.tracker.last_det is not None:
+                    if memory is not None:
+                        # Only this new accepted observation resumes confirmation;
+                        # the retained identity never supplies pixels or motion.
+                        self.tracker.det_streak = max(self.tracker.det_streak, memory['count'])
+                        self.tracker.locked = True
+                        self._centered_count = memory['centered_count']
+                        self._pitch_moving = memory['pitch_moving']
                     self._observation_at = self._video_at
                     # Reconfirmation must finish inside the original loss window;
                     # isolated frames cannot renew an already confirmed 5.5x lock.
@@ -684,13 +714,19 @@ class GimbalControl:
                     centered = (abs(x-p('image_width').value/2) < .03*p('image_width').value/2
                                 and not self._pitch_moving and self._pitch_error <= .06)
                     self._centered_count = self._centered_count+1 if centered else 0
+                    if continuity_ok is True and self._zoom_seen == 3. and self.tracker.locked:
+                        self._confirmation_memory = dict(stamp=self._video_at,
+                            count=self.tracker.det_streak, centered_count=self._centered_count,
+                            pitch_moving=self._pitch_moving)
                 else:
                     self._observation_at = None
                     self._centered_count = 0
                     self._pitch_moving = False
                     for correction in self._lock_correction:
                         correction.update(moving=False, direction=0, count=0, since=None, error=0.)
-                    self._cancel_pending_lock(observation_loss=True)
+                    if detections.detections or not self._confirmation_remembered():
+                        self._confirmation_memory = None
+                        self._cancel_pending_lock(observation_loss=True)
                 self._update_workflow()
             if not detections.detections:
                 if not self._serial or self.phase != 'patrolling':

@@ -569,6 +569,186 @@ def test_center_then_three_zoom_then_lock_five_point_five_requires_new_observati
     assert gate.zoom_generation == generation
 
 
+@pytest.mark.parametrize('previous_lock_confirmed', [False, True])
+def test_patrol_restart_allows_another_explicit_lock_after_fresh_reconfirmation(
+        serial_session, previous_lock_confirmed):
+    gate, client = serial_session
+    centered_frames(gate)
+    confirm_zoom(gate, client)
+    offset_frames(gate, .02, 3, x=1000.)
+    assert gate.request('lock')
+    if previous_lock_confirmed:
+        centered_frames(gate)
+        confirm_zoom(gate, client)
+        centered_frames(gate)
+        assert gate.phase == 'locked'
+    else:
+        assert gate.phase == 'tracking' and client.zooms == [3.]
+    assert gate.request('patrol')
+    assert not gate.lock_requested and not gate._lock_confirmed
+    assert gate.tracker.last_det is None and not gate.tracker.locked
+    assert gate._centered_count == 0 and not gate.details()['can_lock']
+    gate.update()
+    assert client.zooms[-1] == 1.
+    confirm_zoom(gate, client)
+    centered_frames(gate)
+    assert client.zooms[-1] == 3.
+    confirm_zoom(gate, client)
+    centered_frames(gate, 2)
+    assert not gate.details()['can_lock']
+    centered_frames(gate, 1)
+    assert gate.details()['can_lock'] and gate.request('lock')
+    gate.update()
+    assert client.zooms[-1] == 5.5
+    confirm_zoom(gate, client)
+    centered_frames(gate)
+    assert gate.phase == 'locked' and gate._lock_confirmed
+
+
+def continuity_frame(gate, client, now, *, empty=False, x=1000., y=540., continuity_ok=True, dt=.05):
+    now[0] += dt
+    client.state['monotonic'] = now[0]
+    gate._sync_serial_attitude()
+    msg = observation(gate, empty=empty)
+    if not empty:
+        msg.detections[0].bbox.center.position.x = x
+        msg.detections[0].bbox.center.position.y = y
+    gate.submit(msg, continuity_ok=continuity_ok)
+    gate.tracker._tick()
+    return msg
+
+
+def test_short_same_target_misses_keep_lock_intent_but_never_move_or_zoom(serial_session, monkeypatch):
+    gate, client = serial_session
+    centered_frames(gate)
+    confirm_zoom(gate, client)
+    now = [time.monotonic()]
+    monkeypatch.setattr(control.time, 'monotonic', lambda: now[0])
+    for index in range(3):
+        continuity_frame(gate, client, now)
+        assert gate.details()['can_lock'] is (index == 2)
+    continuity_frame(gate, client, now, empty=True)
+    assert gate.tracker.last_det is None and not gate.tracker.locked
+    assert not gate._observation_fresh()
+    assert gate.details()['can_lock'] and gate.request('lock')
+    assert client.rates[-1] == (0., 0.) and client.zooms == [3.]
+    for index in range(3):
+        continuity_frame(gate, client, now, x=960.)
+        if index < 2:
+            assert gate.tracker.locked and client.zooms == [3.]
+            continuity_frame(gate, client, now, empty=True)
+            assert gate.lock_requested
+            assert client.rates[-1] == (0., 0.) and client.zooms == [3.]
+    assert client.zooms == [3., 5.5]
+    assert gate.phase == 'zooming'  # No synthetic post-zoom confirmation.
+    confirm_zoom(gate, client)
+    for index in range(3):
+        continuity_frame(gate, client, now, x=960., continuity_ok=False)
+        assert gate.phase == ('centering' if index < 2 else 'locked')
+    assert gate.phase == 'locked' and gate._lock_confirmed
+
+
+def test_confirmation_memory_does_not_cancel_zoom_promotion_while_capability_is_pending(
+        serial_session, monkeypatch):
+    gate, client = serial_session
+    centered_frames(gate)
+    confirm_zoom(gate, client)
+    now = [time.monotonic()]
+    monkeypatch.setattr(control.time, 'monotonic', lambda: now[0])
+    for _ in range(3):
+        continuity_frame(gate, client, now, x=960.)
+    client.state['zoom_max'] = None
+    assert gate.request('lock')
+    gate.update()
+    assert gate.phase == 'waiting' and gate._zoom_target == 5.5
+    gate.update()
+    assert gate.lock_requested and gate._zoom_target == 5.5
+    client.state['zoom_max'] = 5.5
+    gate.update()
+    assert gate.phase == 'zooming' and client.zooms == [3., 5.5]
+
+
+def test_empty_frames_cannot_extend_three_zoom_confirmation_memory(serial_session, monkeypatch):
+    gate, client = serial_session
+    centered_frames(gate)
+    confirm_zoom(gate, client)
+    now = [time.monotonic()]
+    monkeypatch.setattr(control.time, 'monotonic', lambda: now[0])
+    for _ in range(3):
+        continuity_frame(gate, client, now)
+    for _ in range(2):
+        continuity_frame(gate, client, now, empty=True, dt=.1)
+        assert gate.details()['can_lock']
+    assert gate.request('lock')
+    continuity_frame(gate, client, now, empty=True, dt=.11)
+    assert not gate.lock_requested and not gate.details()['can_lock']
+    assert client.rates[-1] == (0., 0.) and client.zooms == [3.]
+    continuity_frame(gate, client, now)
+    assert not gate.tracker.locked and not gate.details()['can_lock']
+
+
+def test_short_confirmation_memory_preserves_pitch_centering_hysteresis(serial_session, monkeypatch):
+    gate, client = serial_session
+    centered_frames(gate)
+    confirm_zoom(gate, client)
+    now = [time.monotonic()]
+    monkeypatch.setattr(control.time, 'monotonic', lambda: now[0])
+    for _ in range(3):
+        continuity_frame(gate, client, now, x=960., y=640.)
+    assert gate.request('lock')
+    continuity_frame(gate, client, now, empty=True)
+    continuity_frame(gate, client, now, x=960., y=595.)
+    assert gate._pitch_moving and gate._centered_count == 0
+    assert client.zooms == [3.]
+
+
+@pytest.mark.parametrize('interrupt', ['continuity', 'video', 'patrol'])
+def test_three_zoom_confirmation_memory_does_not_survive_discontinuity(
+        serial_session, monkeypatch, interrupt):
+    gate, client = serial_session
+    centered_frames(gate)
+    confirm_zoom(gate, client)
+    now = [time.monotonic()]
+    monkeypatch.setattr(control.time, 'monotonic', lambda: now[0])
+    for _ in range(3):
+        continuity_frame(gate, client, now)
+    assert gate.request('lock')
+    if interrupt == 'continuity':
+        continuity_frame(gate, client, now, continuity_ok=False)
+    elif interrupt == 'video':
+        gate.set_video_receipt(None)
+    else:
+        assert gate.request('patrol')
+    assert not gate.lock_requested and not gate.details()['can_lock']
+    assert not gate.tracker.locked
+
+
+@pytest.mark.parametrize('invalid', ['predicted', 'multiple', 'nonfinite'])
+def test_invalid_nonempty_boxes_cannot_use_short_confirmation_memory(
+        serial_session, monkeypatch, invalid):
+    gate, client = serial_session
+    centered_frames(gate)
+    confirm_zoom(gate, client)
+    now = [time.monotonic()]
+    monkeypatch.setattr(control.time, 'monotonic', lambda: now[0])
+    for _ in range(3):
+        continuity_frame(gate, client, now)
+    assert gate.request('lock')
+    msg = observation(gate)
+    if invalid == 'predicted':
+        msg.detections[0].id = 'yolo_predicted'
+    elif invalid == 'multiple':
+        msg.detections.append(Detection2D())
+    else:
+        msg.detections[0].bbox.center.position.x = math.nan
+    # A new receipt is required even when the ROS stamp advances.
+    now[0] += .01
+    gate.set_video_receipt(now[0])
+    gate.submit(msg, continuity_ok=True)
+    assert not gate.lock_requested and not gate.details()['can_lock']
+    assert gate.tracker.last_det is None and client.rates[-1] == (0., 0.)
+
+
 def test_zoom_change_rejects_old_image_even_with_new_ros_message_stamp(serial_session):
     gate, client = serial_session
     centered_frames(gate)
@@ -677,6 +857,19 @@ def test_stop_cancels_patrol_and_new_observations_cannot_restart_it(serial_sessi
     assert not gate.patrol_enabled
     assert client.rates[-1] == (0., 0.)
     assert not gate.request('unknown_action')
+
+
+def test_patrol_and_unlock_ack_reason_describes_the_new_request(serial_session):
+    gate, client = serial_session
+    for action in ('patrol', 'unlock'):
+        assert gate.request('stop')
+        assert gate.reason == 'observation control stopped'
+        phase, status = gate.phase, gate.status
+        rates, zooms = list(client.rates), list(client.zooms)
+        assert gate.request(action)
+        assert gate.reason == f'{action} requested; waiting for control update'
+        assert (gate.phase, gate.status) == (phase, status)
+        assert client.rates == rates and client.zooms == zooms
 
 
 def test_zoom_readback_rounding_does_not_reset_generation_or_prevent_lock(serial_session):

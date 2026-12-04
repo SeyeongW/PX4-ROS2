@@ -1548,7 +1548,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
             result = self.preflight.results.get(key, {})
             stamp = result.get('checked_at')
             if (result.get('state') != 'pass' or type(stamp) not in (int, float)
-                    or not math.isfinite(stamp) or not 0 <= now - stamp < 60.):
+                    or not math.isfinite(stamp) or not 0 <= stamp <= now):
                 return False
         return not any(check.running for check in (self.preflight, self.rehearsal, self.prepare))
 
@@ -1642,14 +1642,11 @@ class StationDashboard(camera_dashboard(Dashboard)):
     def _refresh_connection_checks(self):
         if not hasattr(self, 'preflight'):
             return
-        now = time.monotonic()
         live = self.node.display_image() is not None
         displayed_states = []
         for key, title in CONNECTION_CHECKS.items():
             result = self.preflight.results.get(key, {})
             state, detail = result.get('state', 'waiting'), result.get('detail', '점검 대기')
-            if state != 'running' and now - result.get('checked_at', now) >= 60:
-                state, detail = 'stale', '마지막 확인 후 60초 경과 · 다시 점검하세요'
             if key == 'video' and state == 'pass' and not live:
                 state, detail = 'fail', '현재 영상 미수신 · 과거 프레임 숨김'
             displayed_states.append(state)
@@ -1657,7 +1654,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
                        'fail': '실패', 'skip': '미확인', 'stale': '재점검'}[state]
             label = self.connection_labels[key]
             label.setText(title + ' ' + caption)
-            label.setToolTip(detail)
+            label.setToolTip('마지막 점검 결과 · ' + detail if result and state != 'running' else detail)
             if label.property('checkState') != state:
                 label.setProperty('checkState', state)
                 label.style().unpolish(label)
@@ -1684,11 +1681,9 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.rehearsal_cancel_button.setEnabled(self.rehearsal.running and not self.rehearsal._stopping)
         self.check_button.setText('점검 중' if self.preflight.running else
                                   '재점검' if self.preflight.completed_at is not None else '연결 점검')
-        outdated = self.preflight.completed_at is not None and now - self.preflight.completed_at >= 60
         self.check_summary.setText('연결 점검 중' if self.preflight.running else
-            '재점검 필요' if outdated or 'stale' in displayed_states else
-            '연결 확인 완료' if self.preflight.connection_ready and all(state == 'pass' for state in displayed_states) else
-            '연결 점검 미완료' if self.preflight.completed_at is not None else '연결 점검 대기')
+            '마지막 점검 결과 · 모두 통과' if self.preflight.connection_ready and all(state == 'pass' for state in displayed_states) else
+            '마지막 점검 결과 · 미완료' if self.preflight.completed_at is not None else '연결 점검 대기')
 
     def _refresh_flight_status(self, check_states):
         """Explain the existing gates; this display never grants START permission."""

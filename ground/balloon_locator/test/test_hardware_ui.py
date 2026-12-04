@@ -342,7 +342,7 @@ def test_clock_skew_is_visible_separately_from_successful_ssh_and_rf(screen):
     assert window.connection_labels['clock'].text() == '시간차 실패'
     assert '+6000~+6100' in window.check_detail_labels['clock'].text()
     assert window.check_detail_labels['clock'].isVisible()
-    assert window.check_summary.text() == '연결 점검 미완료'
+    assert window.check_summary.text() == '마지막 점검 결과 · 미완료'
     assert not window.static_buttons['static_launch'].isEnabled()
 
 
@@ -747,7 +747,7 @@ def test_rehearsal_timeout_and_window_close_reap_process(screen):
     pump_until(lambda: not window.rehearsal.running and not window.isVisible(), timeout=3.)
 
 
-def test_failed_or_stale_checks_never_hide_local_video_or_disable_stop_unlock(screen):
+def test_failed_and_aged_checks_never_hide_local_video_or_disable_stop_unlock(screen):
     node, window = screen()
     image = frame(node)
     node.receive_image(image)
@@ -766,12 +766,28 @@ def test_failed_or_stale_checks_never_hide_local_video_or_disable_stop_unlock(sc
     assert not window.static_buttons['static_launch'].isEnabled()
     window.preflight.results['wifi']['checked_at'] -= 61
     window.refresh()
-    assert window.connection_labels['wifi'].text() == 'Wi-Fi 재점검'
-    assert window.check_summary.text() == '재점검 필요'
+    assert window.connection_labels['wifi'].text() == 'Wi-Fi 확인'
+    assert '마지막 점검 결과' in window.connection_labels['wifi'].toolTip()
+    assert window.check_summary.text() == '마지막 점검 결과 · 미완료'
     node.received['image'] -= 3_000_000_000
     window.refresh()
     assert window.connection_labels['video'].text() == '영상 실패'
     assert window.camera_label.pixmap() is None
+
+
+def test_completed_connection_checks_remain_history_after_sixty_seconds(screen):
+    node, window = screen()
+    node.receive_image(frame(node))
+    checked = time.monotonic()-61.
+    window.preflight.results = {key: dict(state='pass', detail='응답 확인', checked_at=checked)
+                                for key in ('video', 'wifi', 'ssh', 'clock', 'telemetry', 'fc')}
+    window.preflight.completed_at = checked
+    window.preflight.connection_ready = True
+    window.refresh()
+    assert window.check_summary.text() == '마지막 점검 결과 · 모두 통과'
+    assert all(label.property('checkState') == 'pass' for label in window.connection_labels.values())
+    assert all('마지막 점검 결과' in label.toolTip() for label in window.connection_labels.values())
+    assert not window.static_buttons['static_launch'].isEnabled()  # Checks alone never authorize flight.
 
 
 def test_window_close_terminates_unresponsive_check_without_gui_wait(screen):

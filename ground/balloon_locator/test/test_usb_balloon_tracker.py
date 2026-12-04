@@ -242,7 +242,7 @@ def test_app_real_detector_contract_and_camera_loss(monkeypatch,integrated,pixel
         status='disabled';reason='not configured'
         def __init__(self,*_,**__):self.messages=[]
         def request(self,action):startup.append(action);return True
-        def submit(self,message):self.messages.append(message)
+        def submit(self,message,*,continuity_ok=False):self.messages.append(message)
         def update(self):pass
         def details(self):return {}
         def set_video_receipt(self, stamp):pass
@@ -545,7 +545,7 @@ def calibrated_app(monkeypatch,tmp_path):
     class Control:
         status='disabled';reason='offline test; no network'
         def __init__(self,*_,**__):self.messages=[]
-        def submit(self,message):self.messages.append(message)
+        def submit(self,message,*,continuity_ok=False):self.messages.append(message)
         def update(self):pass
         def details(self):return {}
         def set_video_receipt(self, stamp):pass
@@ -795,6 +795,82 @@ def test_yolo_aiming_uses_current_box_without_metric_or_predicted_target(calibra
         assert detected.bbox.center.position.y == 105.
         assert detected.results[0].hypothesis.class_id == 'balloon'
         assert command.header.stamp == rclpy.time.Time(nanoseconds=frame.received_ns).to_msg()
+
+
+@pytest.mark.parametrize('case', ['strong', 'miss', 'new', 'ambiguous', 'gmc_unknown',
+    'gmc_disabled', 'reacquired', 'temporal_disabled', 'stale', 'future', 'replayed',
+    'sequence_replayed', 'frame_gap', 'different_raw_box', 'multiple', 'weak',
+    'old_prediction', 'prediction_with_proposal', 'missing_snapshot'])
+def test_gimbal_continuity_requires_current_existing_visual_identity(calibrated_app, case):
+    node, _, _, _, positions, _, _ = calibrated_app
+    node.args.detector_backend = 'yolo_opencv'
+    node.args.photo_test = True
+    now = time.monotonic()
+    node._result_frame = SimpleNamespace(sequence=4, received_monotonic=now-.05)
+    box = (180., 80., 40., 50.)
+    visual = SimpleNamespace(bbox=box, confidence=.9, class_id='balloon', source='detected', age_sec=0.)
+    status = dict(visual_control_continuity=True, visual_observed_bbox=box,
+        visual_observation_age_sec=0., aiming_proposals=[dict(bbox=box, confidence=.9)],
+        camera_motion=dict(enabled=True, valid=True), tracking_ambiguous=False, visual_reacquired=False)
+    if case in ('miss', 'old_prediction'):
+        visual.source, visual.age_sec = 'predicted', .1 if case == 'miss' else .31
+        status['aiming_proposals'] = []
+        status['visual_observation_age_sec'] = visual.age_sec
+    if case == 'prediction_with_proposal': visual.source, visual.age_sec = 'predicted', .1
+    if case == 'sequence_replayed': node._result_frame.sequence = 5
+    if case == 'frame_gap': node._result_frame.received_monotonic = now-.31
+    if case == 'new': status['visual_control_continuity'] = False
+    if case == 'missing_snapshot': status.pop('visual_control_continuity')
+    if case == 'ambiguous': status['tracking_ambiguous'] = True
+    if case == 'gmc_unknown': status['camera_motion']['valid'] = False
+    if case == 'gmc_disabled': status['camera_motion']['enabled'] = False
+    if case == 'reacquired': status['visual_reacquired'] = True
+    if case == 'temporal_disabled': node.args.yolo_temporal_tracking = False
+    if case == 'different_raw_box': status['visual_observed_bbox'] = (181., 80., 40., 50.)
+    if case == 'multiple': status['aiming_proposals'] *= 2
+    if case == 'weak': status['aiming_proposals'][0]['confidence'] = .2
+    age = {'stale': .6, 'future': -.6, 'replayed': .05}.get(case, 0.)
+    frame = SimpleNamespace(sequence=5, received_monotonic=now-age, received_ns=time.time_ns())
+    sent = []
+    node.control.submit = lambda message, *, continuity_ok=False: sent.append((message, continuity_ok))
+    node.apply_detection(frame, scene(), ([], visual, [], status))
+    assert len(sent) == 1
+    assert sent[0][1] is (case in ('strong', 'miss'))
+    if case in ('miss', 'old_prediction', 'ambiguous', 'multiple', 'weak', 'stale', 'future'):
+        assert not sent[0][0].detections  # Predictions never become aiming observations.
+    assert not positions and not node.position.valid
+
+
+def test_infer_snapshots_existing_confirmed_track_before_association(calibrated_app):
+    from balloon_locator.visual_tracking import TemporalVisualTracker
+    node, *_ = calibrated_app
+    tracker = TemporalVisualTracker(confirm_frames=3)
+    proposal = YoloProposal((140., 100., 40., 40.), .9, 'balloon')
+    model = SimpleNamespace(visual_tracker=tracker, last_proposals=[proposal], last_aiming_proposals=[proposal],
+        last_camera_motion=dict(enabled=True, valid=True), last_visual_target=None, reset_before_detection=False)
+    def detect(image, _ranges, *, stamp, **_):
+        if model.reset_before_detection:
+            tracker.reset()
+        tracker.begin(image.shape[:2], stamp, camera_motion=np.eye(2, 3),
+                      camera_motion_unknown=not model.last_camera_motion['valid'])
+        model.last_visual_target = tracker.update(model.last_proposals)
+        model.last_tracking_ambiguous, model.last_reacquired = tracker.ambiguous, tracker.reacquired
+        model.last_observed_bbox = tracker.last_observed_bbox
+        return []
+    model.detect = detect
+    node.detector = model
+    flags = [node.infer(scene(), 10.+i*.05)[3].get('visual_control_continuity') for i in range(4)]
+    assert flags == [False, False, False, True]
+    model.last_proposals = model.last_aiming_proposals = []
+    assert node.infer(scene(), 10.2)[3]['visual_control_continuity'] is True
+    model.last_proposals = model.last_aiming_proposals = [proposal]
+    assert node.infer(scene(), 10.25)[3]['visual_control_continuity'] is True
+    model.last_camera_motion['valid'] = False
+    assert node.infer(scene(), 10.3)[3]['visual_control_continuity'] is False
+    model.last_camera_motion['valid'] = True
+    tracker.confirm_frames = 1
+    model.reset_before_detection = True
+    assert node.infer(scene(), 10.35)[3]['visual_control_continuity'] is False
 
 
 def test_confirmed_yolo_metrics_do_not_depend_on_failing_csrt(calibrated_app, monkeypatch, tmp_path):
@@ -1178,6 +1254,7 @@ def test_real_gimbal_workflow_tracking_phase_restores_3x_preview_after_zoom(cali
     gate.phase = 'centering'
     gate._zoom_seen = gate._zoom_target = 3.
     gate._zoom_sent = gate._lock_lost = gate._lock_confirmed = False
+    gate._confirmation_memory = None
     gate.lock_requested = gate._pending_lock_cancelled = False
     gate._last_seen = gate._video_at = clock[0]
     gate._after_zoom_at = gate._zoom_completed_at = clock[0]-.1
