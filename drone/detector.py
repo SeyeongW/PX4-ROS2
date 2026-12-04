@@ -95,7 +95,7 @@ class Picamera2Capture:
 
 
 # ── Hailo-8 YOLO (.hef) ─────────────────────────────────────────────────
-# 출력 1개(HailoRT NMS 포함 HEF)와 YOLOv8/YOLO11 원본 출력 6개(NMS 없는 HEF, CPU에서 디코딩+NMS) 둘 다 지원.
+# 출력 1개(HailoRT NMS 포함 HEF)와 원본 출력 6개(YOLOv8/YOLO11 DFL 또는 YOLO26, CPU에서 디코딩+NMS) 지원.
 # NMS 출력 (FLOAT32, by-class): results[name][배치][클래스] = (N, 5) [y_min, x_min, y_max, x_max, score],
 # 좌표는 모델 입력(레터박스 포함) 기준 0~1 정규화.
 # (x0, y0, x1, y1, score, class_id) 원본 프레임 픽셀 좌표
@@ -132,9 +132,11 @@ def decode_nms(by_class, in_w: int, in_h: int, s: float, px: int, py: int,
 
 def decode_raw_yolo(outs, in_w: int, in_h: int, s: float, px: int, py: int, conf: float,
                     classes: Optional[Sequence[int]], iou: float, reg_max: int = 16) -> List[Box]:
-    """NMS 없는 YOLOv8/YOLO11 HEF 출력(스케일별 박스 (H,W,4*reg_max) + 클래스 (H,W,nc)) -> 원본 프레임 박스.
+    """NMS 없는 YOLO HEF 원본 출력(스케일별 박스 + 클래스 (H,W,nc)) -> 원본 프레임 박스.
 
-    박스는 DFL(16칸 softmax 기댓값)로 l,t,r,b 거리를 구하고, 클래스 점수가 0~1 밖이면 sigmoid를 적용한다.
+    박스 채널 4*reg_max(64): YOLOv8/YOLO11, DFL(16칸 softmax 기댓값)로 l,t,r,b 거리.
+    박스 채널 4: YOLO26 (DFL 없음), 값이 곧 l,t,r,b 거리(격자 단위).
+    클래스 점수가 0~1 밖이면 sigmoid를 적용한다. YOLO26은 NMS가 필요 없지만 적용해도 결과는 같다.
     """
     groups = {}
     for a in outs:
@@ -143,8 +145,8 @@ def decode_raw_yolo(outs, in_w: int, in_h: int, s: float, px: int, py: int, conf
         groups.setdefault(a.shape[:2], []).append(a)
     xyxy, scores, cids = [], [], []
     for (gh, gw), arrs in groups.items():
-        box = [a for a in arrs if a.shape[2] == 4 * reg_max]
-        cls = [a for a in arrs if a.shape[2] != 4 * reg_max]
+        box = [a for a in arrs if a.shape[2] in (4, 4 * reg_max)]
+        cls = [a for a in arrs if a.shape[2] not in (4, 4 * reg_max)]
         if len(arrs) != 2 or len(box) != 1 or len(cls) != 1:
             raise RuntimeError(f'YOLO 출력 형식을 알 수 없음: {[a.shape for a in arrs]}')
         stride = in_w / gw
@@ -160,9 +162,12 @@ def decode_raw_yolo(outs, in_w: int, in_h: int, s: float, px: int, py: int, conf
         idx = np.nonzero(sc >= conf)[0]
         if idx.size == 0:
             continue
-        d = box[0].reshape(-1, 4, reg_max)[idx]
-        d = np.exp(d - d.max(2, keepdims=True))
-        d = (d / d.sum(2, keepdims=True)) @ np.arange(reg_max, dtype=np.float32)   # (n, 4) l,t,r,b
+        if box[0].shape[2] == 4:                                   # YOLO26: 거리 직접 출력
+            d = box[0].reshape(-1, 4)[idx]
+        else:                                                      # YOLOv8/11: DFL
+            d = box[0].reshape(-1, 4, reg_max)[idx]
+            d = np.exp(d - d.max(2, keepdims=True))
+            d = (d / d.sum(2, keepdims=True)) @ np.arange(reg_max, dtype=np.float32)   # (n, 4) l,t,r,b
         ax = (idx % gw + 0.5) * stride
         ay = (idx // gw + 0.5) * stride
         xyxy.append(np.stack([ax - d[:, 0] * stride, ay - d[:, 1] * stride,
