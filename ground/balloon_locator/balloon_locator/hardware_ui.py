@@ -193,8 +193,8 @@ class PathOverview(QtWidgets.QWidget):
 
     def _fit_axes(self, event=None):
         # Keep text-sized margins when opening details reduces the plot height.
-        height = max(self.canvas.height(), 300)
-        self.canvas.figure.subplots_adjust(left=.13, right=.89, bottom=65/height,
+        height = max(self.canvas.height(), 240)
+        self.canvas.figure.subplots_adjust(left=.13, right=.89, bottom=(72 if height < 300 else 65)/height,
             top=1-30/height, hspace=110/max(height-150, 1), wspace=.55)
 
     def set_path(self, plan, target=None, state=''):
@@ -1097,7 +1097,7 @@ class StationNode(camera_node(ExperimentNode)):
 
 class StationDashboard(camera_dashboard(Dashboard)):
     def __init__(self, node, start_timer=True, preflight_command=None, rehearsal_command=None, prepare_command=None,
-                 execution_config=None, execution_command=None):
+                 execution_config=None, execution_command=None, monitor_command=None):
         super().__init__(node, start_timer=start_timer)
         if node.station_mode == 'usb':
             self.refresh_timer.setInterval(33)
@@ -1123,14 +1123,14 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.observation_card.layout().itemAt(0).widget().setText('좌표 전송')
         if node.station_mode in ('usb', 'ethernet'):
             self._build_field_layout(preflight_command, rehearsal_command, prepare_command,
-                                     execution_config, execution_command)
+                                     execution_config, execution_command, monitor_command)
             if start_timer and node.station_mode == 'usb':
                 self._auto_check_deadline = time.monotonic() + 10.
                 self._auto_check_timer.start(250)
         self.refresh()
 
     def _build_field_layout(self, preflight_command, rehearsal_command, prepare_command,
-                            execution_config=None, execution_command=None):
+                            execution_config=None, execution_command=None, monitor_command=None):
         self.setWindowTitle('실기체 관제')
         self.setMinimumSize(960, 600)
         self.resize(1440, 900)
@@ -1202,8 +1202,19 @@ class StationDashboard(camera_dashboard(Dashboard)):
         path_layout.setSpacing(4)
         path_layout.addWidget(QtWidgets.QLabel('경로 · 2D / 3D'))
         self.field_path = PathOverview()
+        self.field_path.canvas.setMinimumHeight(240)
         path_layout.addWidget(self.field_path, 1)
-        self.field_splitter.addWidget(path_panel)
+        from .station_status_ui import LiveStatusMonitor, StationStatusPanel
+        self.station_status = StationStatusPanel()
+        self.field_right_splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        self.field_right_splitter.setChildrenCollapsible(False)
+        self.field_right_splitter.setHandleWidth(6)
+        self.field_right_splitter.addWidget(path_panel)
+        self.field_right_splitter.addWidget(self.station_status)
+        self.field_right_splitter.setStretchFactor(0, 70)
+        self.field_right_splitter.setStretchFactor(1, 30)
+        self.field_right_splitter.setSizes([490, 210])
+        self.field_splitter.addWidget(self.field_right_splitter)
         self.field_splitter.setStretchFactor(0, 45)
         self.field_splitter.setStretchFactor(1, 55)
         self.field_splitter.setSizes([630, 770])
@@ -1227,7 +1238,10 @@ class StationDashboard(camera_dashboard(Dashboard)):
             checks_layout.addWidget(row)
             self.check_detail_labels[key] = row
         checks_layout.addStretch()
-        self.field_details.addTab(checks, '연결 점검')
+        checks_scroll = QtWidgets.QScrollArea()
+        checks_scroll.setWidgetResizable(True)
+        checks_scroll.setWidget(checks)
+        self.field_details.addTab(checks_scroll, '연결 점검')
         world_panel.layout().itemAt(0).widget().setText('경로 준비 조건')
         world_panel.layout().itemAt(1).widget().hide()
         self.world_views.hide()
@@ -1267,7 +1281,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.rehearsal_start_button.setEnabled(False)
         rehearsal_actions.addWidget(self.rehearsal_start_button)
         self.rehearsal_cancel_button = QtWidgets.QPushButton('취소')
-        self.rehearsal_cancel_button.clicked.connect(lambda: self.rehearsal.stop('시험 취소'))
+        self.rehearsal_cancel_button.clicked.connect(self.cancel_rehearsal)
         self.rehearsal_cancel_button.setEnabled(False)
         rehearsal_actions.addWidget(self.rehearsal_cancel_button)
         rehearsal_actions.addWidget(QtWidgets.QLabel('모의 좌표 · 비행 명령 없음'))
@@ -1360,6 +1374,28 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self._auto_check_deadline = None
         self._auto_check_timer = QtCore.QTimer(self)
         self._auto_check_timer.timeout.connect(self._start_when_video_ready)
+        # Only main explicitly opts into SSH reads. Test/embedded dashboards do
+        # not start any new transport merely by constructing a status panel.
+        self.monitor = LiveStatusMonitor(self, monitor_command)
+        self.monitor.stopped.connect(self._preflight_stopped)
+        self._station_status_at = 0.
+        self._monitor_execution_active = False
+
+    def _refresh_station_status(self):
+        now = time.monotonic()
+        if now-self._station_status_at < .2:
+            return
+        self._station_status_at = now
+        execution = self.execution if self.execution and self.execution.running else None
+        if self._monitor_execution_active != (execution is not None):
+            self.monitor.packet = self.monitor.received_at = None
+            self._monitor_execution_active = execution is not None
+        self.monitor.advance(self._close_pending or any(check.running for check in self._radio_checks()))
+        self.station_status.update_status(
+            execution.status if execution else self.monitor.packet,
+            execution.received_at if execution else self.monitor.received_at,
+            radio=self.preflight.results.get('telemetry'), execution=execution is not None,
+            detail=execution.detail if execution else self.monitor.detail)
 
     def _radio_checks(self):
         return (self.preflight, self.rehearsal, self.prepare) + ((self.execution,) if self.execution else ())
@@ -1367,12 +1403,16 @@ class StationDashboard(camera_dashboard(Dashboard)):
     def start_connection_check(self):
         if (hasattr(self, 'preflight') and not self._close_pending
                 and not any(check.running for check in self._radio_checks())):
+            if self.monitor.running:
+                return self.monitor.wait_for_idle(self.start_connection_check)
             # A manual request consumes the startup check as well.
             self._auto_check_timer.stop()
             self._auto_check_deadline = None
             self.preflight.start()
 
     def command(self, action):
+        if action in ('static_abort', 'static_unlock') and hasattr(self, 'monitor'):
+            self.monitor.cancel_pending()
         execution = getattr(self, 'execution', None)
         if execution and action == 'static_launch':
             if self._execution_ready() and execution.config_matches():
@@ -1401,11 +1441,17 @@ class StationDashboard(camera_dashboard(Dashboard)):
     def start_rehearsal(self):
         if self._close_pending or any(check.running for check in self._radio_checks()):
             return False
+        if self.monitor.running:
+            return self.monitor.wait_for_idle(self.start_rehearsal)
         self._auto_check_timer.stop()
         self._auto_check_deadline = None
         self.details_button.setChecked(True)
         self.field_details.setCurrentIndex(self.rehearsal_tab)
         return self.rehearsal.start()
+
+    def cancel_rehearsal(self):
+        self.monitor.cancel_pending()
+        self.rehearsal.stop('시험 취소')
 
     def _prepare_input(self):
         packet = self.node.current_usb_status()
@@ -1462,6 +1508,8 @@ class StationDashboard(camera_dashboard(Dashboard)):
     def start_prepare(self):
         if self._close_pending or any(check.running for check in self._radio_checks()):
             return False
+        if self.monitor.running:
+            return self.monitor.wait_for_idle(self.start_prepare)
         request = self._prepare_input()
         binding = self._current_prepare_binding()
         if request is None or binding is None:
@@ -1483,6 +1531,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         return self.prepare.start(request)
 
     def cancel_prepare(self):
+        self.monitor.cancel_pending()
         if self.execution:
             self.execution.stop('사용자 취소 · Pi 정지 확인 중')
         else:
@@ -1660,14 +1709,14 @@ class StationDashboard(camera_dashboard(Dashboard)):
                 label.style().unpolish(label)
                 label.style().polish(label)
             self.check_detail_labels[key].setText(title + ': ' + detail)
-        radio_busy = any(check.running for check in self._radio_checks())
+        radio_busy = any(check.running for check in self._radio_checks()) or self.monitor.pending
         self.check_button.setEnabled(not radio_busy)
         self.rehearsal_button.setEnabled(not radio_busy)
         self.prepare_button.setEnabled(not radio_busy and self._prepare_input() is not None)
         self.prepare_button.setToolTip('관측 시각을 유지한 고정 경로를 Pi 메모리에 30초 보관합니다. 비행 명령은 보내지 않습니다.'
                                       if self.prepare_button.isEnabled() else '로컬 경로와 현장 설정·연결을 확인하세요.')
         owner = self.execution or self.prepare
-        self.prepare_cancel_button.setEnabled(owner.running and not owner._stopping)
+        self.prepare_cancel_button.setEnabled(owner.running and not owner._stopping or self.monitor.pending)
         if self.execution:
             self.prepare_button.setToolTip('고정 경로·현장 기준·실제 FC 상태를 확인합니다. 출발은 별도 클릭입니다.')
             self.static_buttons['static_launch'].setEnabled(self._execution_ready())
@@ -1678,7 +1727,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.rehearsal_button.setText('시험 중' if self.rehearsal.running else '시험 경로 준비')
         self.rehearsal_start_button.setEnabled(self.rehearsal.running and self.rehearsal.ready_hash is not None
                                               and not self.rehearsal.start_sent)
-        self.rehearsal_cancel_button.setEnabled(self.rehearsal.running and not self.rehearsal._stopping)
+        self.rehearsal_cancel_button.setEnabled(self.rehearsal.running and not self.rehearsal._stopping or self.monitor.pending)
         self.check_button.setText('점검 중' if self.preflight.running else
                                   '재점검' if self.preflight.completed_at is not None else '연결 점검')
         self.check_summary.setText('연결 점검 중' if self.preflight.running else
@@ -1755,6 +1804,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.operation_status.setToolTip('\n'.join(str(item) for item in
             (self.node.command_message, control.get('reason', ''), self.turret_feedback.text()) if item))
         self._refresh_connection_checks()
+        self._refresh_station_status()
 
     def _preflight_stopped(self):
         if self._close_pending:
@@ -1765,10 +1815,14 @@ class StationDashboard(camera_dashboard(Dashboard)):
             self._auto_check_timer.stop()
             self._auto_check_deadline = None
             self._close_pending = True
+            self.monitor.close()
         if hasattr(self, 'preflight') and any(check.running for check in self._radio_checks()):
             for check in self._radio_checks():
                 if check.running:
                     check.stop()
+            event.ignore()
+            return
+        if hasattr(self, 'monitor') and self.monitor.running:
             event.ignore()
             return
         super().closeEvent(event)
@@ -2124,13 +2178,19 @@ def main(argv=None):
                           '--config', args.execution_config, '--execute', '--pi-host', args.pi_host,
                           '--telemetry-device', args.telemetry_device,
                           '--telemetry-baud', str(args.telemetry_baud)] if args.execution_config else None)
+    monitor_command = [sys.executable, '-m', 'balloon_locator.station_live_status',
+                       '--pi-host', args.pi_host, '--telemetry-device', args.telemetry_device,
+                       '--telemetry-baud', str(args.telemetry_baud)]
+    if args.execution_config:
+        monitor_command += ['--execution-config', args.execution_config]
     window = StationDashboard(node, preflight_command=command, rehearsal_command=rehearsal_command,
                               prepare_command=prepare_command, execution_config=args.execution_config,
-                              execution_command=execution_command)
+                              execution_command=execution_command, monitor_command=monitor_command)
     if hasattr(window, 'preflight'):
         app.aboutToQuit.connect(window.preflight.stop)
         app.aboutToQuit.connect(window.rehearsal.stop)
         app.aboutToQuit.connect(window.prepare.stop)
+        app.aboutToQuit.connect(window.monitor.close)
         if window.execution:
             app.aboutToQuit.connect(window.execution.stop)
     previous = {sig: signal.signal(sig, lambda *_: window.close()) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -2145,6 +2205,7 @@ def main(argv=None):
             window.preflight.shutdown_after_event_loop()
             window.rehearsal.shutdown_after_event_loop()
             window.prepare.shutdown_after_event_loop()
+            window.monitor.shutdown_after_event_loop()
             if window.execution:
                 window.execution.shutdown_after_event_loop()
         window.close()

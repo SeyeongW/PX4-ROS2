@@ -849,6 +849,7 @@ original = ui.StationDashboard
 class LocalProbeDashboard(original):
     def __init__(self, node, **kwargs):
         kwargs[{runner + '_command'!r}] = [sys.executable, '-u', '-c', {probe!r}]
+        kwargs['monitor_command'] = None
         super().__init__(node, **kwargs)
         ui.QtCore.QTimer.singleShot(20, {starter})
         if {quit_signal is None!r}:
