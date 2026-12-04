@@ -37,7 +37,7 @@ import time
 import cv2
 import numpy as np
 
-from balloon_detector import detect_balloons, parse_hsv_ranges
+from balloon_detector import Detection, detect_balloons, parse_hsv_ranges
 
 
 # Camera Module 3(imx708) 전체 화각 센서 모드. 이 모드로 고정해야 출력 해상도별 fx가 정해진다.
@@ -79,6 +79,10 @@ def run(args):
         cap.set(cv2.CAP_PROP_FPS, args.fps)
 
     ranges = parse_hsv_ranges(args.hsv_ranges)
+    yolo = None
+    if args.hef:
+        from hailo_detector import HailoYolo
+        yolo = HailoYolo(args.hef, conf=args.conf, classes=args.classes)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     dst = (args.host, args.port)
@@ -93,13 +97,21 @@ def run(args):
         h, w = frame.shape[:2]
         cx0, cy0 = w / 2.0, h / 2.0
 
-        dets = detect_balloons(
-            frame, ranges,
-            min_diameter_px=args.min_radius * 2,
-            max_diameter_px=args.max_radius * 2,
-            min_circularity=args.min_circularity,
-            min_fill=args.min_fill,
-        )
+        if yolo is not None:
+            dets = []
+            for x0, y0, x1, y1, sc, _ in yolo.detect(frame):     # score 내림차순
+                d = ((x1 - x0) + (y1 - y0)) / 2.0                # 풍선: 가로/세로 평균을 지름으로
+                if args.min_radius * 2 <= d <= args.max_radius * 2:
+                    dets.append(Detection((x0 + x1) / 2, (y0 + y1) / 2, d, 1.0, sc,
+                                          (x0, y0, x1 - x0, y1 - y0)))
+        else:
+            dets = detect_balloons(
+                frame, ranges,
+                min_diameter_px=args.min_radius * 2,
+                max_diameter_px=args.max_radius * 2,
+                min_circularity=args.min_circularity,
+                min_fill=args.min_fill,
+            )
 
         if dets:
             best = dets[0]                          # score 기준 가장 신뢰도 높은 것
@@ -109,7 +121,13 @@ def run(args):
             payload = struct.pack('<4f', 1.0, dx, dy, r)
 
             if args.display:
-                cv2.circle(frame, (int(best.cx), int(best.cy)), int(r), (0, 255, 0), 2)
+                if yolo is not None:
+                    bx, by, bw, bh = (int(v) for v in best.bbox)
+                    cv2.rectangle(frame, (bx, by), (bx + bw, by + bh), (0, 255, 0), 2)
+                    cv2.putText(frame, f'{best.score:.2f}', (bx, max(by - 5, 15)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                else:
+                    cv2.circle(frame, (int(best.cx), int(best.cy)), int(r), (0, 255, 0), 2)
                 cv2.putText(frame, f'r={r:.0f}px dx={dx:.0f} dy={dy:.0f}',
                             (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
         else:
@@ -132,6 +150,8 @@ def run(args):
                 break
 
     cap.release()
+    if yolo is not None:
+        yolo.close()
     if args.display:
         cv2.destroyAllWindows()
 
@@ -165,6 +185,11 @@ def main():
                     help='원형도 하한 [0-1]')
     ap.add_argument('--min-fill',        type=float, default=0.55,
                     help='채움비 하한 [0-1]')
+    ap.add_argument('--hef', default='',
+                    help='Hailo-8 YOLO 모델(.hef, NMS 포함) 경로. 주면 HSV 대신 YOLO로 검출 (--hsv-ranges 등 무시)')
+    ap.add_argument('--conf', type=float, default=0.3, help='YOLO 신뢰도 하한 [0-1]')
+    ap.add_argument('--classes', type=int, nargs='+', default=None, metavar='ID',
+                    help='YOLO에서 풍선으로 볼 클래스 ID (기본: 전부)')
     ap.add_argument('--display', action='store_true',
                     help='디버그 창 (헤드리스 환경에서는 끌 것)')
 
