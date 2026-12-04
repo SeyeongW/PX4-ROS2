@@ -56,8 +56,8 @@ COAST_TIMEOUT = 1.0          # 비전 끊김 시 마지막 방향으로 유지�
 PN_GAIN = 4.0
 PN_AMAX = 15.0
 PN_FORWARD_ACC = 5.0
-FX = 400.0
-FY = 400.0
+FX = 470.0  # 카메라 수평 초점거리 [px]. Camera Module 3, detector.py 640x360 기준 (4.74mm/1.4um x 640/4608)
+FY = 470.0  # 카메라 수직 초점거리 [px]. 해상도/카메라를 바꾸면 같이 바꿀 것
 TAKEOFF_ALT = 5.0            # 최소 이륙 고도 [m]. 이 고도 도달 후 OFFBOARD 진입, 표적 고도는 비행 중 상승
 LOG = ''                     # 비행 로그 파일 경로 (비어있으면 stdout만)
 
