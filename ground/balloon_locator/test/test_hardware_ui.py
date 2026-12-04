@@ -117,6 +117,72 @@ def test_field_video_and_path_splitter_remains_user_resizable(screen):
     assert window.field_path.isVisible() and window.camera_label.isVisible()
 
 
+def test_top_view_names_drone_and_balloon_without_hiding_coincident_goal(screen):
+    screen()
+    plot = PathOverview()
+    points = [[3., 0., -1.], [6.75, -13.46, 3.71]]
+    plot.set_path({'samples': [{'position': p} for p in points]}, points[-1])
+    assert '위에서 본 경로' in plot.xy.get_title()
+    assert '입체 경로' in plot.xyz.get_title()
+    assert plot.xy.get_aspect() == 1.
+    assert list(plot.xy_line.get_xdata()) == [p[0] for p in points]
+    labels = plot.xy.get_legend_handles_labels()[1]
+    assert '드론 출발점' in labels and '풍선 목표' in labels
+    target, endpoint = plot.markers[1][0], plot.markers[2][0]
+    assert target.get_zorder() > endpoint.get_zorder()
+    assert endpoint.get_markerfacecolor() == 'none'
+    plot.close()
+
+
+def test_three_path_views_share_samples_and_profile_uses_distance_not_time(screen):
+    screen()
+    plot = PathOverview()
+    points = [[0., 0., 0.], [3., 4., 0.], [3., 4., 12.]]
+    plan = dict(samples=[dict(position=p, time_s=i*10.) for i, p in enumerate(points)])
+    plot.set_path(plan, [3., 4., 6.])
+    assert len(plot.canvas.figure.axes) == 3
+    assert list(plot.altitude_line.get_xdata()) == [0., 5., 17.]
+    assert list(plot.altitude_line.get_ydata()) == [0., 0., 12.]
+    assert plot.altitude.get_ylabel() == 'Z [m]'
+    assert '거리' in plot.altitude.get_xlabel() and '고도' in plot.altitude.get_title()
+    assert list(plot.altitude_markers[1].get_xdata()) == [11.]
+    assert list(plot.altitude_markers[1].get_ydata()) == [6.]
+    assert '예상 이동 20.0 s' in plot.summary.text()
+    plot.set_path(plan, [6., 8., 6.])
+    assert '투영' in plot.summary.text()
+    plot.set_path({})
+    assert not len(plot.altitude_line.get_xdata())
+    assert all(not len(line.get_xdata()) for line in plot.altitude_markers)
+    plot.close()
+
+
+def test_three_dimensional_view_stays_fixed_during_mouse_input_resize_and_updates(screen):
+    from matplotlib.backend_bases import MouseEvent
+    screen()
+    plot = PathOverview()
+    plot.resize(700, 600)
+    plot.show()
+    plot.set_path(dict(samples=[dict(position=p) for p in ([0., 0., 0.], [10., 20., 5.])]))
+    QtWidgets.QApplication.processEvents()
+    plot.canvas.draw()
+    view = (plot.xyz.elev, plot.xyz.azim)
+    limits = plot.xyz.get_w_lims()
+    x, y = plot.xyz.bbox.get_points().mean(axis=0)
+    for button in (1, 3):
+        for name, dx, dy in (('button_press_event', 0, 0), ('motion_notify_event', 40, 30),
+                             ('button_release_event', 40, 30)):
+            plot.canvas.callbacks.process(name, MouseEvent(name, plot.canvas, x+dx, y+dy, button=button))
+    assert (plot.xyz.elev, plot.xyz.azim) == view
+    assert plot.xyz.get_w_lims() == limits
+    plot.resize(800, 700)
+    plot.set_path(dict(samples=[dict(position=p) for p in ([0., 0., 0.], [-30., 10., 20.])]))
+    QtWidgets.QApplication.processEvents()
+    assert (plot.xyz.elev, plot.xyz.azim) == view
+    assert not plot.findChildren(QtWidgets.QPushButton)
+    assert any('고정' in label.text() for label in plot.findChildren(QtWidgets.QLabel))
+    plot.close()
+
+
 def test_sensor_sim_preserves_existing_layout_without_preflight(screen):
     node, window = screen('sensor-sim')
     topics = {subscription.topic_name for subscription in node.subscriptions}
@@ -397,7 +463,7 @@ def test_rehearsal_is_manual_and_displays_only_separate_synthetic_path(screen):
     assert window.field_path.planned == []
     assert node.current_usb_status() == before
     assert not window.static_buttons['static_launch'].isEnabled()
-    assert window.flight_connection.text() == 'FC 경로 실행 미구현'
+    assert '실행 설정 없음' in window.flight_connection.text()
     assert not window.rehearsal_start_button.isEnabled() and not window.rehearsal_cancel_button.isEnabled()
     window.resize(1440, 900)
     window.details_button.setChecked(True)
@@ -555,7 +621,7 @@ def test_visible_xy_and_xyz_axes_fit_laptop_viewport(screen, points, details):
     plot.canvas.draw()
     renderer = plot.canvas.get_renderer()
     bounds = plot.canvas.figure.bbox
-    for axes in (plot.xy, plot.xyz):
+    for axes in (plot.xy, plot.altitude, plot.xyz):
         assert axes.get_visible()
         ticks = axes.get_xticklabels()
         assert any(tick.get_visible() and tick.get_text() for tick in ticks)
@@ -1365,6 +1431,108 @@ def test_usb_ack_requires_pending_sequence_and_current_session(screen):
     usb_workflow(node, usb_session_id='new-session',
                  usb_command_ack=dict(sequence=2, accepted=True, reason='old'))
     assert node.usb_pending is None and '세션 변경' in node.command_message
+
+
+def test_lock_request_progress_is_visible_before_physical_zoom_confirmation(screen):
+    node, window = screen()
+    usb_workflow(node, gimbal_control=dict(phase='tracking', can_lock=True,
+        lock_requested=False, zoom=3., zoom_confirmed=True))
+    sent = []
+    node.usb_command_pub = SimpleNamespace(publish=lambda msg: sent.append(json.loads(msg.data)))
+    window.refresh()
+    window.static_buttons['static_lock'].click()
+    assert len(sent) == 1 and sent[0]['action'] == 'lock'
+    assert '락 요청 중' in window.operation_status.text()
+    assert '응답 대기' in window.operation_status.text()
+    assert not window.static_buttons['static_lock'].isEnabled()
+    usb_workflow(node, usb_command_ack=dict(sequence=sent[0]['sequence'], accepted=True, reason='accepted'),
+        gimbal_control=dict(phase='zooming', can_lock=False, lock_requested=True,
+                            zoom=3., zoom_requested=5.5, zoom_confirmed=False))
+    window.refresh()
+    assert '락 수락' in window.operation_status.text() and '줌 확인 대기' in window.operation_status.text()
+    assert '락 확인' not in window.operation_status.text()
+    usb_workflow(node, gimbal_control=dict(phase='locked', can_lock=False,
+        lock_requested=True, zoom=5.5, zoom_confirmed=True))
+    window.refresh()
+    assert '관측 락 확인' in window.operation_status.text()
+    assert not window._prepare_input() and not window.static_buttons['static_launch'].isEnabled()
+    assert not window.field_details.isVisible()
+
+
+@pytest.mark.parametrize('failure', ['rejected', 'timeout'])
+def test_lock_request_failure_is_visible_without_opening_details(screen, failure):
+    node, window = screen()
+    usb_workflow(node)
+    node.usb_command_pub = SimpleNamespace(publish=lambda msg: None)
+    window.refresh()
+    window.static_buttons['static_lock'].click()
+    if failure == 'rejected':
+        usb_workflow(node, usb_command_ack=dict(sequence=node.usb_pending['sequence'],
+                     accepted=False, reason='zoom_pending'))
+        expected = '요청 거부'
+    else:
+        node.usb_pending['deadline'] = time.monotonic() - 1
+        node.poll_command()
+        expected = '응답 시간 초과'
+    window.refresh()
+    assert expected in window.operation_status.text()
+    assert not window.field_details.isVisible()
+    assert not window.static_buttons['static_launch'].isEnabled()
+
+
+@pytest.mark.parametrize('phase,expected', [('blocked', '락 중단'), ('lock_lost', '표적 유실'),
+    ('waiting', '짐벌 응답 대기'), ('tracking', '중앙 정렬 대기')])
+def test_accepted_lock_distinguishes_blocked_lost_waiting_and_centering(screen, phase, expected):
+    node, window = screen()
+    reason = 'absolute zoom rejected; new explicit zoom request required'
+    usb_workflow(node, gimbal_control=dict(phase=phase, lock_requested=True,
+                 zoom=3., zoom_confirmed=False, reason=reason))
+    window.refresh()
+    assert expected in window.operation_status.text()
+    assert '줌 확인 대기' not in window.operation_status.text()
+    assert reason in window.operation_status.toolTip()
+    assert not window.static_buttons['static_launch'].isEnabled()
+
+
+def test_observed_lock_confirmation_supersedes_old_request_timeout(screen):
+    node, window = screen()
+    usb_workflow(node)
+    node.usb_command_pub = SimpleNamespace(publish=lambda msg: None)
+    window.refresh()
+    window.static_buttons['static_lock'].click()
+    sequence = node.usb_pending['sequence']
+    node.usb_pending['deadline'] = time.monotonic() - 1
+    node.poll_command()
+    usb_workflow(node, usb_command_ack=dict(sequence=sequence, accepted=True, reason='accepted'),
+        gimbal_control=dict(phase='locked', lock_requested=True, zoom=5.5, zoom_confirmed=True))
+    window.refresh()
+    assert '관측 락 확인' in window.operation_status.text()
+    assert '응답 시간 초과' not in window.operation_status.text()
+    assert '응답 시간 초과' in window.operation_status.toolTip()
+    assert not window._prepare_input() and not window.static_buttons['static_launch'].isEnabled()
+
+
+def test_launch_disabled_explains_configuration_calibration_and_known_fc_blockers(screen):
+    node, window = screen()
+    usb_workflow(node, rough_preview=rough_path_packet(), field_calibration_valid=False)
+    window.preflight._handle_packet(dict(check='fc', state='fail',
+        detail='현재 PX4 멀티콥터 코드에서 VTOL 기체 형식 미지원',
+        metrics={'reasons': ['multicopter']}))
+    window.preflight._handle_packet(dict(check='clock', state='fail', detail='Pi 시간차 -571986초'))
+    window.refresh()
+    window.resize(1366, 768)
+    QtWidgets.QApplication.processEvents()
+    text = window.flight_connection.text()
+    assert '실행 설정 없음' in text and '카메라 교정 미완료' in text
+    assert '실행기 기체 형식 미지원' in text and '시간차' in text
+    assert '미구현' not in text
+    assert 'VTOL' in window.static_buttons['static_launch'].toolTip()
+    assert '-571986' in window.static_buttons['static_launch'].toolTip()
+    assert not window.static_buttons['static_launch'].isEnabled()
+    assert window._prepare_input() is None and window._execution_binding is None
+    assert not window.field_details.isVisible()
+    assert window.size() == QtCore.QSize(1366, 768)
+    assert window.flight_connection.visibleRegion().boundingRect() == window.flight_connection.rect()
 
 
 @pytest.mark.parametrize('phase', ['waiting', 'ready', 'tracking', 'idle', 'patrolling',

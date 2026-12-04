@@ -114,24 +114,33 @@ class CameraViewport(QtWidgets.QWidget):
 
 
 class PathOverview(QtWidgets.QWidget):
-    """Show the same display-only samples in XY and XYZ; never authorize flight."""
+    """Show one display-only path in XY, distance/Z and fixed XYZ views."""
     def __init__(self):
         super().__init__()
         from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
         from matplotlib.figure import Figure
+        from matplotlib.font_manager import FontProperties
         from matplotlib.ticker import MaxNLocator
+        korean_font = FontProperties(family='Noto Sans CJK JP', size=8)
         self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 6), facecolor='#28292c'))
         self.canvas.setMinimumSize(360, 300)
         self.canvas.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
-        grid = self.canvas.figure.add_gridspec(2, 1, height_ratios=[1, 2])
-        self.xy = self.canvas.figure.add_subplot(grid[0])
-        self.xyz = self.canvas.figure.add_subplot(grid[1], projection='3d')
-        self.xy.set(xlabel='X [m]', ylabel='Y [m]', title='2D · XY')
+        grid = self.canvas.figure.add_gridspec(2, 2, height_ratios=[1, 2])
+        self.xy = self.canvas.figure.add_subplot(grid[0, 0])
+        self.altitude = self.canvas.figure.add_subplot(grid[0, 1])
+        self.xyz = self.canvas.figure.add_subplot(grid[1, :], projection='3d')
+        self.xy.set(xlabel='X [m]', ylabel='Y [m]')
+        self.xy.set_title('위에서 본 경로 · XY', fontproperties=korean_font)
         self.xy.set_aspect('equal', adjustable='datalim')
-        self.xyz.set(xlabel='X [m]', ylabel='Y [m]', zlabel='Z [m]', title='3D · XYZ')
+        self.altitude.set_xlabel('경로 거리 [m]', fontproperties=korean_font)
+        self.altitude.set_ylabel('Z [m]')
+        self.altitude.set_title('이동거리–고도', fontproperties=korean_font)
+        self.xyz.set(xlabel='X [m]', ylabel='Y [m]', zlabel='Z [m]')
+        self.xyz.set_title('입체 경로 · XYZ', fontproperties=korean_font)
         self.xyz.set_proj_type('ortho')
         self.xyz.view_init(elev=24, azim=-60)
-        for axes in (self.xy, self.xyz):
+        self.xyz.disable_mouse_rotation()
+        for axes in (self.xy, self.altitude, self.xyz):
             axes.set_facecolor('#28292c')
             axes.tick_params(colors='#c5c8cd', labelsize=8, pad=2)
             axes.title.set_color('#f0f1f2')
@@ -151,30 +160,33 @@ class PathOverview(QtWidgets.QWidget):
             axis.pane.set_facecolor('#28292c')
             axis.pane.set_edgecolor('#686a70')
         self.xy_line, = self.xy.plot([], [], color='#edbd63', linewidth=2)
+        self.altitude_line, = self.altitude.plot([], [], color='#edbd63', linewidth=2)
         self.xyz_line, = self.xyz.plot([], [], [], color='#edbd63', linewidth=2)
-        self.markers = []
-        for marker, color, label in (('o', '#69b1ff', 'Start'), ('x', '#ff8c91', 'Balloon'),
-                                     ('D', '#72d6aa', 'End')):
-            self.markers.append((self.xy.plot([], [], marker, color=color, label=label)[0],
-                                 self.xyz.plot([], [], [], marker, color=color)[0]))
-        self.xy.legend(loc='upper left', fontsize=8, facecolor='#28292c', edgecolor='#686a70',
-                       labelcolor='#f0f1f2', ncol=3)
+        self.markers, self.altitude_markers = [], []
+        for marker, color, label in (('o', '#69b1ff', '드론 출발점'), ('x', '#ff8c91', '풍선 목표'),
+                                     ('D', '#72d6aa', '경로 끝')):
+            style = dict(color=color, markersize=8, markeredgewidth=1.5,
+                         markerfacecolor='none' if marker == 'D' else color,
+                         zorder=5 if marker == 'x' else 4)
+            self.markers.append((self.xy.plot([], [], marker, label=label, **style)[0],
+                                 self.xyz.plot([], [], [], marker, **style)[0]))
+            self.altitude_markers.append(self.altitude.plot([], [], marker, **style)[0])
         self.canvas.mpl_connect('resize_event', self._fit_axes)
         self._fit_axes()
         self.summary = QtWidgets.QLabel('경로 입력 대기')
         self.summary.setTextFormat(QtCore.Qt.PlainText)
         self.summary.setWordWrap(True)
         self.summary.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        self.reset_button = QtWidgets.QPushButton('시점 초기화')
-        self.reset_button.clicked.connect(self.reset_view)
-        controls = QtWidgets.QHBoxLayout()
-        controls.addWidget(QtWidgets.QLabel('3D: 드래그로 회전'), 1)
-        controls.addWidget(self.reset_button)
+        legend = QtWidgets.QLabel('<span style="color:#69b1ff">● 드론 출발점</span>　'
+            '<span style="color:#ff8c91">× 풍선 목표</span>　'
+            '<span style="color:#72d6aa">◇ 경로 끝</span>　· 3D 고정 시점')
+        legend.setWordWrap(True)
+        legend.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
         layout.addWidget(self.canvas, 1)
-        layout.addLayout(controls)
+        layout.addWidget(legend)
         layout.addWidget(self.summary)
         self.planned, self.actual, self.target = [], [], None
         self._signature = None
@@ -183,11 +195,7 @@ class PathOverview(QtWidgets.QWidget):
         # Keep text-sized margins when opening details reduces the plot height.
         height = max(self.canvas.height(), 300)
         self.canvas.figure.subplots_adjust(left=.13, right=.89, bottom=65/height,
-            top=1-30/height, hspace=110/max(height-150, 1))
-
-    def reset_view(self):
-        self.xyz.view_init(elev=24, azim=-60)
-        self.canvas.draw_idle()
+            top=1-30/height, hspace=110/max(height-150, 1), wspace=.55)
 
     def set_path(self, plan, target=None, state=''):
         points = [row['position'] for row in plan.get('samples', [])]
@@ -198,12 +206,28 @@ class PathOverview(QtWidgets.QWidget):
         self._signature = signature
         self.planned, self.target = points, target
         self.xy_line.set_data([p[0] for p in points], [p[1] for p in points])
+        distances = [0.] if points else []
+        for a, b in zip(points, points[1:]):
+            distances.append(distances[-1] + math.dist(a, b))
+        self.altitude_line.set_data(distances, [p[2] for p in points])
         self.xyz_line.set_data_3d(*zip(*points) if points else ([], [], []))
+        target_distance, projection_error = None, 0.
+        if points and vector(target):
+            projections = [(math.dist(points[0], target), 0.)]
+            for i, (a, b) in enumerate(zip(points, points[1:])):
+                delta = [q-p for p, q in zip(a, b)]
+                norm2 = sum(d*d for d in delta)
+                fraction = max(0., min(1., sum((t-p)*d for t, p, d in zip(target, a, delta)) / norm2)) if norm2 else 0.
+                projected = [p+fraction*d for p, d in zip(a, delta)]
+                projections.append((math.dist(projected, target), distances[i]+fraction*math.sqrt(norm2)))
+            projection_error, target_distance = min(projections)
         marker_points = (points[0], target, points[-1]) if points else (None, None, None)
-        for (xy, xyz), point in zip(self.markers, marker_points):
+        marker_distances = (0., target_distance, distances[-1]) if points else (None, None, None)
+        for (xy, xyz), altitude, point, along in zip(self.markers, self.altitude_markers, marker_points, marker_distances):
             valid = vector(point)
             xy.set_data([point[0]], [point[1]]) if valid else xy.set_data([], [])
             xyz.set_data_3d([point[0]], [point[1]], [point[2]]) if valid else xyz.set_data_3d([], [], [])
+            altitude.set_data([along], [point[2]]) if valid else altitude.set_data([], [])
         if not points:
             self.summary.setText(state or '경로 입력 대기')
         else:
@@ -211,6 +235,9 @@ class PathOverview(QtWidgets.QWidget):
             self.xy.relim()
             self.xy.autoscale_view()
             self.xy.margins(.12)
+            self.altitude.relim()
+            self.altitude.autoscale_view()
+            self.altitude.margins(.12)
             spans = []
             for axis, setter in enumerate((self.xyz.set_xlim, self.xyz.set_ylim, self.xyz.set_zlim)):
                 low, high = min(p[axis] for p in visible), max(p[axis] for p in visible)
@@ -219,16 +246,18 @@ class PathOverview(QtWidgets.QWidget):
                 setter(center-span/2, center+span/2)
                 spans.append(span)
             self.xyz.set_box_aspect(spans, zoom=.92)
-            distance = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
             z = [point[2] for point in points]
-            summary = f'길이 {distance:.1f} m · 고도 {min(z):.1f}–{max(z):.1f} m'
+            summary = f'길이 {distances[-1]:.1f} m · 고도 {min(z):.1f}–{max(z):.1f} m'
             if times and all(type(t) in (int, float) and math.isfinite(t) for t in times):
                 summary += f' · 예상 이동 {times[-1] - times[0]:.1f} s'
             elapsed = plan.get('planning_ms')
             if type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0:
                 summary += f' · 계산 {elapsed:.1f} ms'
+            if projection_error > .05:
+                summary += ' · 표적은 경로 밖 (고도도에 투영 표시)'
             self.summary.setText(summary + (' · ' + state if state else ''))
-        self.summary.setToolTip(self.summary.text())
+        self.summary.setToolTip(self.summary.text() + '\n경로 거리는 3D 샘플의 누적 길이입니다. '
+            '고도도의 풍선 위치는 경로의 가장 가까운 지점에 투영하며, Z는 입력 좌표계의 높이입니다.')
         self.canvas.draw_idle()
 
 
@@ -1280,12 +1309,14 @@ class StationDashboard(camera_dashboard(Dashboard)):
             if self.node.station_mode == 'usb' or action == 'static_launch':
                 button.setText(label)
             if action == 'static_launch':
-                button.setToolTip('기체 제어 미연결 · 실제 출발 명령 전송은 아직 구현되지 않았습니다.')
+                button.setToolTip('실행 설정과 교정된 경로·FC 검증이 필요합니다.')
             actions.addWidget(button)
             button.show()
-        self.flight_connection = QtWidgets.QLabel('FC 경로 실행 미구현')
+        self.flight_connection = QtWidgets.QLabel('출발 불가 · 실행 설정 없음')
         self.flight_connection.setProperty('role', 'muted')
-        actions.addWidget(self.flight_connection)
+        self.flight_connection.setTextFormat(QtCore.Qt.PlainText)
+        self.flight_connection.setWordWrap(True)
+        self.flight_connection.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         actions.addStretch()
         self.details_button = QtWidgets.QPushButton('상세')
         self.details_button.setCheckable(True)
@@ -1295,8 +1326,11 @@ class StationDashboard(camera_dashboard(Dashboard)):
         footer = QtWidgets.QHBoxLayout()
         self.operation_status = QtWidgets.QLabel('짐벌 대기')
         self.operation_status.setProperty('role', 'muted')
-        footer.addWidget(self.operation_status)
-        footer.addStretch()
+        self.operation_status.setTextFormat(QtCore.Qt.PlainText)
+        self.operation_status.setWordWrap(True)
+        self.operation_status.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        footer.addWidget(self.operation_status, 2)
+        footer.addWidget(self.flight_connection, 3)
         self.flight_connection.setToolTip('연결 점검과 경로 준비는 비행 승인이나 이륙 명령이 아닙니다.')
         layout.addLayout(footer)
         self.preflight = ConnectionCheck(self, preflight_command)
@@ -1643,8 +1677,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
             if self.execution.running:
                 # STOP remains reachable even when the camera has disappeared.
                 self.static_buttons['static_abort'].setEnabled(True)
-            self.flight_connection.setText('Pi 실행 상태 · 상세 확인')
-            self.flight_connection.setToolTip(self.execution.detail)
+        self._refresh_flight_status(displayed_states)
         self.rehearsal_button.setText('시험 중' if self.rehearsal.running else '시험 경로 준비')
         self.rehearsal_start_button.setEnabled(self.rehearsal.running and self.rehearsal.ready_hash is not None
                                               and not self.rehearsal.start_sent)
@@ -1656,6 +1689,36 @@ class StationDashboard(camera_dashboard(Dashboard)):
             '재점검 필요' if outdated or 'stale' in displayed_states else
             '연결 확인 완료' if self.preflight.connection_ready and all(state == 'pass' for state in displayed_states) else
             '연결 점검 미완료' if self.preflight.completed_at is not None else '연결 점검 대기')
+
+    def _refresh_flight_status(self, check_states):
+        """Explain the existing gates; this display never grants START permission."""
+        blockers, details = [], []
+        if self.execution is None:
+            blockers.append('실행 설정 없음' if self.node.station_mode == 'usb' else '관측 전용 모드')
+        else:
+            details.append(self.execution.detail)
+        if self.node.station_mode == 'usb' and self.node.current_usb_status().get('field_calibration_valid') is not True:
+            blockers.append('카메라 교정 미완료')
+        for (key, title), state in zip(CONNECTION_CHECKS.items(), check_states):
+            result = self.preflight.results.get(key, {})
+            if state != 'pass':
+                details.append(self.check_detail_labels[key].text())
+            if state in ('fail', 'stale'):
+                reasons = result.get('metrics', {}).get('reasons', [])
+                blockers.append('실행기 기체 형식 미지원' if key == 'fc' and state == 'fail'
+                                and isinstance(reasons, list) and 'multicopter' in reasons else
+                                'Pi 시간차 확인 필요' if key == 'clock' and state == 'fail' else title + ' 재점검')
+        if self.execution and self.execution.running and self.execution.start_sent:
+            text = self.execution.detail
+        elif self.static_buttons['static_launch'].isEnabled():
+            text = '출발 가능 · 경로·FC 검증됨'
+        else:
+            text = '출발 불가 · ' + (' · '.join(blockers) if blockers else
+                '교정된 경로·관측 락 대기' if self._prepare_input() is None else self.execution.detail)
+        self.flight_connection.setText(text)
+        detail = '\n'.join([text, *details])
+        self.flight_connection.setToolTip(detail)
+        self.static_buttons['static_launch'].setToolTip(detail)
 
     def _refresh_field(self, image, control):
         now = time.monotonic()
@@ -1676,8 +1739,26 @@ class StationDashboard(camera_dashboard(Dashboard)):
         zoom = control.get('zoom')
         zoom_text = (f' · {zoom:g}×' if control.get('zoom_confirmed') is True
                      and type(zoom) in (int, float) and math.isfinite(zoom) and zoom > 0 else '')
-        self.operation_status.setText('짐벌 ' + phase + zoom_text)
-        self.operation_status.setToolTip(self.turret_feedback.text())
+        status = '짐벌 ' + phase + zoom_text
+        pending = self.node.usb_pending
+        confirmed = (control.get('phase') == 'locked' and control.get('zoom_confirmed') is True
+                     and type(zoom) in (int, float) and math.isfinite(zoom)
+                     and math.isclose(zoom, 5.5, abs_tol=.11))
+        if pending is not None and pending.get('action') == 'lock':
+            status += ' · 락 요청 중 · 응답 대기'
+        elif confirmed:
+            status += ' · 관측 락 확인'
+        elif any(word in self.node.command_message for word in ('요청 거부', '응답 시간 초과', '세션 변경')):
+            status += ' · ' + self.node.command_message
+        elif control.get('lock_requested') is True:
+            progress = {'blocked': '락 중단 · 상세 사유 확인', 'lock_lost': '표적 유실 · 락 해제 필요',
+                'waiting': '짐벌 응답 대기', 'tracking': '락 수락 · 중앙 정렬 대기',
+                'centering': '락 수락 · 중앙 정렬 대기', 'zooming': '락 수락 · 5.5× 줌 확인 대기',
+                'reacquiring': '표적 재탐색'}.get(control.get('phase'), '락 상태 확인 대기')
+            status += ' · ' + progress
+        self.operation_status.setText(status)
+        self.operation_status.setToolTip('\n'.join(str(item) for item in
+            (self.node.command_message, control.get('reason', ''), self.turret_feedback.text()) if item))
         self._refresh_connection_checks()
 
     def _preflight_stopped(self):

@@ -25,9 +25,13 @@ balloon-station
 ```
 
 이 명령은 이 노트북의 `~/.local/bin/balloon-station`에서 기존 실행기를 호출합니다.
-명령을 찾지 못하면 다음 절대 경로를 사용합니다.
+다른 PC에서는 바로가기가 자동으로 만들어지지 않습니다. 저장소 루트에서 다음 명령을
+사용하거나, 이 노트북에서는 아래 절대 경로를 사용합니다. 둘 중 하나만 실행합니다.
 
 ```bash
+bash ground/tools/run_field_station.sh
+
+# 이 노트북의 절대 경로
 /home/xogus/px4_ros2/.upstream/main/ground/tools/run_field_station.sh
 ```
 
@@ -91,13 +95,19 @@ FC 좌표 변환은 별도 원점·북쪽 방향·지면고도·기준 revision�
 휴대폰 사진은 탐지·중앙 조준 시험용입니다. 실물 풍선 지름을 사진에 대입한 거리는
 휴대폰까지의 측정 거리가 아니므로 실측 경로·비행 좌표 검증으로 해석하지 않습니다.
 
-실물 UI는 지상 짐벌 영상을 전체 폭으로 표시하며 드론 내장 카메라 영상을 구독하지 않습니다.
-상세 점검 결과·경로 조건·기록은 **상세**에서 확인합니다.
+실물 UI는 왼쪽에 지상 짐벌 영상, 오른쪽에 XY 평면·누적거리/고도·고정 시점 XYZ 경로를 함께 표시합니다.
+드론 내장 카메라 영상은 구독하지 않습니다. [`drone/detector.py`](../drone/detector.py)의
+`--display`는 Pi 로컬 디버그 창이고, UDP 송신은 검출 여부·중심 오프셋·반지름 16바이트뿐입니다.
+노트북으로 영상 프레임을 보내지는 않습니다. 상세 점검 결과·경로 조건·기록은 **상세**에서 확인합니다.
 **드론 출발** 버튼은 항상 보이며, 기본 실행은 현장 프로필과
 FC 실행 설정이 없어 비활성입니다. `--field-profile`과 `--execution-config`를 명시한
 경우에만 실행기를 연결하고, 최신 FC 상태·좌표 기준·경로 승인 조건을 검사합니다.
 조건을 만족해도 사용자가 출발을 눌러야 합니다. 설정과 검증 범위는
 [실기체 안내](HARDWARE_GUIDE.md)를 참고하세요.
+현재 선택형 FC 실행기는 일반 멀티콥터 전용입니다. **4로터 테일시터 VTOL은 아직 지원·검증이
+완료되지 않았으며**, `drone/`의 별도 테일시터 코드가 존재해도 현재 UI의 출발 조건을 통과하지 않습니다.
+실비행 전에는 FC의 모터 기하·추력축·출력 배정을 실제 기체와 대조해야 합니다.
+카메라 교정·공통 좌표 기준·실행 프로필과 FC 상태 조건을 임의로 완화해 출발시키지 않습니다.
 실행 설정의 전체 필드는 [`field_execution.template.json`](balloon_locator/config/field_execution.template.json)에
 있습니다. 미측정 값이 비어 있는 작성용 파일이며, 그대로는 출발 준비를 통과하지 않습니다.
 
@@ -110,8 +120,9 @@ FC 실행 설정이 없어 비활성입니다. `--field-profile`과 `--execution
 MC **시뮬 설정**이며 실기체 기본값으로 적용하지 않습니다. 실제 FC 위치 수신이나 드론
 추종 시험이 아니며, Pi에는 상시 실행기나 파일을 설치하지 않습니다.
 
-경로 탭은 교정된 경로를 우선 표시하고, 그것이 없으면 미교정 추정 경로를 별도로 표시합니다.
-추정 경로의 최초 유효 계산 시 탭이 한 번 열리며 관측 유실과 고정 상태를 구분합니다.
+오른쪽 경로 패널은 교정된 경로를 우선 표시하고, 그것이 없으면 미교정 추정 경로를 별도로 표시합니다.
+세 그래프는 같은 경로를 표시하며 관측 유실과 고정 상태를 구분합니다. 입력 조건과 다음 조치는
+**상세 → 경로 조건**에서 확인합니다.
 실측 명령 초안이 만료돼도 이미 만든
 경로는 검토용으로 남고 재검증 필요를 표시합니다. 줌 변경·락 해제 등으로 경로가 무효화되면
 지웁니다. 준비된 경로도 현재 좌표 관측이 만료되면 재검증 필요로 표시하며, 새 관측을 받아도
@@ -178,6 +189,66 @@ NTP 활성 표시만으로 통과시키지 않으며 시간을 자동 변경하�
 UI·좌표 추정·송신 사이의 고정 토픽입니다. 브리지 설정에서 다른 이름을 지정하면
 `--check`와 실제 실행의 사전 검사에서 오류로 차단합니다.
 
+### 터미널에서 연결 점검과 로컬 모의 검사
+
+보통은 UI의 **연결 점검**을 사용합니다. 터미널에서 모듈을 직접 실행할 때는 저장소
+루트에서 ROS와 소스 경로를 먼저 설정합니다. 이 설정은 현재 터미널에만 적용됩니다.
+선택한 Python에 `rclpy`, ROS 메시지, `pymavlink`, `pyserial`이 필요합니다. 이 노트북의
+`python3`에는 설치되어 있습니다. 가상환경을 쓰는 PC에서는 아래 `python3`를 해당 환경의
+Python 경로로 바꿉니다. 로컬 모의 검사에는 추가로 NumPy와 pytest가 필요합니다.
+
+```bash
+source /opt/ros/humble/setup.bash
+export PYTHONPATH="$PWD/ground/balloon_locator:$PWD/ground/support/jol_perception:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+기본 USB 관제와 같은 ROS 도메인·전송 설정으로 점검하려면 다음을 사용합니다.
+`balloon-pi`는 이 노트북에 등록한 SSH 별칭이므로 다른 PC에서는 해당 이름을 등록하거나
+실제 SSH 대상으로 바꿉니다. UI 점검과 터미널 점검을 동시에 실행하지 않습니다.
+
+```bash
+ROS_DOMAIN_ID=187 ROS_LOCALHOST_ONLY=0 \
+FASTRTPS_DEFAULT_PROFILES_FILE="$PWD/ground/balloon_locator/config/fastdds_local_video.xml" \
+python3 -m balloon_locator.station_preflight --pi-host balloon-pi
+```
+
+이 명령은 SSH와 실제 RF 모뎀을 점검하고 FC 수신 상태를 읽습니다. ARM·이륙·경로 추종
+명령은 보내지 않습니다. USB 포트·baud가 다르면 `--telemetry-device`·`--telemetry-baud`를
+명시합니다. 명령 형식만 확인하려면 `--help`를 붙입니다.
+
+다음 검사는 Pi·카메라·RF 모뎀 없이 합성 입력으로 근사 경로 계산과 모의 경로 전송 프로토콜을
+검사합니다. 실제 장비 송수신이나 실제 비행 성공을 뜻하지 않습니다.
+
+```bash
+python3 - <<'PY'
+import os
+import subprocess
+import sys
+import tempfile
+
+with tempfile.TemporaryDirectory(prefix='balloon_check_') as directory:
+    subprocess.run([
+        sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
+        '--basetemp', directory + '/pytest',
+        'ground/balloon_locator/test/test_rough_path.py',
+        'ground/balloon_locator/test/test_station_rehearsal.py',
+    ], env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1', ROS_LOG_DIR=directory), check=True)
+PY
+```
+
+센서 시뮬레이션 명령은 저장소 루트에서 다음과 같습니다. Gazebo Classic과 패키지 의존성이
+필요하며, 영상 렌더링·탐지·좌표만 실행합니다. 실물 장치나 PX4 FC에는 연결하지 않습니다.
+
+```bash
+bash ground/tools/run_sensor_sim.sh --seed 42 --radius 50 \
+  --height-min 5 --height-max 20 --sway-amplitude 0.5 --seconds 60
+```
+
+`--sway-amplitude 0.5`는 중심에서 좌우 ±0.5m, 전체 이동 폭 1m입니다. `--seconds`는
+시험 1회당 실제 경과시간 제한입니다. 기본 OpenCV 모드와 학습 모델을 쓰는
+`--detector-backend yolo_opencv` 모드는 구분하며, YOLO에는 모델 경로·클래스·GPU 환경을
+따로 지정해야 합니다. 세부 옵션은 `bash ground/tools/run_sensor_sim.sh --help`에서 확인합니다.
+
 ### 좌표 기록
 
 기본 자동 기록은 꺼져 있습니다. 관측 UI에서 저장 상위 폴더를 확인한 뒤 **UI 기록 시작**을
@@ -201,9 +272,11 @@ Pi 경로 보관과 실제 FC 비행 실행은 별개이며 현재 실제 실행
 | 위치 | 책임 |
 |---|---|
 | `balloon_locator/balloon_locator/` | 영상 입력, 공통 검출·좌표 추정, 짐벌/송신, UI 어댑터, 센서 시뮬레이션 및 MC 임무 |
-| `balloon_locator/config/`, `launch/` | 실측값을 넣는 하드웨어 설정과 명시적인 시뮬레이션 프로파일 |
+| `balloon_locator/config/`, `balloon_locator/launch/` | 실측값을 넣는 하드웨어 설정과 명시적인 시뮬레이션 프로파일 |
 | `support/jol_perception/`, `support/jol_sim/` | 이 저장소에 포함한 UI·경로·MAVROS·Gazebo 지원 코드. 외부 workspace 설치본을 요구하지 않음 |
-| `../drone/`, `tools/tailsitter_guidance.py` | 별도 legacy 실험. 기본 MC 경로의 실기체 실행부가 아님 |
+| `../drone/` | 공통 MAVLink 도구, 온보드 탐지, 별도 기존 기체 실행기. 현재 지상국의 선택형 MC 실행과 테일시터 실행은 구분 |
+| `balloon_locator/balloon_locator/station_*.py`, `field_*.py` | 지상 UI의 SSH/RF 점검·경로 보관·선택형 Pi/FC 실행. 일부 코드는 SSH로 Pi에서 임시 실행 |
+| `tools/tailsitter_guidance.py` | 별도 기존 테일시터 실험. 기본 MC 경로의 실기체 실행부가 아님 |
 | [실행·빌드](docs/run.md), [하드웨어](HARDWARE_GUIDE.md) | 설치와 모드별 운용 설명 |
 | [과거 알고리즘](ALGORITHMS.md), [과거 동역학 조건](docs/dynamics.md), [과거 검증](docs/validation.md) | 당시 설계·조건·결과. 현재 기본값이나 새 실험 통과 근거로 사용하지 않음 |
 

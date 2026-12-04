@@ -1108,6 +1108,61 @@ def test_rough_preview_throttles_and_freezes_only_fresh_locked_55x(calibrated_ap
     assert node.rough_preview_status()['stale']
 
 
+def test_first_fresh_55x_lock_freezes_without_waiting_for_preview_throttle(calibrated_app, monkeypatch):
+    node = calibrated_app[0]
+    clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
+    state['zoom'] = 5.5
+    details.update(phase='centering', zoom=5.5, lock_requested=True)
+    node.update_rough_preview(frame, visual)
+    assert node.rough_preview['geometry_ready'] and not node.rough_preview['frozen']
+    before = node.rough_preview['target_world'][:]
+    clock[0] += .1
+    frame.sequence += 1
+    frame.received_monotonic = state['monotonic'] = clock[0]
+    state['yaw'] = 5.
+    details['phase'] = 'locked'
+    node.update_rough_preview(frame, visual)
+    assert node.rough_preview_status()['frozen']
+    assert node.rough_preview['source_sequence'] == frame.sequence
+    assert node.rough_preview['target_world'] != before
+    frozen = node.rough_preview['target_world'][:]
+    clock[0] += .1
+    frame.received_monotonic = state['monotonic'] = clock[0]
+    state['yaw'] = 10.
+    node.update_rough_preview(frame, visual)
+    assert node.rough_preview['target_world'] == frozen
+    assert not node.rough_preview['command_ready'] and node.rough_preview['command'] is None
+
+
+def test_rejected_first_lock_sample_does_not_disable_preview_rate_limit(calibrated_app, monkeypatch):
+    from balloon_locator import rough_path
+    node = calibrated_app[0]
+    clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
+    original = rough_path.estimate_rough_path
+    calls = []
+    def compute(*args, **kwargs):
+        calls.append(clock[0])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(rough_path, 'estimate_rough_path', compute)
+    state.update(zoom=5.5, pitch=-20.)
+    details.update(zoom=5.5, lock_requested=True)
+    node.update_rough_preview(frame, visual)
+    assert not node.rough_preview['geometry_ready']
+    details['phase'] = 'locked'
+    for _ in range(5):
+        clock[0] += .1
+        frame.received_monotonic = state['monotonic'] = clock[0]
+        node.update_rough_preview(frame, visual)
+    assert len(calls) == 2  # Periodic preview plus one immediate lock attempt.
+    assert not node.rough_preview['frozen'] and not node.rough_preview['command_ready']
+    clock[0] += 1.
+    frame.received_monotonic = state['monotonic'] = clock[0]
+    node.update_rough_preview(frame, visual)
+    assert len(calls) == 3
+    node.clear_rough_preview()
+    assert not node._rough_lock_computed
+
+
 def test_real_gimbal_workflow_tracking_phase_restores_3x_preview_after_zoom(calibrated_app, monkeypatch):
     node = calibrated_app[0]
     clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)

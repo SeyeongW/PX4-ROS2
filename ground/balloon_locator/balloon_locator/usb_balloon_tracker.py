@@ -683,6 +683,7 @@ class UsbBalloonTracker(Node):
         self.rough_preview = None
         self._rough_computed_at = -math.inf
         self._rough_observed_at = None
+        self._rough_lock_computed = False
 
     def update_rough_preview(self, frame, visual):
         """Independent display geometry: never updates the mission or locator."""
@@ -718,16 +719,19 @@ class UsbBalloonTracker(Node):
         self._rough_observed_at = frame.received_monotonic
         if self.rough_preview and self.rough_preview.get('frozen'):
             return
-        if 0 <= now-self._rough_computed_at < 1.:
-            return  # Planning is bounded to 1 Hz, independent of detector FPS.
+        locked = (control.get('lock_requested') and control.get('phase') == 'locked'
+                  and math.isclose(state['zoom'], 5.5, abs_tol=.11))
+        if 0 <= now-self._rough_computed_at < 1. and not (locked and not self._rough_lock_computed):
+            return  # Periodic previews stay at 1 Hz, independent of detector FPS.
+        # Freeze the first fresh locked sample, not the next periodic preview.
+        # A rejected lock sample gets only this one immediate attempt.
+        self._rough_lock_computed |= bool(locked)
         from .rough_path import estimate_rough_path
         result = estimate_rough_path(self._detector_status['visual_observed_bbox'],
             (self.args.width, self.args.height), self.args.balloon_diameter_m,
             self.args.rough_hfov_deg, state['zoom'], state, home_world=self.args.rough_home)
         result.update(stamp=frame.received_ns*1e-9, source_sequence=frame.sequence,
-            frozen=bool(result['geometry_ready'] and control.get('lock_requested')
-                        and control.get('phase') == 'locked'
-                        and math.isclose(state['zoom'], 5.5, abs_tol=.11)))
+            frozen=bool(result['geometry_ready'] and locked))
         result['assumptions'].update(attitude_time_basis='host_receive_near_frame',
             attitude_frame_gap_sec=abs(pose_stamp-frame.received_monotonic))
         self.rough_preview = result
