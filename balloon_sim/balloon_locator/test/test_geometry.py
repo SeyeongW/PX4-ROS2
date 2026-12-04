@@ -24,7 +24,7 @@ def test_range_and_roundtrip_position():
     r = np.linalg.norm(truth)
     az = np.degrees(np.arctan2(truth[1], truth[0]))
     el = np.degrees(np.arcsin(-truth[2] / r))
-    diameter_px = 0.3 * f / r
+    diameter_px = 0.3 * f / np.sqrt(r * r - .15 ** 2)
     pos, cov, rng = g.locate_balloon(
         960, 540, diameter_px, width_px=1920, height_px=1080, hfov_deg_at_1x=80.0, zoom=2.0,
         az_deg=az, el_deg=el, balloon_diameter_m=0.3, offset_ned=(1, 2, 3))

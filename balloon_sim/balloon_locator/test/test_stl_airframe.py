@@ -63,11 +63,13 @@ def test_nose_camera_has_independent_rgb_stream_and_matches_optical_frame(assemb
     np.testing.assert_allclose(Rotation.from_euler('xyz', pose[3:]).as_matrix()
                                @ optical_axes_in_sensor, np.eye(3), atol=1e-12)
     np.testing.assert_allclose(report['onboard_camera']['sensor_rpy_rad'], pose[3:])
-    assert sensor.findtext('update_rate') == '15'
+    camera = stl_airframe.load_profile(PROFILE)['onboard_camera']
+    assert float(sensor.findtext('update_rate')) == camera['update_rate_hz']
     assert float(sensor.findtext('camera/horizontal_fov')) == pytest.approx(np.deg2rad(66))
     assert sensor.findtext('camera/image/width') == '640'
     assert sensor.findtext('camera/image/height') == '360'
     assert float(sensor.findtext('camera/clip/near')) == .001
+    assert float(sensor.findtext('camera/clip/far')) == camera['far_clip_m']
     plugin = sensor.find('plugin')
     assert plugin.get('filename') == 'libgazebo_ros_camera.so'
     assert plugin.findtext('camera_name') == 'onboard_camera'
@@ -118,7 +120,7 @@ def test_invalid_cutaway_transparency_rejected(value):
 
 @pytest.mark.parametrize('key,value', [
     ('width', 0), ('height', 360.5), ('horizontal_fov_deg', 180),
-    ('near_clip_m', 101), ('update_rate_hz', float('inf')),
+    ('near_clip_m', 0), ('update_rate_hz', float('inf')),
     ('pcb_size_mm', [25, -1, 23]), ('optical_center_source_mm', [0, float('nan'), 0]),
 ])
 def test_invalid_camera_profile_rejected(tmp_path, key, value):
@@ -126,6 +128,47 @@ def test_invalid_camera_profile_rejected(tmp_path, key, value):
     path = tmp_path/'invalid.json'; path.write_text(json.dumps(c))
     with pytest.raises(ValueError):
         stl_airframe.load_profile(path)
+
+
+@pytest.mark.parametrize('key,maximum', [
+    ('heading_turn_min_height_m', 3.), ('heading_max_rate_deg_s', 90.),
+])
+@pytest.mark.parametrize('value', ['bad', None, True, 0., -1., float('nan'), float('inf'), 'above_maximum'])
+def test_invalid_heading_limits_rejected_before_adapter_start(tmp_path, key, maximum, value):
+    from balloon_locator.stl_runtime import multicopter_profile
+    config = json.loads(PROFILE.read_text())
+    config['flight_parameters'][key] = maximum + .01 if value == 'above_maximum' else value
+    path = tmp_path/'heading.json'; path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match=key):
+        multicopter_profile(path, keep_flight_parameters=True)
+
+
+@pytest.mark.parametrize('value', ['bad', None, True, float('nan'), float('inf')])
+def test_heading_offset_requires_finite_numeric_angle(tmp_path, value):
+    config = json.loads(PROFILE.read_text()); config['flight_parameters']['heading_offset_rad'] = value
+    path = tmp_path/'heading.json'; path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match='heading_offset_rad'):
+        stl_airframe.load_profile(path)
+
+
+def test_heading_boundary_values_and_signed_offset_remain_supported(tmp_path):
+    config = json.loads(PROFILE.read_text())
+    config['flight_parameters'].update(heading_turn_min_height_m=3., heading_max_rate_deg_s=90.,
+                                      heading_offset_rad=-np.pi)
+    path = tmp_path/'heading.json'; path.write_text(json.dumps(config))
+    assert stl_airframe.load_profile(path)['flight_parameters'] == config['flight_parameters']
+
+
+@pytest.mark.parametrize('near_fraction', [.99, 1., 1.01])
+def test_camera_clip_planes_follow_profile_far_distance(tmp_path, near_fraction):
+    c = json.loads(PROFILE.read_text())
+    c['onboard_camera']['near_clip_m'] = c['onboard_camera']['far_clip_m'] * near_fraction
+    path = tmp_path/'clipping.json'; path.write_text(json.dumps(c))
+    if near_fraction < 1.:
+        assert stl_airframe.load_profile(path)['onboard_camera'] == c['onboard_camera']
+    else:
+        with pytest.raises(ValueError, match='valid_camera_FOV_and_clipping_required'):
+            stl_airframe.load_profile(path)
 
 
 def test_total_mass_center_and_tensor_include_rotors_and_gps(assembled):
@@ -170,11 +213,15 @@ def test_force_motors_and_sensor_plugins_drive_model(assembled):
     plugins = [p.get('filename') for p in model.iter('plugin')]
     assert any(p.endswith('libgazebo_imu_plugin.so') for p in plugins)
     assert any(p.endswith('libgazebo_gps_plugin.so') for p in plugins)
-    assert any('LiftDrag' in p for p in plugins)
+    assert not any('LiftDrag' in p for p in plugins)
     assert not any('airspeed' in p for p in plugins)
-    assert report['px4_parameters']['SYS_AUTOSTART'] == 1045
-    assert report['px4_parameters']['CA_AIRFRAME'] == 4
-    assert report['px4_sim_model'] == 'gazebo-classic_quadtailsitter'
+    assert report['px4_parameters']['SYS_AUTOSTART'] == 10015
+    assert report['px4_parameters']['CA_AIRFRAME'] == 0
+    # Classic GPS keeps a 120 ms FIFO; PX4's generic MAVLink SITL default is 10 ms.
+    assert report['px4_parameters']['EKF2_GPS_DELAY'] == 120.0
+    assert report['px4_sim_model'] == 'gazebo-classic_iris'
+    assert report['vehicle_kind'] == 'multicopter'
+    assert report['experimental_unmeasured_aerodynamics'] is False
     assert report['hover_allocation_rank'] == 4
     assert report['max_static_thrust_to_weight'] > 3
     assert report['flight_verified'] is False
@@ -182,6 +229,16 @@ def test_force_motors_and_sensor_plugins_drive_model(assembled):
     assert report['vehicle_pose_actuation'] is False
     assert 'flight_parameters' not in report
     assert len(model.findall("plugin[@name='mavlink_interface']/control_channels/channel")) == 4
+
+
+def test_legacy_tailsitter_physics_requires_explicit_opt_in(assembled):
+    model, report = stl_airframe.build_model(SIM, PX4, PLUGINS, PLUGINS, PROFILE, ASSETS,
+                                            experimental_tailsitter=True)
+    assert report['experimental_unmeasured_aerodynamics'] is True
+    assert report['vehicle_kind'] == 'tailsitter'
+    assert report['px4_parameters']['SYS_AUTOSTART'] == 1045
+    assert report['px4_parameters']['CA_AIRFRAME'] == 4
+    assert len([p for p in model.findall('plugin') if 'LiftDrag' in p.get('filename', '')]) == 2
 
 
 def test_contact_and_propeller_envelope_not_smaller_than_geometry(assembled):
@@ -235,8 +292,39 @@ def test_truncated_mesh_is_rejected(tmp_path):
         stl_airframe._mesh_bounds(path, np.zeros(3), .001)
 
 
-@pytest.mark.parametrize('change', ['geometry_override', 'small_planning_radius', 'unsafe_envelope', 'nonboolean_option'])
-def test_unsafe_profile_overrides_rejected(tmp_path, change):
+@pytest.fixture
+def profile_validation_px4(tmp_path):
+    """Supply XML/plugin paths only; profile validation does not run Gazebo."""
+    source = tmp_path/'px4/Tools/simulation/gazebo-classic/sitl_gazebo-classic'
+    iris = source/'models/iris/iris.sdf.jinja'
+    gps = source/'models/gps/gps.sdf'
+    iris.parent.mkdir(parents=True); gps.parent.mkdir(parents=True)
+    rotors = ''.join(
+        f'<link name="rotor_{i}"/><joint name="rotor_{i}_joint"><axis/></joint>'
+        f'<plugin name="motor_{i}" filename="libgazebo_motor_model.so"><motorNumber>{i}</motorNumber></plugin>'
+        for i in range(4))
+    channels = ''.join(f'<channel><input_index>{i}</input_index></channel>' for i in range(4))
+    iris.write_text(
+        '<sdf><model name="iris"><link name="base_link"/>'+rotors+
+        '<plugin name="imu" filename="libgazebo_imu_plugin.so"><linkName>base_link</linkName></plugin>'
+        '<plugin name="rosbag" filename="libgazebo_multirotor_base_plugin.so"/>'
+        '<plugin name="mavlink_interface" filename="libgazebo_mavlink_interface.so"><control_channels>'+
+        channels+'</control_channels></plugin></model></sdf>')
+    gps.write_text('<sdf><model><link><sensor><plugin filename="libgazebo_gps_plugin.so"/></sensor></link></model></sdf>')
+    plugins = tmp_path/'plugins'; plugins.mkdir()
+    for path in (iris, gps):
+        for plugin in ET.parse(path).iter('plugin'):
+            (plugins/plugin.get('filename')).touch()
+    return tmp_path/'px4', plugins
+
+
+@pytest.mark.parametrize('change,error', [
+    ('geometry_override', 'rotor_geometry_or_multicopter_configuration_override'),
+    ('small_planning_radius', 'planning_body_radius_smaller_than_actual_collision_envelope'),
+    ('unsafe_envelope', 'unvalidated_multicopter_envelope'),
+    ('nonboolean_option', 'boolean_flight_option_required'),
+])
+def test_unsafe_profile_overrides_rejected(tmp_path, profile_validation_px4, change, error):
     c = json.loads(PROFILE.read_text())
     if change == 'geometry_override':
         c['px4_parameters']['CA_ROTOR0_PX'] = .5
@@ -247,5 +335,6 @@ def test_unsafe_profile_overrides_rejected(tmp_path, change):
     else:
         c['flight_parameters']['continuous_takeoff'] = 'true'
     path = tmp_path/'invalid.json'; path.write_text(json.dumps(c))
-    with pytest.raises(ValueError):
-        stl_airframe.build_model(SIM, PX4, PLUGINS, PLUGINS, path, ASSETS)
+    px4, plugins = profile_validation_px4
+    with pytest.raises(ValueError, match=error):
+        stl_airframe.build_model(SIM, px4, plugins, plugins, path, ASSETS)

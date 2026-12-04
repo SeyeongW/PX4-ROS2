@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include "trajectory.hpp"
+#include "balloon_sway.hpp"
 
 namespace jol_sim {
 class Scenario final : public gazebo::WorldPlugin {
@@ -30,10 +31,19 @@ class Scenario final : public gazebo::WorldPlugin {
     empty_seconds_ = sdf->Get<double>("empty_seconds", 8.0).first;
     fixed_start_seconds_ = sdf->Get<double>("scenario_start_seconds", -1.0).first;
     wait_background_ = sdf->Get<bool>("wait_for_background", true).first;
+    sway_amplitude_ = sdf->Get<double>("sway_amplitude", 0.).first;
+    sway_period_ = sdf->Get<double>("sway_period", 3.).first;
+    sway_seed_ = sdf->Get<unsigned int>("sway_seed", 0u).first;
+    sway_axis_ = ignition::math::Vector3d(sdf->Get<double>("sway_axis_x", 0.).first,
+                                         sdf->Get<double>("sway_axis_y", 1.).first, 0.);
     if (!std::isfinite(radius_) || !std::isfinite(speed_) || !std::isfinite(altitude_) ||
         !std::isfinite(empty_seconds_) || radius_ <= 1.0 || speed_ < 0 || altitude_ <= 0 || empty_seconds_ < 0 ||
         !std::isfinite(fixed_start_seconds_) || (fixed_start_seconds_ != -1 && fixed_start_seconds_ < 0) ||
-        (trajectory_ != "nonlinear" && trajectory_ != "circle")) {
+        (trajectory_ != "nonlinear" && trajectory_ != "circle") ||
+        !std::isfinite(sway_amplitude_) || sway_amplitude_ < 0. || sway_amplitude_ > 2. ||
+        !std::isfinite(sway_period_) || sway_period_ < .5 || sway_period_ > 60. ||
+        !std::isfinite(sway_axis_.X()) || !std::isfinite(sway_axis_.Y()) ||
+        std::abs(sway_axis_.Length() - 1.) > 1e-6) {
       gzerr << "Invalid JOL orbit settings; scenario disabled\n";
       return;
     }
@@ -45,7 +55,8 @@ class Scenario final : public gazebo::WorldPlugin {
     update_ = gazebo::event::Events::ConnectWorldUpdateBegin(
       std::bind(&Scenario::Update, this));
     if (scenario_ == "static_flight") {
-      gzmsg << "JOL scenario=static_flight authored static target; ground truth is evaluation only\n";
+      gzmsg << "JOL scenario=static_flight authored target, sway amplitude=" << sway_amplitude_
+            << "; ground truth is evaluation only\n";
     } else {
       gzmsg << "JOL scenario=" << scenario_ << " trajectory=" << trajectory_ << " radius=" << radius_
             << " speed=" << speed_ << " altitude=" << altitude_ << "\n";
@@ -82,22 +93,41 @@ class Scenario final : public gazebo::WorldPlugin {
     const auto lidar_pose = head->WorldPose();
     const auto lidar_origin = lidar_pose.Pos();
     if (scenario_ == "static_flight") {
-      // 정적 표적은 SDF에서 고정되어 있다. 위치 갱신이나 비행 제어 입력을 만들지 않는다.
-      if (!models_[0]) models_[0] = world_->ModelByName("static_target");
+      // Optional deterministic motion changes only rendered/evaluated geometry.
+      // No truth position enters a detector, estimator or flight controller.
+      if (!models_[0]) {
+        models_[0] = world_->ModelByName("static_target");
+        if (models_[0]) sway_center_ = models_[0]->WorldPose();
+      }
       if (!models_[0]) return;
+      const auto sway = BalloonSway(now, sway_amplitude_, sway_period_, sway_seed_);
+      if (sway_amplitude_ > 0.) {
+        auto pose = sway_center_;
+        pose.Pos() += sway_axis_ * sway.offset;
+        models_[0]->SetWorldPose(pose);
+      }
+      const auto velocity = sway_axis_ * sway.velocity;
       if (now < last_publish_) last_publish_ = -1.;
       if (now - last_publish_ < .049) return;
       const auto p = models_[0]->WorldPose().Pos();
       std::ostringstream data;
       data << std::fixed << std::setprecision(6)
            << "{\"stamp\":" << now << ",\"frame_id\":\"world\",\"scenario\":\"static_flight\","
-           << "\"phase\":\"static\",\"evaluation_only\":true,\"sensor_origin\":["
+           << "\"phase\":\"" << (sway_amplitude_ > 0. ? "sway" : "static")
+           << "\",\"evaluation_only\":true,\"sensor_origin\":["
            << lidar_origin.X() << ',' << lidar_origin.Y() << ',' << lidar_origin.Z()
            << "],\"target_horizontal_range_m\":" << std::hypot(p.X(), p.Y())
            << ",\"target_azimuth_deg\":" << std::atan2(p.Y(), p.X()) * 180.0 / 3.14159265358979323846
+           << ",\"sway_offset_m\":" << sway.offset << ",\"sway_amplitude_m\":" << sway_amplitude_
+           << ",\"sway_axis_world\":[" << sway_axis_.X() << ',' << sway_axis_.Y() << ",0]"
+           << ",\"target_center_world\":[" << sway_center_.Pos().X() << ',' << sway_center_.Pos().Y()
+           << ',' << sway_center_.Pos().Z() << ']'
            << ",\"objects\":[{\"id\":1,\"position\":[" << p.X() << ',' << p.Y() << ',' << p.Z()
-           << "],\"size\":[0.3,0.3,0.3],\"velocity\":[0,0,0],\"active\":true,"
-           << "\"stopped\":true,\"occluded\":false,\"trajectory_id\":\"static_object_1\"}]}";
+           << "],\"size\":[0.3,0.3,0.3],\"velocity\":[" << velocity.X() << ',' << velocity.Y()
+           << ',' << velocity.Z() << "],\"active\":true,\"stopped\":"
+           << (sway_amplitude_ == 0. ? "true" : "false")
+           << ",\"occluded\":false,\"trajectory_id\":\""
+           << (sway_amplitude_ > 0. ? "sway_object_1" : "static_object_1") << "\"}]}";
       std_msgs::msg::String message; message.data = data.str(); truth_->publish(message);
       last_publish_ = now;
       return;
@@ -198,6 +228,10 @@ class Scenario final : public gazebo::WorldPlugin {
   double radius_{50}, speed_{10}, altitude_{10}, empty_seconds_{8}, last_publish_{-1};
   double release_time_{-1}, last_update_{-1};
   double fixed_start_seconds_{-1};
+  double sway_amplitude_{0}, sway_period_{3};
+  unsigned int sway_seed_{0};
+  ignition::math::Vector3d sway_axis_{0, 1, 0};
+  ignition::math::Pose3d sway_center_;
   bool background_ready_at_release_{false};
   bool wait_background_{true};
   std::atomic<bool> background_ready_{false};

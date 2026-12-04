@@ -1,5 +1,6 @@
 """Real ROS executor wakeup with frozen/reset simulated time; no Gazebo or NN."""
 import json
+from pathlib import Path
 import threading
 import time
 
@@ -47,6 +48,9 @@ def test_image_subscription_reliability_is_explicit_and_keeps_bounded_depth(monk
         rclpy.shutdown()
 
 
+@pytest.mark.skipif(
+    not (Path(__file__).resolve().parents[3] / 'src/jol_perception/launch/monitor.launch.py').is_file(),
+    reason='upstream standalone monitor launch is not bundled; bundled entrypoint is intentionally disabled')
 @pytest.mark.parametrize('simulation,override,expected', [
     ('true', None, 'true'), ('false', None, 'false'),
     ('true', 'false', 'false'), ('false', 'true', 'true')])

@@ -32,7 +32,29 @@ def test_rotate_clamped_and_zoom_codec():
     assert sp.decode_zoom(sp.encode_absolute_zoom(4.5)) == pytest.approx(4.5)
 
 
+@pytest.mark.parametrize('zoom, payload', [
+    (1.99, bytes([2, 0])), (4.99, bytes([5, 0])),
+    (1.04, bytes([1, 0])), (255.9, bytes([255, 9])),
+])
+def test_absolute_zoom_rounds_to_tenths_with_integer_carry(zoom, payload):
+    assert sp.encode_absolute_zoom(zoom) == payload
+
+
+@pytest.mark.parametrize('payload', [
+    b'', bytes([2]), bytes([2, 0, 99]), bytes([1, 10]), bytes([2, 255]),
+])
+def test_zoom_reply_requires_two_bytes_and_one_decimal_digit(payload):
+    with pytest.raises(sp.ProtocolError):
+        sp.decode_zoom(payload)
+
+
 def test_decode_attitude_units():
     import struct
     data = struct.pack('<hhhhhh', 900, -300, 15, 0, 0, 0)
     assert sp.decode_attitude(data) == pytest.approx((90.0, -30.0, 1.5))
+
+
+@pytest.mark.parametrize('length', [0, 6, 11, 13])
+def test_attitude_requires_complete_sdk_payload(length):
+    with pytest.raises(sp.ProtocolError):
+        sp.decode_attitude(bytes(length))

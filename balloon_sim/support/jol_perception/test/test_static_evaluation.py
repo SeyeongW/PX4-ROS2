@@ -14,11 +14,17 @@ from jol_perception.static_flight_core import build_static_plan, to_ned
 
 
 source = Path(__file__).resolve().parents[3]/'tools/evaluate_static_flight.py'
-spec = importlib.util.spec_from_file_location('evaluate_static_flight', source)
-evaluation = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(evaluation)
+# Offline recording/evaluation tools are optional in this vendored runtime.
+# Do not import an absent upstream artifact during test collection.
+evaluation = None
+if source.is_file():
+    spec = importlib.util.spec_from_file_location('evaluate_static_flight', source)
+    evaluation = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(evaluation)
 
 
+@unittest.skipUnless(source.is_file(),
+                     'upstream tools/evaluate_static_flight.py is not bundled in balloon_sim')
 class StaticEvaluationTests(unittest.TestCase):
     def test_return_records_with_unobserved_internal_setpoint_keep_unknown_error(self):
         plan=build_static_plan([-2.,0.,.1],[37.,13.,8.])

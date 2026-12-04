@@ -1,11 +1,10 @@
-"""3D 풍선 위치·속도 추정을 위한 무향 칼만 필터(UKF, Unscented Kalman Filter) 및 정적 추정기.
+"""풍선의 NED 위치·속도 추정, x=[p_N,p_E,p_D,v_N,v_E,v_D].
 
-- UKFTargetEstimator:
-  6자유도 상태벡터 x = [p_N, p_E, p_D, v_N, v_E, v_D]^T 와 2L+1 = 13개의 Merwe 스케일 시그마 포인트
-  (Unscented Transform)를 사용하여 단안 카메라의 비선형 관측(방위각, 고각, 픽셀 지름 역거리) 및
-  3차원 위치 관측으로부터 풍선의 3D NED 좌표와 속도를 실시간 추정합니다.
-- StaticTargetEstimator:
-  UKFTargetEstimator와 동일한 인터페이스를 유지하며 기존 단위 테스트 및 노드와 호환됩니다.
+활성 locator는 geometry의 구 투영 역산과 공분산을 이 모듈의 update()에
+전달한다. 시간 예측은 13개 Merwe 시그마 포인트, 선형 위치 관측 갱신은
+Joseph 식을 사용하며 공통 보정 오차는 평균으로 줄이지 않는다.
+StaticTargetEstimator는 기존 호출자를 위한 UKFTargetEstimator의 별칭이다.
+update_spherical()은 중심축 소각 근사를 쓰는 별도 실험 API이며 활성 경로가 아니다.
 """
 import math
 import numpy as np
@@ -62,13 +61,17 @@ class UKFTargetEstimator:
     def reset(self):
         self._x = np.zeros(self.STATE_DIM, dtype=float)
         self._P = np.eye(self.STATE_DIM, dtype=float)
-        self._info = np.zeros((3, 3), dtype=float)
-        self._vec = np.zeros(3, dtype=float)
         self._systematic = np.zeros((3, 3), dtype=float)
         self._last_stamp = None
         self.n = 0
         self.rejects = 0
         self._consec_rejects = 0
+
+    def _valid_stamp(self, stamp):
+        return stamp is None or (
+            isinstance(stamp, (int, float, np.integer, np.floating))
+            and not isinstance(stamp, bool) and math.isfinite(stamp) and stamp >= 0
+            and (self._last_stamp is None or stamp > self._last_stamp))
 
     def _sigma_points(self, x: np.ndarray, P: np.ndarray) -> np.ndarray:
         """2L + 1 = 13개의 Merwe 스케일 시그마 포인트 생성."""
@@ -156,7 +159,12 @@ class UKFTargetEstimator:
         systematic_covariance=None,
         stamp: float = None,
     ) -> bool:
-        """단안 카메라의 비선형 관측 [방위각(az), 고각(el), 픽셀 지름(d_px)]을 이용한 무향 칼만 필터(UKF) 갱신."""
+        """Legacy 중심축 소각 관측 갱신. 화면 가장자리 타원 지름에는 사용하지 않는다.
+
+        활성 카메라 경로는 geometry.sphere_optical_position()과 update()를 사용한다.
+        """
+        if not self._valid_stamp(stamp):
+            return False
         origin = np.asarray(origin_ned, dtype=float)
         ray = np.asarray(ray_unit_ned, dtype=float)
         ray_norm = float(np.linalg.norm(ray))
@@ -190,7 +198,10 @@ class UKFTargetEstimator:
             R_cart = (rng_std ** 2) * np.outer(u, u) + (cross_std ** 2) * (np.outer(e1, e1) + np.outer(e2, e2))
             return self.update(pos_init, R_cart, systematic_covariance=systematic_covariance, stamp=stamp)
 
+        # Keep the accepted state at its accepted timestamp if gating rejects.
+        previous_state = None
         if stamp is not None and self._last_stamp is not None and stamp > self._last_stamp:
+            previous_state = self._x, self._P
             self.predict(stamp - self._last_stamp)
 
         sigmas = self._sigma_points(self._x, self._P)
@@ -222,6 +233,8 @@ class UKFTargetEstimator:
         if self.n >= self.min_gate_samples:
             m2 = float(nu @ np.linalg.solve(S, nu))
             if m2 > self.gate_chi2:
+                if previous_state is not None:
+                    self._x, self._P = previous_state
                 self.rejects += 1
                 self._consec_rejects += 1
                 if self._consec_rejects >= self.reset_after_rejects:
@@ -247,7 +260,9 @@ class UKFTargetEstimator:
         return True
 
     def update(self, p, cov, *, systematic_covariance=None, stamp: float = None) -> bool:
-        """시그마 포인트 무향 변환(Unscented Transform) 기반 3D 위치 관측 갱신."""
+        """3D 위치 관측 갱신. 선형 관측의 전체 공분산을 Joseph 식으로 보존한다."""
+        if not self._valid_stamp(stamp):
+            return False
         p = np.asarray(p, dtype=float)
         cov = np.asarray(cov, dtype=float)
         systematic = (
@@ -261,10 +276,19 @@ class UKFTargetEstimator:
                 or np.linalg.eigvalsh(cov).min() <= 0 or np.linalg.eigvalsh(systematic).min() < -1e-10):
             return False
 
+        # Compare against the state at this observation's time, including gaps.
+        # predict() replaces both arrays; retain the accepted state for rejection.
+        previous_state = None
+        if self.n and stamp is not None and self._last_stamp is not None:
+            previous_state = self._x, self._P
+            self.predict(stamp - self._last_stamp)
+
         if self.n >= self.min_gate_samples:
             d = p - self.mean
             m2 = float(d @ np.linalg.solve(cov + systematic + self.cov, d))
             if m2 > self.gate_chi2:
+                if previous_state is not None:
+                    self._x, self._P = previous_state
                 self.rejects += 1
                 self._consec_rejects += 1
                 if self._consec_rejects >= self.reset_after_rejects:
@@ -272,9 +296,6 @@ class UKFTargetEstimator:
                 return False
 
         self._consec_rejects = 0
-        w = np.linalg.inv(cov)
-        self._info = self.forget * self._info + w
-        self._vec = self.forget * self._vec + w @ p
 
         if self.n == 0:
             self._x[:3] = p
@@ -283,30 +304,19 @@ class UKFTargetEstimator:
             self._P[:3, :3] = cov.copy()
             self._P[3:, 3:] = np.eye(3, dtype=float) * 0.25
         else:
-            if stamp is not None and self._last_stamp is not None and stamp > self._last_stamp:
-                self.predict(stamp - self._last_stamp)
-            elif self.forget < 1.0:
+            if previous_state is None and self.forget < 1.0:
                 self._P[:3, :3] /= self.forget
 
-            # 시그마 포인트 생성 및 관측 공간 Z_i = H(X_i) = X_i[0:3] 무향 변환
-            sigmas = self._sigma_points(self._x, self._P)
-            Z_sig = sigmas[:, :3]
-            z_pred = np.sum(self.Wm[:, None] * Z_sig, axis=0)
-
-            S = cov.copy()
-            P_xz = np.zeros((self.STATE_DIM, 3), dtype=float)
-            for i in range(sigmas.shape[0]):
-                dz = Z_sig[i] - z_pred
-                dx = sigmas[i] - self._x
-                S += self.Wc[i] * np.outer(dz, dz)
-                P_xz += self.Wc[i] * np.outer(dx, dz)
-
-            K = P_xz @ np.linalg.inv(S)
-            nu = p - z_pred
-            self._x = self._x + K @ nu
-            # 정적/준정적 수렴 정밀도를 보장하기 위해 위치 블록은 정보 행렬 해와 동기화
-            self._P[:3, :3] = np.linalg.inv(self._info)
-            self._P[3:, 3:] *= 0.92
+            # H=[I,0] is linear: the exact Kalman update equals its unscented
+            # transform. Replacing only P_position left stale cross-covariance
+            # and made the 6x6 matrix indefinite during timestamped prediction.
+            innovation = self._P[:3, :3] + cov
+            gain = np.linalg.solve(innovation, self._P[:, :3].T).T
+            self._x += gain @ (p - self._x[:3])
+            residual = np.eye(self.STATE_DIM)
+            residual[:, :3] -= gain
+            posterior = residual @ self._P @ residual.T + gain @ cov @ gain.T
+            self._P = .5 * (posterior + posterior.T)
 
         eigenvalues, vectors = np.linalg.eigh(systematic - self._systematic)
         self._systematic += (vectors * np.maximum(eigenvalues, 0.0)) @ vectors.T

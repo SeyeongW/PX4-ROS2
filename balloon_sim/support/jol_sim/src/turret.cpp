@@ -44,8 +44,15 @@ class Turret final : public gazebo::ModelPlugin {
     survey_ = sdf->Get<bool>("survey", false).first;
     // 고정 표적 모드에는 지지대의 순찰/서보 구동을 적용하지 않는다.
     if (gimbal_) { automatic_ = false; survey_ = false; }
+    // 명시한 센서 전용 가상 장면만 넓은 범위를 사용한다. 기존 기본값은 +/-30도.
+    pitch_min_ = sdf->Get<double>("pitch_min", -M_PI / 6).first;
+    pitch_max_ = sdf->Get<double>("pitch_max", M_PI / 6).first;
+    if (!std::isfinite(pitch_min_) || !std::isfinite(pitch_max_) ||
+        pitch_min_ >= pitch_max_ || pitch_min_ < -M_PI / 2 || pitch_max_ > M_PI / 2 ||
+        pitch_min_ < pitch_->LowerLimit(0) - 1e-9 || pitch_max_ > pitch_->UpperLimit(0) + 1e-9)
+      throw std::runtime_error("Invalid gimbal pitch bounds or bounds outside SDF joint limits");
     commanded_pitch_ = sdf->Get<double>("initial_pitch", 0.).first;
-    if (!std::isfinite(commanded_pitch_) || std::abs(commanded_pitch_) > M_PI / 6)
+    if (!std::isfinite(commanded_pitch_) || commanded_pitch_ < pitch_min_ || commanded_pitch_ > pitch_max_)
       throw std::runtime_error("Invalid initial gimbal pitch");
     survey_elevation_ = sdf->Get<double>("survey_elevation", M_PI / 9).first;
     yaw_amplitude_ = sdf->Get<double>("yaw_amplitude", M_PI / 4).first;
@@ -53,8 +60,8 @@ class Turret final : public gazebo::ModelPlugin {
     period_ = sdf->Get<double>("period", 8.0).first;
     if (!std::isfinite(period_) || period_ < 1 || !std::isfinite(yaw_amplitude_) ||
         !std::isfinite(pitch_amplitude_) || yaw_amplitude_ < 0 || yaw_amplitude_ > M_PI ||
-        pitch_amplitude_ < 0 || pitch_amplitude_ > M_PI / 6 ||
-        !std::isfinite(survey_elevation_) || std::abs(survey_elevation_) > M_PI / 6 ||
+        pitch_amplitude_ < 0 || -pitch_amplitude_ < pitch_min_ || pitch_amplitude_ > pitch_max_ ||
+        !std::isfinite(survey_elevation_) || -survey_elevation_ < pitch_min_ || -survey_elevation_ > pitch_max_ ||
         (survey_ && 2 * M_PI / period_ > 1.2))
       throw std::runtime_error("Invalid turret sweep limits or period");
     tf_ = std::make_unique<tf2_ros::TransformBroadcaster>(node_);
@@ -77,7 +84,7 @@ class Turret final : public gazebo::ModelPlugin {
             return;
           }
           if (msg->name[i] == yaw_name_ || msg->name[i] == "yaw_joint") yaw = std::remainder(msg->position[i], 2 * M_PI);
-          else pitch = std::clamp(msg->position[i], -M_PI / 6, M_PI / 6);
+          else pitch = std::clamp(msg->position[i], pitch_min_, pitch_max_);
         }
         commanded_yaw_ = yaw;
         commanded_pitch_ = pitch;
@@ -199,6 +206,7 @@ class Turret final : public gazebo::ModelPlugin {
   bool gimbal_{false};
   std::string yaw_name_, pitch_name_, yaw_frame_, pitch_frame_;
   double yaw_amplitude_{M_PI / 4}, pitch_amplitude_{M_PI / 18}, period_{8};
+  double pitch_min_{-M_PI / 6}, pitch_max_{M_PI / 6};
   double survey_elevation_{M_PI / 9};
   double commanded_yaw_{0}, commanded_pitch_{0};
   double last_time_{-1}, last_yaw_{0}, last_pitch_{0};

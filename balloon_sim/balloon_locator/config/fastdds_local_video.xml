@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Local 720p/1080p ROS image transport. No network or kernel configuration changes. -->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>balloon_loopback</transport_id>
+      <type>UDPv4</type>
+      <interfaceWhiteList><address>127.0.0.1</address></interfaceWhiteList>
+    </transport_descriptor>
+    <transport_descriptor>
+      <transport_id>balloon_video_shm</transport_id>
+      <type>SHM</type>
+      <segment_size>33554432</segment_size>
+      <maxMessageSize>8388608</maxMessageSize>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="balloon_local_video" is_default_profile="true">
+    <rtps>
+      <useBuiltinTransports>false</useBuiltinTransports>
+      <userTransports>
+        <transport_id>balloon_loopback</transport_id>
+        <transport_id>balloon_video_shm</transport_id>
+      </userTransports>
+    </rtps>
+  </participant>
+</profiles>

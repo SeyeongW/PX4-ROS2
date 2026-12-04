@@ -1,10 +1,13 @@
 """Legacy onboard preparation checks: fake MAVLink only, never hardware."""
 import importlib.util
+from io import BytesIO
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 
 import pytest
+from pymavlink.dialects.v10 import common as mavlink1
+from pymavlink.dialects.v20 import common as mavlink2
 
 ONBOARD=Path(__file__).resolve().parents[1]/'onboard'
 sys.path.insert(0,str(ONBOARD))
@@ -15,6 +18,57 @@ def script(name):
     spec=importlib.util.spec_from_file_location('audit_'+name,ONBOARD/(name+'.py'))
     module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     return module
+
+
+def command_link(system=1, component=191):
+    return SimpleNamespace(target_system=1, target_component=1,
+                           mav=mavlink2.MAVLink(BytesIO(), srcSystem=system, srcComponent=component))
+
+
+def wire_ack(command, result, target=None):
+    dialect = mavlink1 if target is None else mavlink2
+    ack = dialect.MAVLink_command_ack_message(command, result, **(
+        {} if target is None else dict(target_system=target[0], target_component=target[1])))
+    packet = ack.pack(dialect.MAVLink(None, srcSystem=1, srcComponent=1))
+    return dialect.MAVLink(None).parse_char(packet)
+
+
+@pytest.mark.parametrize('sender', [(1, 191), (42, 196)])
+@pytest.mark.parametrize('recipient', ['other_system', 'other_component',
+                                       'other_system_zero_component', 'zero_system_other_component'])
+@pytest.mark.parametrize('result', [common.M.MAV_RESULT_ACCEPTED, common.M.MAV_RESULT_DENIED,
+                                    common.M.MAV_RESULT_IN_PROGRESS])
+def test_watchdog_ignores_ack_addressed_to_another_sender(sender, recipient, result):
+    system, component = sender
+    target = {'other_system': (system + 1, component),
+              'other_component': (system, component + 1),
+              'other_system_zero_component': (system + 1, 0),
+              'zero_system_other_component': (0, component + 1)}[recipient]
+    gate = common.CommandWatchdog()
+    cmd = common.M.MAV_CMD_DO_SET_MODE
+    assert gate.request(command_link(*sender), 1., cmd, 1, common.PX4_OFFBOARD)
+    gate.receive(wire_ack(cmd, result, target))
+    assert gate.pending == (cmd, 1.)
+    assert gate.waiting_state == (cmd, (1, common.PX4_OFFBOARD), 1.)
+    assert gate.error is None
+    assert gate.failure(4.1) == f'command_ack_timeout:{cmd}'
+
+
+@pytest.mark.parametrize('sender', [(1, 191), (42, 196)])
+@pytest.mark.parametrize('recipient', ['matching', 'zero_system', 'zero_component', 'zeros', 'mavlink1'])
+@pytest.mark.parametrize('result', [common.M.MAV_RESULT_ACCEPTED, common.M.MAV_RESULT_DENIED,
+                                    common.M.MAV_RESULT_IN_PROGRESS])
+def test_watchdog_accepts_matching_or_legacy_ack(sender, recipient, result):
+    system, component = sender
+    target = {'matching': sender, 'zero_system': (0, component),
+              'zero_component': (system, 0), 'zeros': (0, 0), 'mavlink1': None}[recipient]
+    gate = common.CommandWatchdog()
+    cmd = common.M.MAV_CMD_DO_SET_MODE
+    assert gate.request(command_link(*sender), 1., cmd, 1, common.PX4_OFFBOARD)
+    gate.receive(wire_ack(cmd, result, target))
+    assert gate.pending == (None if result == common.M.MAV_RESULT_ACCEPTED else (cmd, 1.))
+    assert gate.waiting_state == (cmd, (1, common.PX4_OFFBOARD), 1.)
+    assert gate.error == (f'command_rejected:{cmd}:{result}' if result == common.M.MAV_RESULT_DENIED else None)
 
 
 @pytest.mark.parametrize('name',['interceptor','offboard_follower','detector'])
@@ -120,7 +174,7 @@ def test_home_change_after_arm_stops_before_takeoff(monkeypatch,capsys,field,tim
             armed[0]=True
             acks.append(message('COMMAND_ACK',command=packet[2],result=common.M.MAV_RESULT_ACCEPTED))
     mav=SimpleNamespace(target_system=1,target_component=1,recv_match=receive,close=lambda:None,
-        mav=SimpleNamespace(command_long_send=send,heartbeat_send=lambda *args:None,
+        mav=SimpleNamespace(srcSystem=1,srcComponent=191,command_long_send=send,heartbeat_send=lambda *args:None,
             set_position_target_global_int_send=lambda *args:None))
     monkeypatch.setattr(module.mavutil,'mavlink_connection',lambda *args,**kwargs:mav)
     monkeypatch.setattr(module,'wait_fcu',lambda *args,**kwargs:None)
@@ -135,10 +189,10 @@ def test_home_change_after_arm_stops_before_takeoff(monkeypatch,capsys,field,tim
 def test_ack_watchdog_blocks_duplicate_request_and_rejection(monkeypatch):
     sent=[];monkeypatch.setattr(common,'command',lambda *args:sent.append(args))
     gate=common.CommandWatchdog(timeout=3.)
-    assert gate.request(None,1.,common.M.MAV_CMD_DO_SET_MODE,1,common.PX4_OFFBOARD)
-    assert not gate.request(None,1.1,common.M.MAV_CMD_COMPONENT_ARM_DISARM,1)
+    assert gate.request(command_link(),1.,common.M.MAV_CMD_DO_SET_MODE,1,common.PX4_OFFBOARD)
+    assert not gate.request(command_link(),1.1,common.M.MAV_CMD_COMPONENT_ARM_DISARM,1)
     assert gate.failure(4.1)=='command_ack_timeout:176'
-    other=common.CommandWatchdog();other.request(None,1.,common.M.MAV_CMD_COMPONENT_ARM_DISARM,1)
+    other=common.CommandWatchdog();other.request(command_link(),1.,common.M.MAV_CMD_COMPONENT_ARM_DISARM,1)
     other.receive(SimpleNamespace(command=common.M.MAV_CMD_COMPONENT_ARM_DISARM,result=common.M.MAV_RESULT_DENIED))
     assert other.failure(1.1).startswith('command_rejected:')
     assert len(sent)==2
@@ -151,9 +205,9 @@ def test_ack_watchdog_blocks_duplicate_request_and_rejection(monkeypatch):
 def test_accepted_ack_without_observed_state_has_bounded_wait(monkeypatch,cmd,params):
     sent=[];monkeypatch.setattr(common,'command',lambda *args:sent.append(args))
     gate=common.CommandWatchdog()
-    assert gate.request(None,1.,cmd,*params)
+    assert gate.request(command_link(),1.,cmd,*params)
     gate.receive(SimpleNamespace(command=cmd,result=common.M.MAV_RESULT_ACCEPTED))
-    assert not gate.request(None,2.,cmd,*params)
+    assert not gate.request(command_link(),2.,cmd,*params)
     assert gate.failure(7.)==f'command_state_timeout:{cmd}'
     assert len(sent)==1
 
@@ -161,29 +215,29 @@ def test_accepted_ack_without_observed_state_has_bounded_wait(monkeypatch,cmd,pa
 @pytest.mark.parametrize('ack_first',[False,True])
 def test_state_and_ack_both_required_in_either_arrival_order(monkeypatch,ack_first):
     monkeypatch.setattr(common,'command',lambda *args:None)
-    gate=common.CommandWatchdog();gate.request(None,1.,common.M.MAV_CMD_COMPONENT_ARM_DISARM,1)
+    gate=common.CommandWatchdog();gate.request(command_link(),1.,common.M.MAV_CMD_COMPONENT_ARM_DISARM,1)
     ack=SimpleNamespace(command=common.M.MAV_CMD_COMPONENT_ARM_DISARM,result=common.M.MAV_RESULT_ACCEPTED)
     heartbeat=SimpleNamespace(get_type=lambda:'HEARTBEAT',base_mode=common.M.MAV_MODE_FLAG_SAFETY_ARMED)
     first,second=((lambda:gate.receive(ack)),(lambda:gate.observe(heartbeat)))
     if not ack_first:first,second=second,first
     first()
-    assert not gate.request(None,1.1,common.M.MAV_CMD_DO_SET_MODE,1,common.PX4_OFFBOARD)
+    assert not gate.request(command_link(),1.1,common.M.MAV_CMD_DO_SET_MODE,1,common.PX4_OFFBOARD)
     second()
-    assert gate.request(None,1.2,common.M.MAV_CMD_DO_SET_MODE,1,common.PX4_OFFBOARD)
+    assert gate.request(command_link(),1.2,common.M.MAV_CMD_DO_SET_MODE,1,common.PX4_OFFBOARD)
 
 
 @pytest.mark.parametrize('relative_mm',[0,5000])
 def test_takeoff_checks_relative_height_separately_from_amsl(monkeypatch,relative_mm):
     monkeypatch.setattr(common,'command',lambda *args:None)
     gate=common.CommandWatchdog()
-    gate.request(None,1.,common.M.MAV_CMD_NAV_TAKEOFF,0,0,0,0,0,0,148.,relative_altitude=5.)
+    gate.request(command_link(),1.,common.M.MAV_CMD_NAV_TAKEOFF,0,0,0,0,0,0,148.,relative_altitude=5.)
     gate.receive(SimpleNamespace(command=common.M.MAV_CMD_NAV_TAKEOFF,result=common.M.MAV_RESULT_ACCEPTED))
     gate.observe(SimpleNamespace(get_type=lambda:'GLOBAL_POSITION_INT',relative_alt=relative_mm))
-    assert not gate.request(None,2.,common.M.MAV_CMD_DO_SET_MODE,1,common.PX4_OFFBOARD)
+    assert not gate.request(command_link(),2.,common.M.MAV_CMD_DO_SET_MODE,1,common.PX4_OFFBOARD)
     gate.observe(SimpleNamespace(get_type=lambda:'EXTENDED_SYS_STATE',landed_state=common.M.MAV_LANDED_STATE_IN_AIR))
     if relative_mm==5000:
         assert gate.failure(32.) is None
-        assert gate.request(None,32.,common.M.MAV_CMD_DO_SET_MODE,1,common.PX4_OFFBOARD)
+        assert gate.request(command_link(),32.,common.M.MAV_CMD_DO_SET_MODE,1,common.PX4_OFFBOARD)
     else:assert gate.failure(32.)==f'command_state_timeout:{common.M.MAV_CMD_NAV_TAKEOFF}'
 
 
@@ -220,7 +274,7 @@ def test_main_requires_surveyed_home_and_observed_state(monkeypatch,name,transit
         if packet[2] in (common.M.MAV_CMD_COMPONENT_ARM_DISARM,common.M.MAV_CMD_DO_SET_MODE,common.M.MAV_CMD_NAV_TAKEOFF):
             acks.append(message('COMMAND_ACK',command=packet[2],result=common.M.MAV_RESULT_ACCEPTED))
     mav=SimpleNamespace(target_system=1,target_component=1,recv_match=receive,close=lambda:None,
-        mav=SimpleNamespace(command_long_send=send,heartbeat_send=lambda *args:None,
+        mav=SimpleNamespace(srcSystem=1,srcComponent=191,command_long_send=send,heartbeat_send=lambda *args:None,
             set_position_target_global_int_send=lambda *args:None))
     monkeypatch.setattr(module.mavutil,'mavlink_connection',lambda *args,**kwargs:mav)
     monkeypatch.setattr(module,'wait_fcu',lambda *args,**kwargs:None)
@@ -310,7 +364,7 @@ def test_replayed_feedback_cannot_skip_the_control_watchdog(monkeypatch,name):
         if clock[0]>3.:pytest.fail('replayed messages bypassed the telemetry watchdog')
         return pending.pop(0) if pending else replay
     mav=SimpleNamespace(target_system=1,target_component=1,recv_match=receive,close=lambda:closed.append(True),
-        mav=SimpleNamespace(command_long_send=lambda *args:sent.append(args),heartbeat_send=lambda *args:None,
+        mav=SimpleNamespace(srcSystem=1,srcComponent=191,command_long_send=lambda *args:sent.append(args),heartbeat_send=lambda *args:None,
             set_position_target_global_int_send=lambda *args:None))
     monkeypatch.setattr(module.mavutil,'mavlink_connection',lambda *args,**kwargs:mav)
     monkeypatch.setattr(module,'wait_fcu',lambda *args,**kwargs:None)

@@ -33,7 +33,7 @@ def parse_hsv_ranges(flat: Sequence[int]) -> List[HsvRange]:
 def detect_balloons(bgr: np.ndarray, ranges: Sequence[HsvRange], *, min_diameter_px=6.0,
                     max_diameter_px=1000.0, min_circularity=0.6, min_fill=0.55,
                     scale=1.0, morph_px=3) -> List[Detection]:
-    """색 마스크 -> 윤곽 -> 원형도/채움비 필터. 좌표와 지름은 원본 해상도 기준으로 돌려준다."""
+    """색 마스크 -> 윤곽 -> 원형도/채움비/타원 일치도. 좌표·지름은 원본 해상도 기준."""
     if (not isinstance(bgr, np.ndarray) or bgr.dtype != np.uint8 or bgr.ndim != 3
             or bgr.shape[2] != 3 or min(bgr.shape[:2]) < 2
             or not np.isfinite([scale, min_diameter_px, max_diameter_px, min_circularity, min_fill]).all()
@@ -41,6 +41,8 @@ def detect_balloons(bgr: np.ndarray, ranges: Sequence[HsvRange], *, min_diameter
             or not 0 <= min_circularity <= 1 or not 0 <= min_fill <= 1
             or morph_px < 0 or morph_px > 31 or morph_px % 2 == 0 and morph_px != 0):
         raise ValueError('invalid_detector_input')
+    if min(round(size * scale) for size in bgr.shape[:2]) < 2:
+        return []  # No silhouette fits; resize can otherwise round an axis to zero.
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     mask = np.zeros(hsv.shape[:2], np.uint8)
     for lo, hi in ranges:
@@ -72,7 +74,7 @@ def detect_balloons(bgr: np.ndarray, ranges: Sequence[HsvRange], *, min_diameter
         area = cv2.contourArea(c)
         if area < 1.0:
             continue
-        center, axes, _ = cv2.fitEllipse(c)
+        center, axes, angle = cv2.fitEllipse(c)
         if min(axes) <= 0 or min(axes)/max(axes) < .8:
             continue
         # Contour coordinates lie at pixel centers; include their pixel support.
@@ -83,7 +85,24 @@ def detect_balloons(bgr: np.ndarray, ranges: Sequence[HsvRange], *, min_diameter
         circ = 4.0 * math.pi * area / (perim * perim) if perim > 0 else 0.0
         (_, _), radius = cv2.minEnclosingCircle(c)
         fill = area / (math.pi * radius * radius) if radius > 0 else 0.0
+        # External contours fill their holes geometrically. Weight that area by
+        # actual red support at native resolution; small highlights remain valid.
+        silhouette_mask = np.zeros((h, w), np.uint8)
+        cv2.drawContours(silhouette_mask, [c], -1, 255, cv2.FILLED, offset=(-x, -y))
+        red_pixels = cv2.countNonZero(cv2.bitwise_and(
+            original_mask[y:y+h, x:x+w], silhouette_mask))
+        fill *= red_pixels / cv2.countNonZero(silhouette_mask)
         if circ < min_circularity or fill < min_fill:
+            continue
+        # A red square also passes circularity/fill and has equal fitted axes.
+        # Require its outline to follow the ellipse; allow 5% mean radial error
+        # or 0.5 pixel on the minor radius for small rasterized silhouettes.
+        theta = math.radians(angle)
+        rotation = np.array([[math.cos(theta), -math.sin(theta)],
+                             [math.sin(theta), math.cos(theta)]])
+        normalized = (c[:, 0, :] - center) @ rotation / (np.array(axes) * .5)
+        radial_error = np.mean(np.abs(np.linalg.norm(normalized, axis=1) - 1.))
+        if radial_error > max(.05, 1. / min(axes)):
             continue
         out.append(Detection(float(center[0]), float(center[1]), diameter,
                              circ, circ * fill, (float(x), float(y), float(w), float(h))))

@@ -3,6 +3,7 @@ import argparse
 import json
 import math
 import ipaddress
+from importlib.util import find_spec
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -10,9 +11,15 @@ from urllib.parse import urlsplit
 import yaml
 
 from .geometry import focal_px
+from .gimbal_configuration import TRACKER_DEFAULTS, tracker_configuration_errors
 
 SENSOR_NODES = ('siyi_camera_node', 'siyi_gimbal_node', 'balloon_detector_node',
                 'gimbal_tracker_node', 'balloon_locator_node')
+STATION_MODES = {
+    'preview': ('siyi_camera_node', 'balloon_detector_node'),
+    'track': SENSOR_NODES,
+    'locate': tuple(name for name in SENSOR_NODES if name != 'gimbal_tracker_node'),
+}
 
 
 def load_parameters(path):
@@ -29,11 +36,12 @@ def load_parameters(path):
         if not isinstance(section, dict):
             raise ValueError(f'{name}: ros__parameters mapping required')
         parameters[name] = dict(section)
-    calibration = parameters['siyi_camera_node'].get('calibration_file', '')
-    if calibration:
-        p = Path(calibration).expanduser()
-        parameters['siyi_camera_node']['calibration_file'] = str(
-            (p if p.is_absolute() else path.parent / p).resolve())
+    for node,key in (('siyi_camera_node','calibration_file'),
+                     ('balloon_detector_node','yolo_model_path')):
+        filename = parameters[node].get(key, '')
+        if filename:
+            p = Path(filename).expanduser()
+            parameters[node][key] = str((p if p.is_absolute() else path.parent / p).resolve())
     return parameters
 
 
@@ -74,9 +82,16 @@ def inspect_configuration(parameters, range_m=40., include_bridge=False):
     require(locator.get('gimbal_rotation_order', 'zxy') == 'zxy', 'SIYI rotation order must be zxy (312)')
     require(camera.get('image_topic', '/camera/image_raw') == detector.get('image_topic', '/camera/image_raw'), 'camera/detector image topics differ')
     require(camera.get('camera_info_topic', '/camera/camera_info') == locator.get('camera_info_topic', '/camera/camera_info'), 'camera/locator CameraInfo topics differ')
-    require(detector.get('detections_topic', '/balloon/detections') == '/balloon/detections', 'tracker/locator consume /balloon/detections')
+    metric_topic = detector.get('detections_topic', '/balloon/detections')
+    aiming_topic = detector.get('aiming_topic', '/balloon/aiming_target')
+    require(metric_topic == '/balloon/detections', 'locator consumes /balloon/detections')
+    require(aiming_topic != metric_topic, 'aiming and metric topics must differ')
+    require(tracker.get('detections_topic', '/balloon/detections') in (metric_topic, aiming_topic),
+            'tracker detection topic has no detector publisher')
     for section, key, default in ((camera, 'image_topic', '/camera/image_raw'),
             (camera, 'camera_info_topic', '/camera/camera_info'),
+            (detector, 'aiming_topic', '/balloon/aiming_target'),
+            (tracker, 'detections_topic', '/balloon/detections'),
             (locator, 'position_topic', '/balloon/position_ned')):
         topic = section.get(key, default)
         require(isinstance(topic, str) and re.fullmatch(r'(?:/[A-Za-z_][A-Za-z_0-9]*)+', topic) is not None,
@@ -91,23 +106,33 @@ def inspect_configuration(parameters, range_m=40., include_bridge=False):
             all(type(v) in (float, int) and math.isfinite(v) for v in offset), 'invalid offset_ned')
     width = number(locator, 'image_width', 1920., positive=True)
     height = number(locator, 'image_height', 1080., positive=True)
+    require(width is not None and height is not None and width.is_integer() and height.is_integer(),
+            'image dimensions must be whole pixels')
     require(tracker.get('image_width', 1920.) == width and tracker.get('image_height', 1080.) == height,
             'locator/tracker image dimensions differ')
+    expected_width = number(camera, 'expected_image_width', 0, lower=0)
+    expected_height = number(camera, 'expected_image_height', 0, lower=0)
+    require((expected_width, expected_height) in ((0., 0.), (width, height)),
+            'camera expected dimensions must match locator/tracker or both be zero')
     age = number(locator, 'max_measurement_age_sec', .8, positive=True)
     latency = number(camera, 'latency_sec', 0., lower=0.)
     if age is not None and latency is not None:
         require(latency < age, 'camera latency exceeds accepted observation age')
-    number(gimbal, 'attitude_latency_sec', 0., lower=0.)
+    attitude_latency = number(gimbal, 'attitude_latency_sec', 0., lower=0.)
     number(gimbal, 'poll_hz', 20., positive=True)
     number(gimbal, 'cmd_timeout_sec', .3, positive=True)
-    for axis, default in (('yaw', 1.), ('pitch', -1.)):
-        sign = tracker.get(axis + '_sign', default)
-        require(type(sign) in (int, float) and sign in (-1., 1.), f'invalid tracker {axis}_sign')
-        number(tracker, 'kp_' + axis, 60., lower=0.)
-    number(tracker, 'zoom_gain', 1., lower=0.)
-    deadband = number(tracker, 'deadband', .03, lower=0., upper=1.)
-    require(deadband is not None and deadband < 1., 'tracker deadband must be below 1')
-    number(tracker, 'max_rate', 60., positive=True, upper=100.)
+    require(type(gimbal.get('enable_control', False)) is bool, 'enable_control must be boolean')
+    tracker_errors = tracker_configuration_errors(tracker)
+    errors.extend(tracker_errors)
+    if not tracker_errors and tracker.get('enable_search', False):
+        # A8 mini SDK v1.6: yaw +/-135 deg, pitch -90..25 deg.
+        # Keep the generic/simulation tracker independent of this hardware limit.
+        for key, maximum in (('search_yaw_limit_deg', 135.), ('search_pitch_max_deg', 25.)):
+            require(tracker.get(key, TRACKER_DEFAULTS[key]) <= maximum,
+                    f'A8 mini SDK range exceeded: {key}')
+    attitude_timeout = number(tracker, 'attitude_timeout_sec', .5, positive=True)
+    if tracker.get('enable_search', False) is True and attitude_latency is not None and attitude_timeout is not None:
+        require(attitude_latency < attitude_timeout, 'gimbal latency exceeds tracker attitude timeout')
     lost_timeout = number(tracker, 'lost_timeout_sec', .5, positive=True)
     if latency is not None and lost_timeout is not None:
         require(latency < lost_timeout, 'camera latency exceeds tracker observation timeout')
@@ -116,6 +141,28 @@ def inspect_configuration(parameters, range_m=40., include_bridge=False):
         number(camera, key, default, positive=True)
     zoom = number(camera, 'calibration_zoom', 1., lower=1.)
     number(detector, 'process_scale', .5, lower=0., upper=1., positive=True)
+    number(detector, 'max_image_age_sec', .5, positive=True, upper=.5)
+    number(detector, 'yolo_confidence', .5, positive=True, upper=1.)
+    number(detector, 'yolo_min_color_fraction', .1, lower=0., upper=1.)
+    number(detector, 'yolo_imgsz', 640, lower=32, upper=4096)
+    number(detector, 'yolo_class_id', -1, lower=-1)
+    for key, default in (('yolo_color_candidate_rois', True), ('yolo_acquisition_tiles', False),
+                         ('yolo_batch_rois', False)):
+        require(isinstance(detector.get(key, default), bool), f'{key} must be a boolean')
+    for key in ('yolo_model_path','yolo_device'):
+        require(isinstance(detector.get(key, ''), str), f'{key} must be a string')
+    backend = detector.get('detector_backend', 'opencv')
+    try:
+        from .detector_backend import validate_backend_configuration
+        validate_backend_configuration(backend, **{key:detector[key] for key in (
+            'yolo_model_path','yolo_class_id','yolo_confidence','yolo_imgsz','yolo_device') if key in detector})
+    except (ValueError, TypeError, OSError) as error:
+        errors.append('invalid detector backend: ' + str(error))
+    if backend == 'yolo_opencv':
+        require(all(find_spec(name) is not None for name in ('ultralytics','torch')),
+                'yolo_opencv requires installed ultralytics and torch')
+        warnings.append('YOLO model class mapping and real inference accuracy require separate validation')
+    metrics['detector_backend'] = backend
     number(detector, 'max_detections', 3, positive=True)
     number(detector, 'min_circularity', .6, lower=0., upper=1.)
     number(detector, 'min_fill', .55, lower=0., upper=1.)
@@ -175,7 +222,7 @@ def inspect_configuration(parameters, range_m=40., include_bridge=False):
     number(locator, 'max_range_m', 300., positive=True)
     number(locator, 'max_attitude_gap_sec', .3, positive=True)
     number(locator, 'forget', 1., positive=True, upper=1.)
-    hfov = number(locator, 'hfov_deg_at_1x', 80., lower=.001, upper=179.999)
+    hfov = number(locator, 'hfov_deg_at_1x', 81., lower=.001, upper=179.999)
     if not errors:
         if calibration is None:
             focal = focal_px(width, hfov, zoom)
@@ -193,6 +240,12 @@ def inspect_configuration(parameters, range_m=40., include_bridge=False):
     warnings.append('calibration/zoom/latency/axis signs are unmeasured until confirmed on the actual camera')
     warnings.append('hardware onboard control is separate from the Gazebo UI/3m/Bezier mission')
     if include_bridge:
+        # These station/UI channels are fixed; accepting a different name would
+        # silently disconnect the approval button or coordinate status.
+        for key, topic in (('status_topic', '/balloon/status'),
+                           ('launch_approval_topic', '/balloon/launch_approved'),
+                           ('bridge_status_topic', '/balloon/bridge_status')):
+            require(bridge.get(key, topic) == topic, f'station requires {key}={topic}')
         require(bridge.get('use_sim_time', False) is False, 'hardware bridge requires use_sim_time=false')
         require(offset == [0., 0., 0.], 'GPS bridge requires station offset_ned=[0,0,0]')
         require(bridge.get('topic', '/balloon/position_ned') == locator.get('position_topic', '/balloon/position_ned'), 'locator/bridge position topics differ')
@@ -203,7 +256,8 @@ def inspect_configuration(parameters, range_m=40., include_bridge=False):
         for key, default in (('baud', 57600), ('min_samples', 30)):
             value = number(bridge, key, default, positive=True)
             require(value is not None and value.is_integer(), f'bridge {key} must be an integer')
-        for key, default in (('rate_hz', 5.), ('max_age_sec', 1.), ('max_sigma_m', 2.)):
+        for key, default in (('rate_hz', 5.), ('max_age_sec', 1.), ('max_sigma_m', 2.),
+                             ('target_drift_tolerance_m', 1.), ('target_drift_confirm_sec', .5)):
             number(bridge, key, default, positive=True)
         for key, default in (('target_system', 1), ('target_component', 191)):
             value = number(bridge, key, default, lower=1, upper=255)
@@ -214,18 +268,51 @@ def inspect_configuration(parameters, range_m=40., include_bridge=False):
                 blockers=blockers, warnings=warnings, metrics=metrics)
 
 
+def station_plan(parameters, mode, *, include_bridge=False, range_m=40.):
+    """Resolve an explicit operating mode without opening a device or network."""
+    if mode not in STATION_MODES:
+        raise ValueError('unknown station mode: ' + str(mode))
+    selected = {name: dict(values) for name, values in parameters.items()}
+    report = inspect_configuration(selected, range_m, include_bridge)
+    if include_bridge and mode == 'preview':
+        report['errors'].append('preview mode cannot start the MAVLink bridge')
+        report['configuration_valid'] = False
+    selected['siyi_gimbal_node']['enable_control'] = mode == 'track'
+    if report['configuration_valid']:
+        # Only this validated station plan joins capture pixels to control geometry.
+        # Standalone preview accepts any native size; no intrinsics are inferred.
+        for axis in ('width', 'height'):
+            selected['siyi_camera_node']['expected_image_' + axis] = (0 if mode == 'preview'
+                else int(selected['gimbal_tracker_node'].get('image_' + axis,
+                                                           1920. if axis == 'width' else 1080.)))
+    if mode == 'track':
+        selected['gimbal_tracker_node']['require_attitude'] = True
+    if mode == 'preview':
+        # No UDP telemetry in this mode: show raw pixels without claiming calibration.
+        selected['siyi_camera_node']['calibration_file'] = ''
+    configured = report['configuration_valid'] and (
+        not (mode == 'locate' or include_bridge) or report['sensor_estimation_configured'])
+    report.update(requested_mode=mode, selected_nodes=list(STATION_MODES[mode]),
+                  motion_requested=mode == 'track', mode_configured=configured)
+    return selected, STATION_MODES[mode], report
+
+
 def main(args=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, help='ROS parameter YAML; no device will be opened')
     parser.add_argument('--range-m', type=float, default=40., help='assumed camera-to-target distance for the optimistic error budget')
     parser.add_argument('--bridge', action='store_true', help='also check surveyed camera GPS and MAVLink routing')
+    parser.add_argument('--mode', choices=tuple(STATION_MODES), default='locate',
+                        help='preview: video only; track: explicit motion; locate: measured coordinates required')
     options = parser.parse_args(args)
     try:
-        report = inspect_configuration(load_parameters(options.config), options.range_m, options.bridge)
+        parameters = load_parameters(options.config)
+        _, _, report = station_plan(parameters, options.mode, include_bridge=options.bridge,
+                                   range_m=options.range_m)
     except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError):
         parser.exit(2, 'Invalid configuration file. Check its path and ROS YAML structure.\n')
     print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
-    return 0 if report['sensor_estimation_configured'] else 2
+    return 0 if report['mode_configured'] else 2
 
 
 if __name__ == '__main__':

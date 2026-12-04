@@ -45,7 +45,9 @@ def test_camera_requires_explicit_stable_external_device(tmp_path, monkeypatch):
         require_external_camera(str(camera))
 
 
-@pytest.mark.skip(reason='Legacy real-hardware launcher is not part of this camera-only simulation bundle')
+@pytest.mark.skipif(
+    not (Path(__file__).resolve().parents[1] / 'launch/real_hardware.launch.py').is_file(),
+    reason='upstream launch/real_hardware.launch.py is not bundled in balloon_sim')
 def test_launch_rejects_missing_camera_before_creating_any_process(monkeypatch):
     launch_file = Path(__file__).parents[1] / 'launch/real_hardware.launch.py'
     generate = runpy.run_path(str(launch_file))['generate_launch_description']

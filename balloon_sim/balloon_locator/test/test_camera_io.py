@@ -11,7 +11,8 @@ import cv2
 import rclpy
 import yaml
 from builtin_interfaces.msg import Time
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CameraInfo, Image
+from rclpy.parameter import Parameter
 from std_msgs.msg import Float32
 
 from balloon_locator.ros_utils import bgr_to_image, image_to_bgr
@@ -98,7 +99,7 @@ def test_calibration_does_not_silently_resize_images(calibration_file):
 
 
 @pytest.fixture
-def camera(monkeypatch):
+def camera(monkeypatch, request):
     captures=[]
     class Capture:
         def __init__(self,*args):
@@ -113,7 +114,10 @@ def camera(monkeypatch):
             return False,None
         def release(self):self.released=True
     monkeypatch.setattr(cv2,'VideoCapture',Capture)
-    rclpy.init(args=['--ros-args','-p','open_timeout_sec:=0.1','-p','read_timeout_sec:=0.1'])
+    arguments=['--ros-args','-p','open_timeout_sec:=0.1','-p','read_timeout_sec:=0.1']
+    for key,value in getattr(request,'param',{}).items():
+        arguments.extend(['-p',f'{key}:={value}'])
+    rclpy.init(args=arguments)
     node=SiyiCameraNode();images=[];infos=[]
     node.pub=SimpleNamespace(publish=images.append)
     node.info_pub=SimpleNamespace(publish=infos.append)
@@ -134,6 +138,88 @@ def test_reader_uses_timeouts_and_only_latest_frame_then_joins(camera):
     node.stop()
     node._publish_latest()
     assert not node._thread.is_alive() and captures[0].released and len(images)==1
+
+
+@pytest.mark.parametrize('camera',[{'expected_image_width':1920,'expected_image_height':1080}],indirect=True)
+def test_wrong_resolution_stays_visible_without_reaching_aiming_pipeline(camera):
+    node,images,infos,_=camera
+    previews=[]
+    node.preview_pub=SimpleNamespace(publish=previews.append,get_subscription_count=lambda:1)
+    # A live RTSP stream can renegotiate dimensions without reconnecting.
+    for width,height,expected_count in [(1280,720,0),(1920,1080,1),(1280,720,1)]:
+        frame=np.zeros((height,width,3),np.uint8)
+        with node._frame_lock:
+            pending=(frame,node.get_clock().now().nanoseconds,time.monotonic(),node._zoom_generation)
+            node._latest=node._preview_latest=pending
+        node._publish_latest()
+        assert len(images)==expected_count
+        assert (previews[-1].width,previews[-1].height)==(width,height)
+        assert previews[-1].header.frame_id=='camera_preview'
+        assert not infos  # Matching dimensions never manufacture intrinsics.
+    assert len(previews)==3 and (images[0].width,images[0].height)==(1920,1080)
+
+
+@pytest.mark.parametrize('width,height',[(1280,0),(0,720),(-1,720)])
+def test_partial_or_negative_expected_dimensions_fail_before_capture(monkeypatch,width,height):
+    monkeypatch.setattr(cv2,'VideoCapture',lambda *a:pytest.fail('capture must not open'))
+    rclpy.init(args=['--ros-args','-p',f'expected_image_width:={width}',
+                    '-p',f'expected_image_height:={height}'])
+    try:
+        with pytest.raises(ValueError,match='dimensions'):
+            SiyiCameraNode()
+    finally:rclpy.shutdown()
+
+
+@pytest.mark.parametrize('parameter,value',[
+    ('rtsp_url','rtsp://camera.invalid/changed'),
+    ('image_topic','/changed/image'),('camera_info_topic','/changed/info'),
+    ('preview_topic','/changed/preview'),('frame_id','changed_optical'),
+    ('expected_image_width',1280),('expected_image_height',720),
+    ('latency_sec',.2),('calibration_file','/changed/calibration.yaml'),
+    ('calibration_zoom',2.),('zoom_max_age_sec',.5),
+    ('open_timeout_sec',.2),('read_timeout_sec',.2),('reconnect_interval_sec',.2),
+])
+def test_camera_configuration_cannot_silently_change_while_running(camera,parameter,value):
+    node,_,_,_=camera
+    before=node.get_parameter(parameter).value
+    result=node.set_parameters([Parameter(parameter,value=value)])[0]
+    assert not result.successful
+    assert node.get_parameter(parameter).value==before
+
+
+def test_startup_overrides_match_active_capture_and_topics(monkeypatch,calibration_file):
+    captures=[]
+    def capture(*args):
+        captures.append(args)
+        return SimpleNamespace(isOpened=lambda:True,read=lambda:(False,None),release=lambda:None)
+    monkeypatch.setattr(cv2,'VideoCapture',capture)
+    settings=dict(rtsp_url='rtsp://camera.invalid/test',image_topic='/test_camera/image',
+        camera_info_topic='/test_camera/info',preview_topic='/test_camera/preview',
+        expected_image_width=640,expected_image_height=480,frame_id='test_camera_optical',
+        latency_sec=.03,calibration_file=str(calibration_file[0]),calibration_zoom=2.,
+        zoom_max_age_sec=.8,open_timeout_sec=.12,read_timeout_sec=.13,reconnect_interval_sec=.7)
+    arguments=['--ros-args']
+    for name,value in settings.items():arguments.extend(['-p',f'{name}:={value}'])
+    rclpy.init(args=arguments)
+    node=None
+    try:
+        node=SiyiCameraNode()
+        deadline=time.monotonic()+1.
+        while not captures and time.monotonic()<deadline:time.sleep(.001)
+        assert captures[0]==(settings['rtsp_url'],cv2.CAP_FFMPEG,
+            [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,120,cv2.CAP_PROP_READ_TIMEOUT_MSEC,130])
+        assert (node.url,node.frame_id,node.latency)==(settings['rtsp_url'],'test_camera_optical',.03)
+        assert (node.open_timeout,node.read_timeout,node.reconnect_interval)==(.12,.13,.7)
+        assert (node.calibration_zoom,node.zoom_max_age,node.expected_size)==(2.,.8,(640,480))
+        assert (node.calibration.width,node.calibration.height,node.calibration.k[0,0])==(640,480,400.)
+        for name,publisher in [('image_topic',node.pub),('camera_info_topic',node.info_pub),
+                               ('preview_topic',node.preview_pub)]:
+            assert publisher.topic_name==settings[name]==node.get_parameter(name).value
+        node._on_zoom(Float32(data=2.))
+        assert node._zoom_matches()
+    finally:
+        if node is not None:node.destroy_node()
+        rclpy.shutdown()
 
 
 @pytest.mark.parametrize('condition',['negative_stamp','stale_frame','future_frame'])
@@ -165,13 +251,90 @@ def test_calibrated_camera_gates_zoom_and_publishes_same_exposure_header(camera,
     assert images[0].header==infos[0].header and images[0].width==infos[0].width
 
 
-def test_stop_waits_for_inflight_publish_before_destruction(camera):
+@pytest.mark.parametrize('zoom_state', ['unknown', 'different', 'stale', 'matched'])
+def test_preview_survives_calibration_gate_without_publishing_wrong_intrinsics(camera,calibration_file,zoom_state):
+    node,images,infos,_=camera
+    node.calibration=CameraCalibration(calibration_file[0])
+    previews=[]
+    node.preview_pub=SimpleNamespace(publish=previews.append,get_subscription_count=lambda:1)
+    if zoom_state!='unknown':
+        node._on_zoom(Float32(data=2. if zoom_state=='different' else 1.))
+    if zoom_state=='stale':node.zoom_received-=3.
+    frame=np.zeros((480,640,3),np.uint8)
+    frame[200:210,500:510]=255
+    with node._frame_lock:
+        pending=(frame,node.get_clock().now().nanoseconds,time.monotonic(),node._zoom_generation)
+        node._latest=node._preview_latest=pending
+    node._publish_latest()
+    assert len(previews)==1
+    np.testing.assert_array_equal(image_to_bgr(previews[0]),frame)
+    assert previews[0].header.frame_id=='camera_preview'
+    if zoom_state=='matched':
+        assert len(images)==len(infos)==1
+        assert images[0].header==infos[0].header
+        assert images[0].header.stamp==previews[0].header.stamp
+        assert images[0].header.frame_id!=previews[0].header.frame_id
+    else:
+        assert not images and not infos
+
+
+def test_preview_rejects_the_metric_image_topic():
+    rclpy.init(args=['--ros-args','-p','preview_topic:=/camera/image_raw'])
+    try:
+        with pytest.raises(ValueError,match='preview_topic_must_differ'):
+            SiyiCameraNode()
+    finally:rclpy.shutdown()
+
+
+@pytest.mark.parametrize('condition',['negative_stamp','future_frame','stale_frame','duplicate','encoding_delay'])
+def test_preview_rejects_invalid_or_expired_frames(camera,monkeypatch,condition):
+    from balloon_locator import siyi_camera_node as implementation
+    node,images,infos,_=camera
+    previews=[]
+    node.preview_pub=SimpleNamespace(publish=previews.append,get_subscription_count=lambda:1)
+    clock=[time.monotonic()]
+    monkeypatch.setattr(implementation.time,'monotonic',lambda:clock[0])
+    received=node.get_clock().now().nanoseconds;wall=clock[0]
+    if condition=='negative_stamp':received=1;node.latency=1.
+    elif condition=='future_frame':received+=int(10e9)
+    elif condition=='stale_frame':wall-=1.
+    elif condition=='duplicate':node._last_preview_stamp=received
+    else:
+        def encode(*args):
+            message=bgr_to_image(*args)
+            clock[0]+=.7
+            return message
+        monkeypatch.setattr(implementation,'bgr_to_image',encode)
+    with node._frame_lock:
+        node._latest=None
+        node._preview_latest=(np.zeros((2,3,3),np.uint8),received,wall,node._zoom_generation)
+    node._publish_latest()
+    assert not previews and not images and not infos
+
+
+def test_preview_without_subscribers_does_not_serialize(camera,monkeypatch):
+    from balloon_locator import siyi_camera_node as implementation
+    node,_,_,_=camera
+    node.preview_pub=SimpleNamespace(get_subscription_count=lambda:0)
+    def fail_encode(*args):raise AssertionError('unobserved preview must not serialize')
+    monkeypatch.setattr(implementation,'bgr_to_image',fail_encode)
+    with node._frame_lock:
+        node._latest=None
+        node._preview_latest=(np.zeros((2,3,3),np.uint8),node.get_clock().now().nanoseconds,
+                              time.monotonic(),node._zoom_generation)
+    node._publish_latest()
+    assert node._preview_latest is None and node._last_preview_stamp is None
+
+
+@pytest.mark.parametrize('stream',['main','preview'])
+def test_stop_waits_for_inflight_publish_before_destruction(camera,stream):
     node,_,_,_=camera
     publishing=threading.Event();allow_publish=threading.Event();stopped=threading.Event()
     def publish(_):
         publishing.set()
         assert allow_publish.wait(1.)
-    node.pub=SimpleNamespace(publish=publish)
+    if stream=='main':node.pub=SimpleNamespace(publish=publish)
+    else:node.preview_pub=SimpleNamespace(publish=publish,get_subscription_count=lambda:1)
     worker=threading.Thread(target=node._publish_latest)
     worker.start();assert publishing.wait(1.)
     stopper=threading.Thread(target=lambda:(node.stop(),stopped.set()))
@@ -212,6 +375,30 @@ def test_zoom_change_during_rectification_invalidates_inflight_frame(camera):
     assert not images and not infos
 
 
+@pytest.mark.parametrize('delay_stage',['rectify','image_message'])
+def test_preprocessing_delay_cannot_publish_an_expired_camera_frame(camera,monkeypatch,delay_stage):
+    from balloon_locator import siyi_camera_node as implementation
+    node,images,infos,_=camera
+    clock=[time.monotonic()]
+    monkeypatch.setattr(implementation.time,'monotonic',lambda:clock[0])
+    node._on_zoom(Float32(data=1.))
+    def rectify(frame):
+        if delay_stage=='rectify':clock[0]+=.7
+        return frame
+    def encode(*args):
+        image=bgr_to_image(*args)
+        if delay_stage=='image_message':clock[0]+=.7
+        return image
+    node.calibration=SimpleNamespace(rectify=rectify,
+        message=lambda stamp,frame_id:CameraInfo())
+    monkeypatch.setattr(implementation,'bgr_to_image',encode)
+    with node._frame_lock:
+        node._latest=(np.zeros((2,3,3),np.uint8),node.get_clock().now().nanoseconds,
+                      clock[0],node._zoom_generation)
+    node._publish_latest()
+    assert not images and not infos and node._last_stamp is None
+
+
 def test_capture_spanning_zoom_change_is_discarded(camera,monkeypatch):
     node,_,_,_=camera
     node.stop();node._stop_event.clear()
@@ -230,3 +417,4 @@ def test_capture_spanning_zoom_change_is_discarded(camera,monkeypatch):
     monkeypatch.setattr(cv2,'VideoCapture',lambda *args:ChangingCapture())
     node._loop()
     assert node._latest is None
+    assert node._preview_latest is not None  # The uncalibrated pixels remain available to the viewer.

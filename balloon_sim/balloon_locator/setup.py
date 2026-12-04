@@ -12,7 +12,7 @@ setup(
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
         ('share/' + package_name + '/launch', glob('launch/*.py')),
-        ('share/' + package_name + '/config', glob('config/*.yaml') + glob('config/*.json')),
+        ('share/' + package_name + '/config', glob('config/*.yaml') + glob('config/*.json') + glob('config/*.params') + glob('config/*.xml')),
         ('share/' + package_name + '/meshes/stl_airframe', glob('meshes/stl_airframe/*.stl')),
     ],
     install_requires=['setuptools'],
@@ -24,10 +24,12 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
+            'usb_balloon_tracker = balloon_locator.usb_balloon_tracker:main',
             'stl_static_flight = balloon_locator.stl_runtime:main_mission',
             'stl_mavros_adapter = balloon_locator.stl_runtime:main_adapter',
             'stl_experiment_ui = balloon_locator.stl_runtime:main_ui',
             'hardware_check = balloon_locator.hardware_check:main',
+            'hardware_ui = balloon_locator.hardware_ui:main',
             'gazebo_bridge = balloon_locator.gazebo_bridge:main',
             'siyi_gimbal_node = balloon_locator.siyi_gimbal_node:main',
             'siyi_camera_node = balloon_locator.siyi_camera_node:main',

@@ -75,6 +75,27 @@ def test_reject_missing_stale_untrusted_and_uncertain_coordinates():
     assert not valid_estimate(dict(packet,source='gazebo_ground_truth'),10.1)
     assert not valid_estimate(dict(packet,covariance=np.eye(3).tolist()),10.1)
 
+
+def test_explicit_variance_limit_preserves_covariance_and_all_other_guards():
+    from copy import deepcopy
+    packet=dict(valid=True,frame_id='world',source='camera_monocular_size',stamp=10.,
+                position=[40.,0.,8.],covariance=np.diag([16.,.04,.09]).tolist())
+    original=deepcopy(packet)
+    assert not valid_estimate(packet,10.1)
+    assert valid_estimate(packet,10.1,max_variance=25.)
+    assert packet==original
+    assert not valid_estimate(dict(packet,stamp=8.),10.1,max_variance=25.)
+    assert not valid_estimate(dict(packet,source='gazebo_ground_truth'),10.1,max_variance=25.)
+    assert not valid_estimate(dict(packet,covariance=np.diag([16.,-.01,.09]).tolist()),10.1,max_variance=25.)
+    assert not valid_estimate(dict(packet,covariance=np.diag([26.,.04,.09]).tolist()),10.1,max_variance=25.)
+
+
+@pytest.mark.parametrize('limit',[0.,-1.,float('nan'),float('inf'),True,None,'25'])
+def test_invalid_variance_limit_cannot_disable_coordinate_guard(limit):
+    packet=dict(valid=True,frame_id='world',source='camera_monocular_size',stamp=10.,
+                position=[40.,0.,8.],covariance=(np.eye(3)*.01).tolist())
+    assert not valid_estimate(packet,10.1,max_variance=limit)
+
 def test_close_surface_arrival_reserves_body_and_coordinate_uncertainty():
     home,target=[-5,-6,.1],[39.4,0,8]
     cov=np.diag([.0229,.008,.008])
@@ -281,7 +302,7 @@ def test_sensor_gate_is_interior_checkpoint_with_motion_and_hold_behind(kind):
     assert 0. < gate['planned_crossing_time_s'] < plan['duration_s']
     assert np.linalg.norm(crossing['velocity']) > 1.
     assert gate['dimensions_source'] == 'experiment_configuration'
-    assert gate['center_source'] == 'locked_camera_bbox_lidar_estimate'
+    assert gate['center_source'] == 'locked_sensor_estimate'
     assert plan['arrival_policy'] == 'pass_through_sensor_gate_then_hold_behind'
     assert plan['motion_validation']['passed']
     assert plan['target_surface_safety']['plane_check_applied'] is False
@@ -351,7 +372,7 @@ def test_tailsitter_dynamics_rejects_force_attitude_rate_and_braking_infeasibili
     import json
     from pathlib import Path
     from jol_perception.static_flight_core import validate_tailsitter_plan_dynamics
-    profile = json.loads((Path(__file__).parents[2]/'jol_sim/config/tailsitter_20cm_reference.json').read_text())
+    profile = json.loads((Path(__file__).parent/'fixtures/tailsitter_20cm_reference.json').read_text())
     # Pin this numerical case; tuning the runtime transition duration must not
     # silently change the expected braking-distance regression.
     profile['flight_parameters']['back_transition_duration_s'] = .45
@@ -410,7 +431,7 @@ def test_reference_takeoff_is_faster_without_changing_cubic_or_c2_motion_limits(
     import json
     from pathlib import Path
     from jol_perception.static_flight_core import validate_tailsitter_plan_dynamics
-    profile = json.loads((Path(__file__).parents[2]/'jol_sim/config/tailsitter_20cm_reference.json').read_text())
+    profile = json.loads((Path(__file__).parent/'fixtures/tailsitter_20cm_reference.json').read_text())
     options = dict(OPTIONS, **{key:value for key,value in profile['flight_parameters'].items() if key in OPTIONS})
     # Isolate the historical 4s -> 2.5s floor change from later join-speed tuning.
     options['takeoff_join_speed'] = 1.
@@ -448,7 +469,7 @@ def test_slightly_faster_vertical_join_improves_early_forward_motion_with_same_l
     import json
     from pathlib import Path
     from jol_perception.static_flight_core import validate_tailsitter_plan_dynamics
-    profile = json.loads((Path(__file__).parents[2]/'jol_sim/config/tailsitter_20cm_reference.json').read_text())
+    profile = json.loads((Path(__file__).parent/'fixtures/tailsitter_20cm_reference.json').read_text())
     options = dict(OPTIONS, **{key:value for key,value in profile['flight_parameters'].items() if key in OPTIONS})
     target = [0.,-40.,8.]
     options['target_is_pass_through_gate']=True  # Explicit legacy gate comparison, independent of the NUB point-goal profile.

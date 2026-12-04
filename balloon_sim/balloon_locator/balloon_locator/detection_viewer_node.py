@@ -2,9 +2,11 @@
 """지상 짐벌 관측 카메라(좌측) + 드론 온보드 노즈콘 카메라(우측) + 출격 승인 트리거 통합 뷰어.
 
 조작 키 (뷰어 창 클릭 후 입력):
-  - [SPACE] 또는 [ENTER] 또는 [y]: 지상 카메라가 풍선을 락온(LOCK)했을 때 드론 출격 승인(Approve Launch)!
+  - [SPACE]/[ENTER]/[y]: 유효한 좌표 송신 승인 요청
+  - [c]/[ESC]: 좌표 송신 승인 취소 요청 (FC 비행 중단 명령이 아님)
 """
 import json
+import math
 from pathlib import Path
 import time
 import cv2
@@ -18,9 +20,6 @@ from vision_msgs.msg import Detection2DArray
 
 from .ros_utils import image_to_bgr
 
-APPROVAL_FLAG_FILE = Path('/tmp/balloon_launch_approved')
-
-
 class DetectionViewerNode(Node):
     def __init__(self):
         super().__init__('detection_viewer_node')
@@ -29,6 +28,16 @@ class DetectionViewerNode(Node):
         self.declare_parameter('ground_image_topic', '/jol/camera/image_raw')
         self.declare_parameter('ground_detection_topic', '/balloon/detections')
         self.declare_parameter('ukf_status_topic', '/balloon/status')
+        self.declare_parameter('bridge_status_topic', '/balloon/bridge_status')
+        self.declare_parameter('max_age_sec', 1.0)
+        self.declare_parameter('simulation_mode', False)
+        self.declare_parameter('simulation_approval_file', '')
+        self.max_age = self.get_parameter('max_age_sec').value
+        if not math.isfinite(self.max_age) or self.max_age <= 0:
+            raise ValueError('max_age_sec must be finite and positive')
+        self.simulation_mode = bool(self.get_parameter('simulation_mode').value)
+        flag_path = self.get_parameter('simulation_approval_file').value
+        self.simulation_flag = Path(flag_path) if self.simulation_mode and flag_path else None
 
         self.latest_detections = []
         self.ground_detections = []
@@ -39,10 +48,13 @@ class DetectionViewerNode(Node):
         self.ukf_rx_count = 0
         self.ukf_hz = 0.0
         self._last_ukf_wall = None
-        self.approved = False
-
-        self.approve_pub = self.create_publisher(Bool, '/mission/approve_launch', 10)
-        self.approve_pub_hw = self.create_publisher(Bool, '/balloon/launch_approved', 10)
+        self.approval_requested = False
+        self.cancel_requested = False
+        self.bridge_status = {}
+        self.t_bridge = None
+        self.t_ground = self.t_onboard = None
+        approval_topic = '/mission/approve_launch' if self.simulation_mode else '/balloon/launch_approved'
+        self.approve_pub = self.create_publisher(Bool, approval_topic, 10)
 
         self.create_subscription(
             Image,
@@ -64,19 +76,83 @@ class DetectionViewerNode(Node):
             String,
             self.get_parameter('ukf_status_topic').value,
             self._on_ukf_status, 10)
-        self.create_subscription(
-            Bool,
-            '/mission/approve_launch',
-            self._on_approve_msg, 10)
-        self.create_subscription(
-            Bool,
-            '/balloon/launch_approved',
-            self._on_approve_msg, 10)
+        self.create_subscription(Bool, approval_topic, self._on_approve_msg, 10)
+        self.create_subscription(String, self.get_parameter('bridge_status_topic').value,
+                                 self._on_bridge_status, 10)
         self.create_timer(0.05, self._render_dashboard)
 
     def _on_approve_msg(self, msg):
-        if msg.data:
-            self.approved = True
+        # This is a request, never evidence that the bridge accepted or FC flew.
+        self.approval_requested = bool(msg.data)
+        self.cancel_requested = not msg.data
+
+    def _on_bridge_status(self, msg):
+        try:
+            packet = json.loads(msg.data)
+            if not isinstance(packet, dict):
+                raise ValueError('bridge status must be an object')
+            self.bridge_status = packet
+            self.t_bridge = time.monotonic()
+        except (ValueError, TypeError):
+            self.bridge_status = {}
+            self.t_bridge = None
+
+    def _bridge_fresh(self):
+        stamp = self.bridge_status.get('stamp')
+        now = self.get_clock().now().nanoseconds * 1e-9
+        return (self.t_bridge is not None and 0 <= time.monotonic() - self.t_bridge <= self.max_age
+                and type(stamp) in (int, float) and math.isfinite(stamp) and 0 <= now - stamp <= self.max_age)
+
+    def _coordinate_ready(self):
+        if not self.simulation_mode:
+            return self._bridge_fresh() and self.bridge_status.get('coordinate_valid') is True
+        stamp = self.ukf_status.get('measurement_stamp')
+        current = self.get_clock().now().nanoseconds * 1e-9
+        return (self.ukf_status.get('valid') is True and self._last_ukf_wall is not None
+                and 0 <= time.monotonic() - self._last_ukf_wall <= self.max_age
+                and type(stamp) in (int, float) and math.isfinite(stamp) and 0 <= current - stamp <= self.max_age)
+
+    def _request_approval(self, approve):
+        if approve and (self.approval_requested or not self._coordinate_ready()):
+            return False
+        if self.simulation_flag is not None:
+            try:
+                if approve:
+                    self.simulation_flag.write_text('approved\n')
+                else:
+                    self.simulation_flag.unlink(missing_ok=True)
+            except OSError as exc:
+                self.get_logger().error(f'Simulation approval file failed: {exc}')
+                return False
+        self.approve_pub.publish(Bool(data=approve))
+        self.approval_requested = approve
+        self.cancel_requested = not approve
+        self.get_logger().info('Coordinate approval requested' if approve else
+                               'Coordinate approval cancellation requested; FC flight stop is NOT confirmed')
+        return True
+
+    def _status_lines(self):
+        fc_line = 'FC STATUS UNKNOWN | Flight / stop not confirmed'
+        prefix = 'SIMULATION ' if self.simulation_mode else ''
+        state = self.bridge_status.get('approval_state') if self._bridge_fresh() else None
+        if self.simulation_mode:
+            action = 'CANCEL REQUEST SENT' if self.cancel_requested else ('APPROVAL REQUEST SENT' if self.approval_requested else 'NO REQUEST')
+            return prefix + action + ' | Simulation flight / stop not confirmed', fc_line + ' | SPACE: request, C/ESC: cancel request'
+        if self.cancel_requested and state != 'cancelled':
+            line = 'CANCEL REQUEST SENT | Awaiting bridge confirmation; FC flight stop not confirmed'
+        elif self.approval_requested and state in (None, 'waiting'):
+            line = 'APPROVAL REQUEST SENT | Awaiting bridge confirmation'
+        elif state is not None:
+            sending = 'TRANSMITTING (local send only)' if self.bridge_status.get('broadcasting') is True else 'PAUSED'
+            line = f'APPROVAL {str(state).upper()} | COORDINATE BROADCAST {sending}'
+        else:
+            line = 'NO CURRENT BRIDGE CONFIRMATION'
+        if self._bridge_fresh():
+            fc = self.bridge_status.get('fc')
+            if isinstance(fc, dict) and fc.get('heartbeat_fresh') is True and type(fc.get('armed')) is bool:
+                armed = 'ARMED' if fc['armed'] else 'DISARMED'
+                fc_line = f'FC HEARTBEAT: {armed} | Flight / stop not confirmed'
+        return prefix + line, fc_line + ' | SPACE: request, C/ESC: cancel coordinate broadcast'
 
     def _on_detection(self, msg):
         self.latest_detections = msg.detections
@@ -87,6 +163,8 @@ class DetectionViewerNode(Node):
     def _on_ukf_status(self, msg):
         try:
             data = json.loads(msg.data)
+            if not isinstance(data, dict):
+                raise ValueError('status must be an object')
             self.ukf_status = data
             now_w = time.monotonic()
             if self._last_ukf_wall is not None and now_w > self._last_ukf_wall:
@@ -95,8 +173,9 @@ class DetectionViewerNode(Node):
             self._last_ukf_wall = now_w
             if data.get('ned') is not None:
                 self.ukf_rx_count += 1
-        except Exception:
-            pass
+        except (ValueError, TypeError):
+            self.ukf_status = {}
+            self._last_ukf_wall = None
 
     def _on_ground_image(self, msg):
         try:
@@ -131,10 +210,10 @@ class DetectionViewerNode(Node):
         ned = self.ukf_status.get('ned')
         sigma = self.ukf_status.get('sigma_m')
         ukf_n = self.ukf_status.get('n', 0)
-        ukf_valid = bool(self.ukf_status.get('valid', False)) or (
-            ned is not None and ukf_n >= 3 and sigma is not None and sigma <= 2.8
-        )
-        if ned is not None and len(ned) == 3:
+        ukf_valid = self._coordinate_ready()
+        if (isinstance(ned, list) and len(ned) == 3
+                and all(type(v) in (int, float) and math.isfinite(v) for v in ned)
+                and type(sigma) in (int, float) and math.isfinite(sigma)):
             wx, wy, wz = ned[1], ned[0], -ned[2]
             sig_str = f'{sigma:.2f}m' if sigma is not None else '?'
             tag = 'LOCKED' if ukf_valid else 'CONVERGING'
@@ -145,7 +224,7 @@ class DetectionViewerNode(Node):
                 (10, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.48, col, 1)
             cv2.putText(
                 g_vis,
-                f'Ground->Drone Coord Stream: {self.ukf_hz:.1f} Hz (rx={self.ukf_rx_count} pkts)',
+                f'Local estimator input: {self.ukf_hz:.1f} Hz (rx={self.ukf_rx_count} pkts)',
                 (10, 68), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 255, 220), 1)
         else:
             cv2.putText(
@@ -154,6 +233,7 @@ class DetectionViewerNode(Node):
                 (10, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 200, 255), 1)
 
         self.ground_frame = g_vis
+        self.t_ground = time.monotonic()
 
     def _on_image(self, msg):
         try:
@@ -184,57 +264,30 @@ class DetectionViewerNode(Node):
                     (10, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 240, 240), 1)
 
         self.onboard_frame = frame
+        self.t_onboard = time.monotonic()
         self._render_dashboard()
 
     def _render_dashboard(self):
-        if APPROVAL_FLAG_FILE.is_file():
-            self.approved = True
-
-        top = np.hstack((self.ground_frame, self.onboard_frame))
-        banner = np.zeros((58, 1280, 3), dtype=np.uint8)
-
-        ned = self.ukf_status.get('ned')
-        sigma = self.ukf_status.get('sigma_m')
-        ukf_n = self.ukf_status.get('n', 0)
-        ukf_locked = bool(
-            ned is not None and ukf_n >= 3 and sigma is not None and sigma <= 2.8
-        )
-
-        if self.approved:
-            banner[:] = (25, 75, 25)
-            wx, wy, wz = (ned[1], ned[0], -ned[2]) if (ned and len(ned) == 3) else (90.0, 0.0, 40.0)
-            cv2.putText(
-                banner,
-                f'[STAGE 3: LAUNCH APPROVED - IN FLIGHT] Target=({wx:.1f}, {wy:.1f}, {wz:.1f})m | '
-                f'Ground UKF(10Hz) -> Onboard 3D LOS/PN Homing',
-                (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.60, (120, 255, 120), 2)
-        elif ukf_locked:
-            banner[:] = (15, 65, 95)
-            wx, wy, wz = ned[1], ned[0], -ned[2]
-            cv2.putText(
-                banner,
-                f'[STAGE 2: BALLOON LOCKED! World=({wx:.1f},{wy:.1f},{wz:.1f})m, n={ukf_n}, s={sigma:.2f}m] '
-                f'-> Press [SPACE] or [ENTER] to APPROVE LAUNCH!',
-                (14, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (0, 255, 255), 2)
-        else:
-            banner[:] = (45, 35, 25)
-            cv2.putText(
-                banner,
-                '[STAGE 1: SKY SEARCH] Ground Gimbal Camera scanning sky for 30cm balloon... (Drone standby on ground)',
-                (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (200, 210, 255), 2)
-
-        canvas = np.vstack((top, banner))
-        cv2.imshow('onboard', canvas)
+        now = time.monotonic()
+        frames = []
+        for frame, received in ((self.ground_frame, self.t_ground), (self.onboard_frame, self.t_onboard)):
+            if received is None or not 0 <= now - received <= self.max_age:
+                frame = np.zeros((360, 640, 3), dtype=np.uint8)
+                cv2.putText(frame, 'IMAGE UNAVAILABLE / STALE', (30, 180),
+                            cv2.FONT_HERSHEY_SIMPLEX, .7, (180, 200, 255), 1)
+            frames.append(frame)
+        top = np.hstack(frames)
+        banner = np.zeros((68, 1280, 3), dtype=np.uint8)
+        banner[:] = (45, 35, 25)
+        for i, line in enumerate(self._status_lines()):
+            cv2.putText(banner, line, (14, 25 + i * 27),
+                        cv2.FONT_HERSHEY_SIMPLEX, .53, (200, 210, 255), 1)
+        cv2.imshow('onboard', np.vstack((top, banner)))
         key = cv2.waitKey(1) & 0xFF
-        if key in (32, 13, 10, ord('y'), ord('Y')) and not self.approved:
-            self.approved = True
-            try:
-                APPROVAL_FLAG_FILE.write_text('approved\n')
-            except Exception:
-                pass
-            self.approve_pub.publish(Bool(data=True))
-            self.approve_pub_hw.publish(Bool(data=True))
-            self.get_logger().info('USER APPROVED LAUNCH via OpenCV window key!')
+        if key in (32, 13, 10, ord('y'), ord('Y')):
+            self._request_approval(True)
+        elif key in (27, ord('c'), ord('C')):
+            self._request_approval(False)
 
 
 def main(args=None):

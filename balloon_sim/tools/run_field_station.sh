@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Field UI: receive video and check links first; steering starts from the UI.
+set -euo pipefail
+station_script="$(readlink -f -- "${BASH_SOURCE[0]}")"
+station_root="$(cd -- "$(dirname -- "$station_script")/.." && pwd)"
+# Desktop launches have no terminal. Keep known dependency/duplicate errors visible.
+export BALLOON_LAUNCH_GUI_ERRORS="${BALLOON_LAUNCH_GUI_ERRORS:-1}"
+gimbal_device="${BALLOON_GIMBAL_DEVICE:-/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0}"
+capture_size=(--width 1920 --height 1080)
+profile_args=()
+rough_preview_args=(--rough-path-preview --balloon-diameter-m 0.30)
+profile_given=false
+for option in "$@"; do
+  case "$option" in --field-profile|--field-profile=*) profile_given=true ;; esac
+done
+if "$profile_given"; then
+  capture_size=()
+  rough_preview_args=()
+elif [[ -n "${BALLOON_FIELD_PROFILE:-}" ]]; then
+  capture_size=()
+  rough_preview_args=()
+  profile_args=(--field-profile "$BALLOON_FIELD_PROFILE")
+fi
+exec "$station_root/tools/run_usb_balloon_yolo.sh" \
+  "${capture_size[@]}" --input-fps 30 --viewer dashboard \
+  --gimbal-serial "$gimbal_device" --gimbal-start-paused --max-rate 23 \
+  "${rough_preview_args[@]}" "${profile_args[@]}" "$@"

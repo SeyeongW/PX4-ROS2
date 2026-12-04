@@ -98,6 +98,8 @@ def aircraft_dashboard(base):
                 text = self.observer_policy.text()
                 _, separator, detail = text.partition('\n')
                 label = AIRCRAFT_LABEL
+                if status.get('coarse_range_experiment') is True:
+                    label += ' · 원거리 저신뢰 좌표 실험 · 접촉 미검증'
                 if status.get('coordinate_mode') == 'locked_static_terminal':
                     label += ' · 락 좌표 유지(가림)'
                 self.observer_policy.setText(label + separator + detail)

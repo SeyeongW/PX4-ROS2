@@ -1,5 +1,7 @@
 # balloon_locator
 
+> 이 디렉터리는 이전 구현을 보존한 사본이며 `COLCON_IGNORE`로 빌드 대상에서 제외합니다. 현재 구현·빌드는 [`../balloon_sim`](../balloon_sim/)에서 `./tools/build_workspace.sh`를 사용하세요. 아래 실행 예시는 이전 구현의 기록입니다.
+
 SIYI A8 mini 짐벌 카메라로 **정지한 풍선**을 탐지하고, 지상국 기준 **NED 좌표(+불확실도)** 를 추정하는 ROS2 Humble 패키지.
 기존 `pantilt_system`의 "탐지 -> 추적 -> 위치추정" 구조를 지상 고정 + SIYI 짐벌 + 정지 목표 가정으로 다시 짠 것이다.
 

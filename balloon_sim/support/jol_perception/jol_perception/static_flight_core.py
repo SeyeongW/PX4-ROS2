@@ -137,8 +137,12 @@ def validate_tailsitter_plan_dynamics(plan, profile, *, strict=True):
     return result
 
 
-def valid_estimate(estimate, now, max_age=.8):
+def valid_estimate(estimate, now, max_age=.8, *, max_variance=.25):
     try:
+        if (isinstance(max_variance, (bool, np.bool_))
+                or not isinstance(max_variance, (int, float, np.integer, np.floating))
+                or not math.isfinite(max_variance) or max_variance<=0):
+            return False
         if (estimate.get('valid') is not True or estimate.get('frame_id') != 'world'
                 or estimate.get('source') not in ('camera_bbox_lidar', 'camera_monocular_size')
                 or not 0 <= now-float(estimate['stamp']) <= max_age):
@@ -147,7 +151,7 @@ def valid_estimate(estimate, now, max_age=.8):
         cov = np.asarray(estimate['covariance'], dtype=float).reshape(3,3)
         return bool(np.isfinite(cov).all() and np.allclose(cov,cov.T)
                     and np.min(np.linalg.eigvalsh(cov)) >= -1e-10
-                    and np.max(np.diag(cov)) <= .25)
+                    and np.max(np.diag(cov)) <= max_variance)
     except (KeyError,ValueError,TypeError): return False
 
 
@@ -326,7 +330,7 @@ def build_static_plan(home, target, *, path_kind='spline', takeoff_height=3., st
                     right_world=np.cross([0.,0.,1.],direction).tolist(),up_world=[0.,0.,1.],
                     width_m=width,height_m=gate_height,body_radius_m=body_radius,
                     exit_distance_m=exit_distance,
-                    center_source='locked_camera_bbox_lidar_estimate',
+                    center_source='locked_sensor_estimate',
                     orientation_source='horizontal_takeoff_to_locked_sensor_target',
                     dimensions_source='experiment_configuration',
                     crossing_policy='forward_measured_segment_plane_intersection_with_body_margin')

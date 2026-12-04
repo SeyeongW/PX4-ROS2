@@ -23,6 +23,76 @@ from jol_perception.observer_flight import causal_odometry
 from jol_perception.mavros_adapter import aircraft_profile
 
 
+def coordinate_quality_metadata(coarse=False):
+    return dict(coarse_range_experiment=coarse,contact_valid=False,
+        coordinate_consistency_policy='bounded_camera_ray' if coarse else 'fixed_1m',
+        coordinate_quality='coarse_monocular_experiment' if coarse else 'guarded_monocular_estimate')
+
+
+def coordinate_consistency(locked, estimate, coarse=False):
+    """Compare observations without moving the frozen target or reducing its covariance.
+
+    Coarse simulation tolerates bounded depth noise along the locked camera ray.
+    Projected absolute uncertainty sets an operational tolerance, not a statistical
+    test of independent errors: calibration/size errors are shared across frames.
+    """
+    result=dict(matches=False,reason='invalid_coordinate_geometry',distance_m=None,
+        radial_delta_m=None,transverse_delta_m=None,radial_tolerance_m=1.,transverse_tolerance_m=1.)
+    try:
+        target,current=[np.asarray(p['position'],dtype=float) for p in (locked,estimate)]
+        if any(p.shape!=(3,) or not np.isfinite(p).all() for p in (target,current)):return result
+        delta=current-target;distance=float(np.linalg.norm(delta));result['distance_m']=distance
+        if not coarse:
+            result.update(matches=distance<1.,reason='' if distance<1. else 'coordinate_distance_exceeded')
+            return result
+        origin=np.asarray(locked['evidence']['camera_origin_world'],dtype=float)
+        if origin.shape!=(3,) or not np.isfinite(origin).all():return result
+        ray=target-origin;length=float(np.linalg.norm(ray))
+        if length<1e-6:return result
+        ray/=length
+        variances=[]
+        for packet in (locked,estimate):
+            covariance=np.asarray(packet['covariance'],dtype=float)
+            if (covariance.shape!=(3,3) or not np.isfinite(covariance).all()
+                    or not np.allclose(covariance,covariance.T,atol=1e-9,rtol=0)
+                    or np.linalg.eigvalsh(covariance).min() < -1e-9):return result
+            variances.append(float(ray@covariance@ray))
+        tolerance=max(1.,min(5.,math.sqrt(max(0.,*variances))))
+        radial=float(delta@ray);transverse=float(np.linalg.norm(delta-radial*ray))
+        matches=abs(radial)<tolerance and transverse<1.
+        result.update(matches=matches,reason='' if matches else
+            'transverse_change_exceeded' if transverse>=1. else 'radial_change_exceeded',
+            radial_delta_m=radial,transverse_delta_m=transverse,radial_tolerance_m=tolerance)
+    except (KeyError,TypeError,ValueError,np.linalg.LinAlgError):pass
+    return result
+
+
+def coarse_lock_stable(estimates, latest, now):
+    """Require three seconds of distinct, aligned exposures before a coarse lock."""
+    try:
+        if not valid_estimate(latest,now,max_variance=25.):return False
+        end=latest['stamp'];boundary=end-3.
+        rows={p['stamp']:p for p in estimates if type(p.get('stamp')) in (int,float)
+              and math.isfinite(p['stamp']) and boundary-.4<=p['stamp']<=end}
+        anchors=[stamp for stamp in rows if stamp<=boundary+1e-8]
+        if not anchors:return False
+        stamps=sorted(stamp for stamp in rows if stamp>=max(anchors))
+        if (len(stamps)<8 or stamps[-1]!=end or end-stamps[0]<3.-1e-8
+                or any(b-a>.4+1e-8 for a,b in zip(stamps,stamps[1:]))):return False
+        for stamp in stamps:
+            packet=rows[stamp]
+            if (not valid_estimate(packet,stamp,max_variance=25.)
+                    or packet.get('source')!=latest.get('source')
+                    or packet.get('target_id',1)!=latest.get('target_id',1)
+                    or (packet.get('calibration_revision') or None)!=(latest.get('calibration_revision') or None)
+                    or packet.get('evidence',{}).get('gimbal_centered') is not True):return False
+            comparison=coordinate_consistency(latest,packet,True)
+            if (not comparison['matches']
+                    or abs(comparison['radial_delta_m'])>=min(2.,comparison['radial_tolerance_m'])):return False
+        return True
+    except (KeyError,TypeError,ValueError):return False
+
+
 def terminal_static_hold_allowed(*, now, phase, aircraft_type, options, locked,
                                  plan, own, loss_since, loss_position, latest_estimate):
     """Use only an already locked, static point during bounded final occlusion.
@@ -114,6 +184,23 @@ def main(args=None):
             self.target_source=self.declare_parameter('target_source','camera_bbox_lidar').value
             if self.backend not in ('native','mavros'):raise ValueError('invalid_flight_backend')
             self.aircraft_type=self.declare_parameter('aircraft_type','iris_proxy').value
+            self.patrol_auto_launch=self.declare_parameter('patrol_auto_launch',False).value
+            patrol_mode=self.declare_parameter('patrol_mode',False).value
+            self.coarse_range_experiment=self.declare_parameter('coarse_range_experiment',False).value
+            if self.coarse_range_experiment and (not patrol_mode or self.backend!='mavros'
+                    or self.aircraft_type!='stl_pacer_quad' or self.target_source!='camera_monocular_size'):
+                raise ValueError('coarse_range_requires_simulated_camera_patrol_mavros_MC')
+            if self.coarse_range_experiment:
+                self.get_logger().warn('COARSE RANGE SIMULATION: camera covariance limit25m^2; '
+                    'original covariance retained; 3s settling, bounded radial tolerance1..5m, transverse1m; '
+                    'fresh-loss watchdog1s retained, contact accuracy NOT validated.')
+            if self.patrol_auto_launch and (not patrol_mode or self.backend!='mavros'
+                    or self.aircraft_type!='stl_pacer_quad' or self.target_source!='camera_monocular_size'):
+                raise ValueError('patrol_auto_launch_requires_simulated_camera_patrol_mavros_MC')
+            self.patrol_auto_state='acquiring' if self.patrol_auto_launch else 'disabled'
+            if self.patrol_auto_launch:
+                self.get_logger().warn('SIMULATION AUTO LAUNCH ENABLED: fresh camera lock -> preview -> one launch; '
+                    'abort/unlock/reset cancels automatic launch until this process restarts.')
             self.physics_profile=aircraft_profile(self.aircraft_type,self.declare_parameter('physics_profile_path','').value)
             self.reference_flight=self.physics_profile.get('flight_parameters',{})
             if self.reference_flight and self.backend!='mavros':raise ValueError('reference_tailsitter_requires_MAVROS')
@@ -136,11 +223,11 @@ def main(args=None):
                     if key in self.reference_flight:self.options[key]=self.reference_flight[key]
                 self.options['controller_profile']=self.reference_flight.get('controller_profile','tailsitter20cm_reference')
             self.scene=json.loads(Path(self.declare_parameter('scene_file','').value).read_text())
-            self.estimates=deque(maxlen=30);self.own_history=deque(maxlen=50);self.controller_history=deque(maxlen=50)
+            self.estimates=deque(maxlen=100 if self.coarse_range_experiment else 30);self.own_history=deque(maxlen=50);self.controller_history=deque(maxlen=50)
             self.controller=None;self.own=None;self.locked=None;self.plan=None;self.landing=None
             self.record_plan=None
             self.phase='detecting';self.reason='waiting_for_sensor_coordinate';self.last_now=None
-            self.start=None;self.dwell=None;self.events=[];self.samples=[];self.flown=[];self.last_save=-1.;self.saved_samples=0
+            self.start=None;self.dwell=None;self.events=[];self.samples=[];self.flown=deque(maxlen=2000);self.last_save=-1.;self.saved_samples=0
             self.flight_launched=False
             self.arm_future=None;self.arm_requested=None;self.autopilot_land_start=None
             self.arm_retry_count=0;self.arm_retry_at=None
@@ -199,7 +286,8 @@ def main(args=None):
                 position=values[:3].tolist(),velocity=velocity.tolist()))
         def estimate(self,now):
             latest=next((p for p in reversed(self.estimates) if 0<=now-p.get('stamp',-1)<=2.0),{})
-            return latest if valid_estimate(latest,now) and latest.get('source')==self.target_source else None
+            return latest if valid_estimate(latest,now,
+                max_variance=25. if getattr(self,'coarse_range_experiment',False) else .25) and latest.get('source')==self.target_source else None
         def ready(self,now):
             self.controller=next((p for p in reversed(self.controller_history) if 0<=now-p['stamp']<=.3),None)
             return bool(self.controller and 0<=now-self.controller['stamp']<=.3
@@ -208,19 +296,32 @@ def main(args=None):
         def active(self):return self.phase in ('arming','takeoff','spline_tracking','vision_tracking','arrived','abort_braking','abort_landing','autopilot_landing')
         def grounded(self,now):
             own=causal_odometry(self.own_history,now)
-            return bool(own and own['position'][2]<=.25 and np.linalg.norm(own['velocity'])<=.15)
+            if own is None or not np.linalg.norm(own['velocity'])<=.15:return False
+            if self.backend!='mavros':return bool(own['position'][2]<=.25)
+            # EKF world altitude can retain an offset after landing. Require
+            # actual fresh FC landing feedback instead of an absolute Z plane.
+            state=next((packet for packet in reversed(self.controller_history)
+                        if 0<=now-packet['stamp']<=.3),None)
+            return bool(state and state.get('controller_ready') is True
+                        and state.get('connected') is True and state.get('armed') is False
+                        and state.get('landed_state')==1 and state.get('landed') is True
+                        and type(state.get('fcu_state_stamp')) in (int,float)
+                        and 0<=now-state['fcu_state_stamp']<=2.)
         def lock_estimate(self,now):
             latest=self.estimate(now)
             if latest is None:raise ValueError('no_valid_sensor_coordinate')
             if latest.get('evidence',{}).get('gimbal_centered') is not True:
                 raise ValueError('camera_gimbal_alignment_required')
+            if (getattr(self,'coarse_range_experiment',False)
+                    and not coarse_lock_stable(self.estimates,latest,now)):
+                raise ValueError('coarse_coordinate_settling_required')
             own=causal_odometry(self.own_history,now)
             if own is None:raise ValueError('NED_controller_or_own_odometry_not_ready')
             reason='fresh_coordinate_for_locked_target_required'
             # Freeze an actual, still-fresh safe observation. A single noisy
             # newer covariance must not invalidate the UI's ready snapshot.
             for candidate in sorted(self.estimates,key=lambda item:item['stamp'],reverse=True):
-                if (not valid_estimate(candidate,now)
+                if (not valid_estimate(candidate,now,max_variance=25. if getattr(self,'coarse_range_experiment',False) else .25)
                         or candidate.get('source')!=self.target_source
                         or candidate.get('target_id',1)!=latest.get('target_id',1)
                         or (candidate.get('calibration_revision') or None)!=(latest.get('calibration_revision') or None)
@@ -250,7 +351,8 @@ def main(args=None):
             return bool(not getattr(self,'lock_revision_changed',False) and estimate and self.locked
                         and (estimate.get('calibration_revision') or None)==(self.locked.get('calibration_revision') or None)
                         and estimate.get('target_id',1)==self.locked.get('target_id',1)
-                        and np.linalg.norm(np.array(estimate['position'])-self.locked['position'])<1.)
+                        and coordinate_consistency(self.locked,estimate,
+                            getattr(self,'coarse_range_experiment',False))['matches'])
         def calibration_changed(self,now):
             latest=next((packet for packet in reversed(self.estimates) if 0<=now-packet.get('stamp',-1)<=.8),{})
             revision=latest.get('calibration_revision')
@@ -282,7 +384,6 @@ def main(args=None):
             self.events.append(dict(stamp=self.now(),phase=phase,reason=reason))
             self.get_logger().info('Static flight '+phase+': '+reason)
             self.save()
-            if phase=='aborted' and self.samples:self.auto_plot()
         def prepare_plan(self,now):
             if getattr(self,'lock_revision_changed',False) or self.calibration_changed(now):
                 raise ValueError('calibration_changed_unlock_and_relock_required')
@@ -301,6 +402,7 @@ def main(args=None):
             origin,rotation=flight_frame(self.controller)
             for candidate in (plan,alternate):validate_controller_envelope(candidate,self.controller)
             plan.update(stamp=now,source=self.locked['source'],target_id=self.locked.get('target_id',1),
+                **coordinate_quality_metadata(getattr(self,'coarse_range_experiment',False)),
                 reference_clock_policy=('measured_EKF_path_progress' if self.reference_flight.get('progress_control')
                                         else 'nominal_time_with_takeoff_settle'),
                 goal_ned=to_ned(plan['goal'],self.controller).tolist(),
@@ -374,13 +476,15 @@ def main(args=None):
         def begin_new_recording(self):
             if not self.flight_launched:return
             self.save();archive_records(self.output)
-            self.events=[];self.samples=[];self.flown=[];self.saved_samples=0
+            self.events=[];self.samples=[];self.flown=deque(maxlen=2000);self.saved_samples=0
             self.start=None;self.landing=None;self.flight_launched=False
             self.record_plan=None
             self.checkpoint=dict(outcome='pending');self.gate_feedback=None;self.return_future=None
             self.publish_path(self.flown_pub,[])
         def action(self,action,response):
             now=self.now();self.own=causal_odometry(self.own_history,now)
+            if getattr(self,'patrol_auto_launch',False) and action in ('abort','unlock','reset'):
+                self.patrol_auto_state='cancelled'
             try:
                 if action=='lock':
                     reason=self.lock_block_reason(now)
@@ -404,7 +508,8 @@ def main(args=None):
                         self.invalidate_plan();self.transition('locked','preview_failed: '+str(error));raise
                 elif action=='launch':
                     if not self.can_launch(now):raise ValueError('launch_not_ready_or_duplicate_launch')
-                    self.flight_launched=True;self.samples=[];self.flown=[];self.saved_samples=0
+                    if getattr(self,'patrol_auto_launch',False):self.patrol_auto_state='launched'
+                    self.flight_launched=True;self.samples=[];self.flown=deque(maxlen=2000);self.saved_samples=0
                     self.record_plan=self.plan
                     self.transfer_start=None;self.takeoff_settle_dwell=None
                     self.progress_time=0.;self.reference_history=deque(maxlen=4000)
@@ -423,7 +528,7 @@ def main(args=None):
                     self.begin_landing('user_abort')
                 elif action=='reset':
                     if self.active():raise ValueError('abort_and_land_before_reset')
-                    if self.own is None or np.linalg.norm(self.own['velocity'])>.15 or self.own['position'][2]>.25:
+                    if not self.grounded(now):
                         raise ValueError('reset_requires_grounded_vehicle_no_pose_teleport')
                     self.locked=None;self.invalidate_plan();self.start=None;self.landing=None
                     self.lock_revision_changed=False;self.sensor_unavailable_since=None
@@ -433,6 +538,30 @@ def main(args=None):
                 response.success=False;response.message=str(error)
             self.events.append(dict(stamp=now,action=action,success=response.success,message=response.message))
             self.publish_status(now);self.save();return response
+        def advance_patrol_auto_launch(self,now):
+            """One simulation sortie through the same guards/actions as the UI."""
+            if not getattr(self,'patrol_auto_launch',False):return
+            if self.patrol_auto_state not in ('acquiring','locked'):return
+            if self.flight_launched:
+                self.patrol_auto_state='launched';return
+            if self.phase not in ('detecting','coordinate_ready','locked','preview_ready'):
+                self.patrol_auto_state='blocked';return
+            if self.patrol_auto_state=='acquiring':
+                if self.locked:
+                    self.patrol_auto_state='locked';return
+                if self.lock_block_reason(now):return
+                self.patrol_auto_state='locked'
+                response=self.action('lock',Trigger.Response())
+                if not response.success:self.patrol_auto_state='blocked'
+                return
+            if (self.reason.startswith('preview_failed:')
+                    and self.reason!='preview_failed: ground_reference_below_controller_floor'):
+                self.patrol_auto_state='blocked';return
+            if not self.can_launch(now):return
+            # Consume the one attempt before invoking anything that can fail.
+            self.patrol_auto_state='launch_requested'
+            response=self.action('launch',Trigger.Response())
+            self.patrol_auto_state='launched' if response.success else 'blocked'
         def invalidate_plan(self):
             self.plan=None;self.plan_pub.publish(String(data=json.dumps(dict(stamp=self.now(),valid=False))))
             self.publish_path(self.path_pub,[])
@@ -628,7 +757,7 @@ def main(args=None):
             state=next((packet for packet in reversed(self.controller_history) if 0<=now-packet['stamp']<=.3),None)
             return bool(state and state.get('connected') is True
                 and type(state.get('fcu_state_stamp')) in (int,float) and 0<=now-state['fcu_state_stamp']<=2.
-                and state.get('landed_state')==1 and state.get('armed') is False
+                and state.get('landed_state')==1 and state.get('landed') is True and state.get('armed') is False
                 and state.get('adapter_phase')=='standby' and self.return_future is None
                 and state.get('pending_control_command',True) is False)
         def check_gate(self,now):
@@ -678,6 +807,11 @@ def main(args=None):
             lock_reason=self.lock_block_reason(now)
             matching=estimate if estimate and self.locked and estimate.get('target_id',1)==self.locked.get('target_id',1) and self.coordinate_matches(now) else None
             packet=dict(stamp=now,phase=self.phase,reason=self.reason,coordinate_valid=bool(estimate),
+                **coordinate_quality_metadata(getattr(self,'coarse_range_experiment',False)),
+                coordinate_consistency=coordinate_consistency(self.locked,estimate,
+                    getattr(self,'coarse_range_experiment',False)),
+                patrol_auto_launch=getattr(self,'patrol_auto_launch',False),
+                patrol_auto_state=getattr(self,'patrol_auto_state','disabled'),
                 coordinate_mode=self.coordinate_mode,
                 locked=bool(self.locked),plan_ready=bool(self.plan),controller_ready=self.ready(now),
                 can_lock=not self.locked and not lock_reason,lock_block_reason=lock_reason,
@@ -714,28 +848,29 @@ def main(args=None):
                 if self.plan:packet['arrival_error_m']=float(np.linalg.norm(p-self.plan['goal']))
                 if target:packet['target_surface_distance_m']=float(np.linalg.norm(p-target['position']))
             self.status_pub.publish(String(data=json.dumps(packet)))
+        def record_sample(self,row):
+            self.samples.append(row)
+            # RViz needs only a bounded recent path, not repeated hover points.
+            # The complete, undecimated telemetry is still flushed to disk.
+            if not self.flown or (self.saved_samples+len(self.samples))%4==0:
+                position=row['position']
+                if not self.flown or np.linalg.norm(np.array(position)-self.flown[-1])>=.05:
+                    self.flown.append(position)
+                    self.publish_path(self.flown_pub,self.flown)
         def save(self):
             record_plan=self.plan or getattr(self,'record_plan',None)
             (self.output/'events.json').write_text(json.dumps(self.events,indent=2))
             with (self.output/'telemetry.jsonl').open('a') as stream:
-                for row in self.samples[self.saved_samples:]:stream.write(json.dumps(row)+'\n')
-            self.saved_samples=len(self.samples)
+                for row in self.samples:stream.write(json.dumps(row)+'\n')
+            self.saved_samples+=len(self.samples)
+            self.samples.clear()
             (self.output/'report.json').write_text(json.dumps(dict(phase=self.phase,reason=self.reason,arrived=any(e.get('phase')=='arrived' for e in self.events),
+                **coordinate_quality_metadata(getattr(self,'coarse_range_experiment',False)),
                 checkpoint=self.checkpoint if record_plan and record_plan.get('gate') else None,
                 success_behavior='hold_behind_target' if record_plan and record_plan.get('gate') else 'hold_at_goal',
                 failure_behavior='return_to_takeoff_then_land' if record_plan and record_plan.get('gate') else 'land',
                 simulation_only=True,target_source=self.target_source,**self.backend_metadata(),**self.aircraft_metadata(),
-                native_setpoint_frame='jol/flight_ned',samples=len(self.samples)),indent=2))
-        def auto_plot(self):
-            import subprocess as _sp,sys as _sys
-            script=Path(__file__).resolve().parents[2]/'tools'/'plot_flight_data.py'
-            if not script.exists():return
-            try:
-                _sp.Popen([_sys.executable,str(script),'--mission',str(self.output)],
-                    stdout=_sp.DEVNULL,stderr=_sp.DEVNULL)
-                self.get_logger().info('Auto-plot started → balloon_sim/plots/')
-            except Exception as exc:
-                self.get_logger().warning('Auto-plot failed: '+str(exc))
+                native_setpoint_frame='jol/flight_ned',samples=self.saved_samples),indent=2))
         def tick(self):
             now=self.now()
             if now<=0:return
@@ -768,7 +903,9 @@ def main(args=None):
                         latest_estimate=self.estimates[-1] if self.estimates else None)
                     self.terminal_loss_eligible=terminal and self.terminal_loss_eligible is not False
                     if self.terminal_loss_eligible:self.coordinate_mode='locked_static_terminal'
-                    elif now-self.sensor_unavailable_since>=1.:self.begin_landing('sensor_coordinate_unavailable')
+                    elif now-self.sensor_unavailable_since>=1.:
+                        self.begin_landing('sensor_coordinate_mismatch' if self.estimate(now)
+                            else 'sensor_coordinate_unavailable')
             if self.phase=='vision_tracking':
                 estimate=self.estimate(now)
                 if estimate:
@@ -780,33 +917,13 @@ def main(args=None):
             if self.phase in ('detecting','coordinate_ready'):
                 self.phase='coordinate_ready' if self.estimate(now) else 'detecting'
                 self.reason='' if self.phase=='coordinate_ready' else 'waiting_for_sensor_coordinate'
-            if self.options.get('continuous_takeoff') and self.phase=='coordinate_ready' and not self.lock_block_reason(now):
-                try:
-                    estimate=self.lock_estimate(now)
-                    self.begin_new_recording()
-                    self.locked=json.loads(json.dumps(estimate));self.plan=None
-                    self.lock_revision_changed=False;self.sensor_unavailable_since=None
-                    self.transition('locked')
-                    try:self.begin_preview(now)
-                    except (ValueError,KeyError,TypeError) as error:
-                        self.invalidate_plan();self.transition('locked','preview_failed: '+str(error))
-                except (ValueError,KeyError,TypeError):pass
-            if self.options.get('continuous_takeoff') and self.phase=='preview_ready' and self.can_launch(now):
-                self.flight_launched=True;self.samples=[];self.flown=[];self.saved_samples=0
-                self.record_plan=self.plan
-                self.transfer_start=None;self.takeoff_settle_dwell=None
-                self.progress_time=0.;self.reference_history=deque(maxlen=4000)
-                self.vtol_stage='multicopter';self.vtol_future=None;self.vtol_stage_start=None;self.fw_observed=False
-                self.checkpoint=dict(outcome='pending');self.gate_feedback=None;self.return_future=None
-                self.sensor_unavailable_since=None;self.emergency_local_landing=False
-                (self.output/'telemetry.jsonl').write_text('')
-                if self.backend=='mavros':
-                    self.arm_retry_count=0;self.arm_retry_at=None
-                    self.arm_future=self.start_client.call_async(Trigger.Request());self.arm_requested=now
-                    self.transition('arming','auto_launch_continuous_takeoff')
-                else:self.start=now;self.transition('takeoff')
             if self.active():
-                if not self.ready(now):
+                # Post-disarm FC health can stop satisfying flight readiness.
+                # Finish a confirmed landing before issuing another stop, while
+                # keeping the watchdog for airborne or unconfirmed states.
+                if self.backend=='mavros' and self.phase=='autopilot_landing' and self.autopilot_landing_complete(now):
+                    self.transition('aborted',self.reason)
+                elif not self.ready(now):
                     self.begin_emergency_landing('own_or_controller_lost_watchdog_descent')
                     if self.backend=='mavros':
                         if self.autopilot_landing_complete(now):self.transition('aborted',self.reason)
@@ -840,8 +957,7 @@ def main(args=None):
                                 desired=self.controller.get('return_desired_'+field+'_world')
                                 if desired is not None:row['desired_'+field]=desired
                             row['return_setpoint_stamp']=self.controller.get('return_setpoint_stamp')
-                            self.samples.append(row)
-                            if len(self.samples)%4==0:self.flown.append(p.tolist());self.publish_path(self.flown_pub,self.flown)
+                            self.record_sample(row)
                             if self.controller.get('return_plan') and not (self.output/'return_plan.json').exists():
                                 (self.output/'return_plan.json').write_text(json.dumps(self.controller['return_plan'],indent=2))
                         if self.return_future and self.return_future.done():
@@ -920,11 +1036,8 @@ def main(args=None):
                             else:self.dwell=None
                             if elapsed>self.plan['duration_s']+15 or now-self.start>self.plan['duration_s']+60:
                                 self.begin_landing('arrival_timeout')
-                        if self.phase=='spline_tracking' and self.estimate(now):
-                            self.vision_loss_since=None;self.vision_last_target=np.array(self.estimate(now)['position'])
-                            if self.balloon_reset_client.service_is_ready():
-                                self.balloon_reset_client.call_async(Trigger.Request())
-                            self.transition('vision_tracking','camera_detection_acquired')
+                        # Fresh ground-camera estimates validate the locked
+                        # waypoint; they do not replace its approved spline.
                         if self.phase in ('takeoff','spline_tracking') and np.linalg.norm(p-sample['position'])>(5. if self.options.get('max_speed',1.5)>5. else 2.):self.begin_landing('tracking_error_exceeded')
                         if self.plan.get('continuous_takeoff') and self.phase in ('takeoff','spline_tracking') and now-self.start>self.plan['duration_s']+60:
                             self.begin_landing('continuous_path_progress_timeout')
@@ -950,17 +1063,9 @@ def main(args=None):
                         else:self.dwell=None
                         if now-self.start>self.plan['duration_s']+90.:self.begin_landing('vision_tracking_timeout')
                     elif self.phase=='arrived':
-                        hold=self.vision_last_target if self.vision_last_target is not None else self.plan['goal']
-                        hold=hold.tolist() if hasattr(hold,'tolist') else list(hold)
-                        sample=stationary_sample(hold)
-                        if self.backend=='mavros':
-                            if self.dwell is None:self.dwell=now
-                            if now-self.dwell>2. and self.return_client and self.return_client.service_is_ready():
-                                self.return_future=self.return_client.call_async(Trigger.Request())
-                                self.autopilot_land_start=now
-                                self.events.append(dict(stamp=now,action='return_to_launch_after_arrival',
-                                    requested_home_world=self.plan['home']))
-                                self.transition('autopilot_landing','return_to_launch_after_arrival')
+                        # Success holds at the approved post-gate endpoint.
+                        # Operator abort and the existing fault watchdogs own RTL.
+                        sample=stationary_sample(self.plan['goal'])
                     elif self.phase in ('abort_braking','abort_landing'):
                         elapsed=now-self.landing_start;sample=sample_braking_landing(self.landing,elapsed)
                         if sample['phase']=='abort_landing' and self.phase=='abort_braking':
@@ -992,8 +1097,8 @@ def main(args=None):
                             coordinate_fresh=bool(self.estimate(now)),takeoff_height_m=float(p[2]-self.plan['home'][2]),
                             coordinate_mode=self.coordinate_mode,
                             **self.aircraft_metadata())
-                        self.samples.append(row)
-                        if len(self.samples)%4==0:self.flown.append(p.tolist());self.publish_path(self.flown_pub,self.flown)
+                        self.record_sample(row)
+            if getattr(self,'patrol_auto_launch',False):self.advance_patrol_auto_launch(now)
             self.publish_status(now,sample)
             if now-self.last_save>2:
                 self.save();self.publish_plan();self.last_save=now

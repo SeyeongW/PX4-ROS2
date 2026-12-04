@@ -5,9 +5,9 @@ import math
 from pathlib import Path
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from .observation_path import _segment, _finish_plan, sample_plan
+from .offboard_start import arming_action, start_block_reason
 
 
 def vector(values):
@@ -91,13 +91,24 @@ def read_command(msg, now, origin, horizontal_limit, height_limit, max_speed=3.,
 
 
 def home_return_plan(position, home, origin, horizontal_limit, height_limit, *,
-                     obstacles=(), clearance=.75, max_speed=3., max_acceleration=1., max_jerk=2.):
-    """Stopped MC -> recorded launch XY at current height -> native PX4 landing."""
+                     obstacles=(), clearance=.75, max_speed=3., max_acceleration=1., max_jerk=2.,
+                     ground_z_world_m=0.):
+    """Stopped MC -> recorded launch XY at current height -> native PX4 landing.
+
+    The floor is ground_z_world_m+.05; height_limit remains an absolute world-Z
+    ceiling (with the existing .5m reserve), not a height above that ground.
+    """
+    try:
+        ground_valid = type(ground_z_world_m) in (int, float) and math.isfinite(ground_z_world_m)
+    except OverflowError:
+        ground_valid = False
+    if not ground_valid:
+        raise ValueError('invalid_ground_z_world_m')
     position, home, origin = map(vector, (position, home, origin))
     goal = home.copy(); goal[2] = max(position[2], home[2]+3.)
     if (not math.isfinite(horizontal_limit) or not math.isfinite(height_limit)
             or any(np.linalg.norm(p[:2]-origin[:2]) > horizontal_limit-.5
-                   or not .05 <= p[2] <= height_limit-.5 for p in (position, goal))):
+                   or not ground_z_world_m+.05 <= p[2] <= height_limit-.5 for p in (position, goal))):
         raise ValueError('return_path_outside_controller_envelope')
     delta = goal-position
     if np.linalg.norm(delta) < 1e-6:
@@ -110,6 +121,7 @@ def home_return_plan(position, home, origin, horizontal_limit, height_limit, *,
 
 
 def main(args=None):
+    from scipy.spatial.transform import Rotation
     import rclpy
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
@@ -274,12 +286,12 @@ def main(args=None):
             return self.extended.get('vtol_state',0) if self.extended and 0<=now-self.extended['received']<=2. else 0
         def start(self, request, response):
             now = self.now()
-            if not self.ready(now) or not self.landed(now):
-                response.success = False; response.message = 'fresh_landed_EKF_reference_and_prestream_required'
-            elif self.fcu['armed'] or self.phase in ('arming', 'tracking', 'landing'):
-                response.success = False; response.message = 'duplicate_start_or_airborne_vehicle'
-            elif not self.mode_client.service_is_ready() or not self.arm_client.service_is_ready():
-                response.success = False; response.message = 'MAVROS_mode_and_arming_services_required'
+            reason = start_block_reason(ready=self.ready(now), landed=self.landed(now),
+                armed=bool(self.fcu and self.fcu['armed']), phase=self.phase,
+                mode_service_ready=self.mode_client.service_is_ready(),
+                arm_service_ready=self.arm_client.service_is_ready())
+            if reason:
+                response.success = False; response.message = reason
             elif self.aircraft_type=='tailsitter20cm_reference' and (self.vtol_state(now)!=3 or not self.vtol_client.service_is_ready()):
                 response.success=False;response.message='observed_MC_and_VTOL_service_required'
             else:
@@ -550,11 +562,14 @@ def main(args=None):
                     except ValueError:pass
             else:self.reference_samples.clear()
             if self.phase == 'arming':
-                if not self.fresh(now) or now-self.start_time > 10.:
-                    self.begin_land('PX4_arming_timeout_or_feedback_lost')
-                elif self.fcu['armed'] and self.fcu['mode'] == 'OFFBOARD':
+                action, reason = arming_action(now=now, start_time=self.start_time, fresh=self.fresh(now),
+                    armed=bool(self.fcu and self.fcu['armed']), mode=self.fcu['mode'] if self.fcu else '',
+                    mode_ack=self.mode_ack, arm_requested=self.arm_requested)
+                if action == 'land':
+                    self.begin_land(reason)
+                elif action == 'tracking':
                     self.phase = 'tracking'; self.armed_time = now
-                elif self.mode_ack and self.fcu['mode'] == 'OFFBOARD' and not self.arm_requested:
+                elif action == 'request_arm':
                     self.arm_requested = self.request_arm(True)
             elif self.phase == 'tracking':
                 if not self.fresh(now) or not self.fcu['armed']:

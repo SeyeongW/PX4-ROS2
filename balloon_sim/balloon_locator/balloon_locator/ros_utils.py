@@ -1,3 +1,5 @@
+import array
+
 import numpy as np
 from sensor_msgs.msg import Image
 
@@ -23,5 +25,5 @@ def bgr_to_image(frame: np.ndarray, stamp, frame_id: str) -> Image:
     msg.height, msg.width = frame.shape[:2]
     msg.encoding = 'bgr8'
     msg.step = msg.width * 3
-    msg.data = frame.tobytes()
+    msg.data = array.array('B', frame.tobytes())
     return msg

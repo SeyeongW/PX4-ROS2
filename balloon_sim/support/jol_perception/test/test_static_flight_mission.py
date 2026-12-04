@@ -386,7 +386,7 @@ def test_mavros_keeps_vertical_endpoint_until_measured_3m_height_and_speed_settl
 def reference_mission(mission):
     mission.aircraft_type='tailsitter20cm_reference'
     mission.physics_profile=static_flight.aircraft_profile(mission.aircraft_type,
-        Path(__file__).resolve().parents[2]/'jol_sim/config/tailsitter_20cm_reference.json')
+        Path(__file__).resolve().parent/'fixtures/tailsitter_20cm_reference.json')
     mission.reference_flight=mission.physics_profile['flight_parameters']
     mission.options['max_acceleration']=mission.reference_flight['max_acceleration']
     mission.controller.update(vtol_state=3,vtol_requested_state=None,pending_control_command=False)

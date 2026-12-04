@@ -1,6 +1,13 @@
-# 📐 Mathematical Algorithms & Control Architecture (`balloon_sim`)
+# 과거 알고리즘·테일시터 설계 기록 (`balloon_sim`)
 
-본 문서는 `balloon_sim` 패키지에서 구현된 **지상-공중 협력형 쿼드 테일시터(Quad-Tailsitter) 자율 추적 및 폐루프 유도 제어 시스템**의 수학적 모델과 알고리즘을 상세히 기술합니다.
+**아래1~6절은 이전 설계 기록이며 현재 실행 계약이 아닙니다.** 당시12° 광학, 검출 임계값,
+픽셀 보정 상수와3중 유도 루프 설명은 현재 소스와 다를 수 있습니다. 특히 종말 LOS/PN 영상
+조향은 현재 기본 경로에서 비활성입니다. 과거 수식·조건을 보존하며 최신 실행은 [README](README.md),
+실물 관측/좌표 송신은 [하드웨어 안내](HARDWARE_GUIDE.md)를 기준으로 합니다.
+
+현재 기본 실행은 카메라 레이싱 지점의 **3m 수직 이륙 → 3차 Bézier → 게이트 뒤 5m 대기**이며 PX4 MC 위치·속도·자세 제어를 사용합니다. 아래 테일시터 공력·LOS/PN 설명은 이전 실험의 수식입니다. 미측정 LiftDrag는 기본 모델에 없고, 영상 촬영 시각과 자세가 연결되지 않은 종말 영상 조향도 현재 실행하지 않습니다. 실제 실행 조건·검사 결과는 [README](README.md)를 기준으로 합니다.
+
+현재 경로에서 출발점을 $H$, 센서로 추정한 게이트 중심을 $G$, 수직 상승 끝을 $L=H+3e_z$, 출발→목표의 수평 단위방향을 $n$, 수평거리를 $R$라 둡니다. 대기점은 $F=G+5n$입니다. $u_g=(R/(R+5))^{1/3}$, $h=(G_z-L_z)(1-u_g^3)/(3(u_g-u_g^3))$로 두고 제어점 $[L,L+he_z,L+2he_z,F]$를 사용하면 $B(u_g)=G$, $B''(0)=0$입니다. 5차 시간함수 $u(t)$를 적용하여 $p=B(u)$, $v=B'(u)\dot u$, $a=B''(u)\dot u^2+B'(u)\ddot u$를 계산하고 수직 구간과 위치·속도·가속도를 연결합니다. 수치 구현은 `support/jol_perception/jol_perception/static_flight_core.py`에 있습니다. 계획 제한 검사가 실제 기체의 제한 준수를 대신하지는 않습니다.
 
 ---
 
@@ -17,7 +24,8 @@
 
 ## 1. 다중 루프 캐스케이드 폐루프 아키텍처 (Multi-Loop Cascaded Closed-Loop)
 
-전체 시스템은 외부 지상 관측 루프, 중기 유도 루프, 종말 온보드 시선각 유도 루프가 결합된 **3중 캐스케이드 폐루프(Multi-Loop Cascaded Closed-Loop)** 구조를 이룹니다.
+이전 설계는 외부 지상 관측 루프, 중기 유도 루프, 종말 온보드 시선각 유도 루프를 결합한
+**3중 캐스케이드 폐루프**를 제안했습니다. 아래 다이어그램은 그 설계 기록이며 현재 활성 연결을 나타내지 않습니다.
 
 ```mermaid
 flowchart TD
@@ -50,7 +58,7 @@ flowchart TD
 
 ## 2. 비전 기반 풍선 형상 검증 및 타원 피팅 (Balloon Detection & Shape Verification)
 
-- **구현 파일**: [`balloon_detector.py`](file:///home/seyeongw/ros2_ws/PX4-ROS2/balloon_sim/balloon_locator/balloon_locator/balloon_detector.py)
+- **구현 파일**: [`balloon_detector.py`](balloon_locator/balloon_locator/balloon_detector.py)
 
 단순 색상 검출로 인해 주변 구조물이나 노이즈를 풍선으로 오인하는 것을 방지하기 위해, **3단계 기하학적 형상 검증**을 수행합니다.
 
@@ -85,7 +93,7 @@ $$
 
 ## 3. 지상 팬-틸트 짐벌 비주얼 서보잉 및 핀홀 역투영 (Ground Gimbal Visual Servoing & Back-Projection)
 
-- **구현 파일**: [`gazebo_bridge.py`](file:///home/seyeongw/ros2_ws/PX4-ROS2/balloon_sim/balloon_locator/balloon_locator/gazebo_bridge.py), [`geometry.py`](file:///home/seyeongw/ros2_ws/PX4-ROS2/balloon_sim/balloon_locator/balloon_locator/geometry.py)
+- **구현 파일**: [`gazebo_bridge.py`](balloon_locator/balloon_locator/gazebo_bridge.py), [`geometry.py`](balloon_locator/balloon_locator/geometry.py)
 
 ### 3.1 탐색(Sky Search) 및 락온 비주얼 서보잉(Visual Servoing)
 1. **탐색 모드 (`SEARCHING`)**: 초기 오프타겟 방향($\psi_0 = -0.36\text{ rad}$, $\theta_0 = -0.14\text{ rad}$)에서 출발하여 상공을 리사주/정현파 패턴으로 스캔합니다:
@@ -121,7 +129,7 @@ $$
 
 ## 4. 6-DOF 무향 칼만 필터 (Unscented Kalman Filter, UKF)
 
-- **구현 파일**: [`static_estimator.py`](file:///home/seyeongw/ros2_ws/PX4-ROS2/balloon_sim/balloon_locator/balloon_locator/static_estimator.py) (`UKFTargetEstimator`)
+- **구현 파일**: [`static_estimator.py`](balloon_locator/balloon_locator/static_estimator.py) (`UKFTargetEstimator`)
 
 정지된 풍선뿐만 아니라 바람에 의해 흔들리는(복원력을 받는 평균 회귀 운동) 풍선의 위치와 속도를 동시에 정밀 추정하기 위해 **6자유도(6-DOF) 상태 공간 무향 칼만 필터(UKF)**를 사용합니다.
 
@@ -172,7 +180,7 @@ $$
 
 ## 5. 쿼드 테일시터 공기역학 및 Wings-Level $\text{SO}(3)$ 자세 제어
 
-- **구현 파일**: [`tailsitter_guidance.py`](file:///home/seyeongw/ros2_ws/PX4-ROS2/balloon_sim/tools/tailsitter_guidance.py), [`jol.sdf`](file:///home/seyeongw/ros2_ws/PX4-ROS2/balloon_sim/balloon_locator/models/jol/jol.sdf)
+- **구현 파일**: [`tailsitter_guidance.py`](tools/tailsitter_guidance.py), `jol.sdf` (이전 모델 경로; 현재 패키지에는 없음)
 
 ### 5.1 쿼드 테일시터 좌표계 및 공력 특성 (`SYS_AUTOSTART=1045`, `CA_AIRFRAME=4`)
 쿼드 테일시터는 기체 프레임(PX4 FRD 기준)에서 **4개의 로터 추력축과 온보드 카메라 광축이 모두 기체 코 방향($-\mathbf{z}_b = [0, 0, -1]^T$)으로 정렬**되어 있습니다.
@@ -206,7 +214,7 @@ $$
 
 ## 6. 종말 온보드 3차원 시선각(LOS) 및 비례항법(PN) 유도 법칙
 
-- **구현 파일**: [`tailsitter_guidance.py`](file:///home/seyeongw/ros2_ws/PX4-ROS2/balloon_sim/tools/tailsitter_guidance.py)
+- **구현 파일**: [`tailsitter_guidance.py`](tools/tailsitter_guidance.py)
 
 ### 6.1 중기 UKF 유도에서 종말 온보드 비전 유도로의 핸드오버 (Handover)
 - **중기 유도 (`TS_UKF_APPROACH`)**: 지상 카메라의 10 Hz UKF 추정 좌표 $\hat{\mathbf{p}}_{\text{ukf}}$와 추정 속도 $\hat{\mathbf{v}}_{\text{ukf}}$를 수신하여 비례 제어 + 속도 감쇠 + 3D 비례항법(PN) 결합 가속도를 생성합니다.

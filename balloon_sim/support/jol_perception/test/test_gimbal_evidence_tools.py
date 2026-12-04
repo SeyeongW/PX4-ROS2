@@ -10,15 +10,25 @@ import unittest
 import numpy as np
 
 
+# These recording helpers belong to the original ros2_nub workspace.  They
+# are intentionally not bundled with balloon_sim's runtime package.
+_tools_dir = Path(__file__).resolve().parents[3] / 'tools'
+_tools_bundled = any((_tools_dir / (name + '.py')).exists() for name in (
+    'run_static_flight_trial', 'evaluate_gimbal_alignment'))
+
+
 def load_tool(name):
     path=Path(__file__).resolve().parents[3]/'tools'/(name+'.py')
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     return module
 
 
-recorder=load_tool('run_static_flight_trial');audit=load_tool('evaluate_gimbal_alignment')
+recorder=load_tool('run_static_flight_trial') if _tools_bundled else None
+audit=load_tool('evaluate_gimbal_alignment') if _tools_bundled else None
 
 
+@unittest.skipUnless(_tools_bundled,
+                    'upstream ros2_nub evidence tools are not bundled in balloon_sim')
 class GimbalEvidenceTests(unittest.TestCase):
     def image(self,stamp):
         return SimpleNamespace(header=SimpleNamespace(frame_id='jol/camera_optical',stamp=SimpleNamespace(

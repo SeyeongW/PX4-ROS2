@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# 지상 카메라 UKF가 풍선을 락온했을 때 드론 출격 승인(Approve Launch) 트리거 스크립트
+# 기존 Gazebo tailsitter_guidance.py 전용 파일 트리거. 실기체 브리지 승인과 무관함.
 set -euo pipefail
 
 echo "approved" > /tmp/balloon_launch_approved
-echo "★ [출격 승인 완료] 드론 이륙 및 폐루프 유도 비행을 시작합니다!"
+echo "[시뮬레이션 승인 요청 기록] 실제 이륙·비행 상태는 확인하지 않습니다. 실기체에는 적용되지 않습니다."

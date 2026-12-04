@@ -99,12 +99,118 @@ def pixel_ray_ned(u, v, cx, cy, f_px, az_deg, el_deg, roll_deg=0., rotation_orde
 
 
 def range_from_diameter(diameter_px: float, diameter_m: float, f_px: float) -> float:
+    """Legacy small-angle boresight approximation; not an off-axis sphere model."""
     if not np.isfinite([diameter_px, diameter_m, f_px]).all() or min(diameter_px, diameter_m, f_px) <= 0:
         raise ValueError('invalid_range_geometry')
     result = diameter_m * f_px / diameter_px
     if not math.isfinite(result):
         raise ValueError('invalid_range_geometry')
     return result
+
+
+def sphere_optical_position(u, v, diameter_px, diameter_m, intrinsics):
+    """Invert a known sphere's projected ellipse into optical XYZ.
+
+    ``u,v`` are the fitted ellipse center, and ``diameter_px`` is the mean
+    of its two full axes (the contour detector's contract), not a YOLO box.
+    The rectified pinhole model supports unequal fx/fy. A real nonspherical
+    balloon and calibration errors still require measured uncertainty.
+
+    For sphere radius R and depth Z, let b=R/sqrt(Z²-R²), and t be the
+    normalized ellipse center. Its normalized ellipse shape matrix is
+    Q=b²(I+t*t.T/(1+b²)). Pixel semiaxes are sqrt(eigenvalues(F*Q*F)).
+    Their sum equals the measured mean full-axis diameter. This monotone
+    scalar equation is bracketed and inverted; no angular correction fit.
+    """
+    fx, fy, cx, cy = map(float, intrinsics)
+    u, v, diameter_px, diameter_m = map(float, (u, v, diameter_px, diameter_m))
+    if (not np.isfinite([u, v, diameter_px, diameter_m, fx, fy, cx, cy]).all()
+            or min(diameter_px, diameter_m, fx, fy) <= 0.):
+        raise ValueError('invalid_sphere_geometry')
+    tx, ty = (u - cx) / fx, (v - cy) / fy
+    t2 = tx * tx + ty * ty
+    weighted = fx * fx * tx * tx + fy * fy * ty * ty
+    lower, upper = 0., diameter_px / (2. * min(fx, fy))
+    if (not all(math.isfinite(value) for value in (t2, weighted, upper, fx * fx + fy * fy))
+            or upper <= 0.):
+        raise ValueError('invalid_sphere_geometry')
+    for _ in range(52):
+        b = (lower + upper) / 2.
+        divisor = 1. + b * b
+        # sqrt(lambda1)+sqrt(lambda2) = sqrt(trace+2sqrt(det)).
+        projected = b * math.sqrt(fx * fx + fy * fy + weighted / divisor
+                                  + 2. * fx * fy * math.sqrt(1. + t2 / divisor))
+        if not math.isfinite(projected):
+            raise ValueError('invalid_sphere_geometry')
+        if projected < diameter_px:
+            lower = b
+        else:
+            upper = b
+    b = (lower + upper) / 2.
+    if b <= 0.:
+        raise ValueError('invalid_sphere_geometry')
+    factor = math.sqrt(1. + b * b)
+    radius = diameter_m / 2.
+    position = np.array([tx * radius / (b * factor), ty * radius / (b * factor), radius * factor / b])
+    if not np.isfinite(position).all() or not math.isfinite(math.hypot(*position)):
+        raise ValueError('invalid_sphere_geometry')
+    return position
+
+
+def sphere_measurement_covariance(u, v, diameter_px, diameter_m, intrinsics, *,
+                                  pixel_sigma_px=1., diameter_rel_sigma=.05,
+                                  focal_rel_sigma=0., angle_sigma_deg=.2):
+    """First-order covariance of the same sphere inverse, in optical XYZ.
+
+    Center-u, center-v and mean-axis errors are independent with the supplied
+    pixel sigma. Size/focal errors are common calibration terms; callers must
+    keep them separate from frame noise so averaging cannot erase them.
+    This local propagation does not certify shape, blur or occlusion errors.
+    """
+    return _sphere_measurement_covariance(sphere_optical_position,
+        u, v, diameter_px, diameter_m, intrinsics,
+        pixel_sigma_px=pixel_sigma_px, diameter_rel_sigma=diameter_rel_sigma,
+        focal_rel_sigma=focal_rel_sigma, angle_sigma_deg=angle_sigma_deg)
+
+
+def _sphere_measurement_covariance(inverse, u, v, diameter_px, diameter_m, intrinsics, *,
+                                   pixel_sigma_px=1., diameter_rel_sigma=.05,
+                                   focal_rel_sigma=0., angle_sigma_deg=.2):
+    """Same propagation; the locator can reuse inverse calls within one observation."""
+    uncertainties = [pixel_sigma_px, diameter_rel_sigma, focal_rel_sigma, angle_sigma_deg]
+    if not np.isfinite(uncertainties).all() or min(uncertainties) < 0.:
+        raise ValueError('invalid_measurement_covariance')
+    try:
+        with np.errstate(over='raise', invalid='raise', divide='raise'):
+            position = inverse(u, v, diameter_px, diameter_m, intrinsics)
+            observation = np.array([u, v, diameter_px], float)
+            covariance = np.zeros((3, 3))
+            if pixel_sigma_px:
+                jacobian = np.empty((3, 3))
+                for axis in range(3):
+                    step = min(1e-3, diameter_px * 1e-3) if axis == 2 else 1e-3
+                    delta = np.zeros(3); delta[axis] = step
+                    high = inverse(*(observation + delta), diameter_m, intrinsics)
+                    low = inverse(*(observation - delta), diameter_m, intrinsics)
+                    jacobian[:, axis] = (high - low) / (2. * step)
+                covariance += pixel_sigma_px ** 2 * (jacobian @ jacobian.T)
+            covariance += diameter_rel_sigma ** 2 * np.outer(position, position)
+            if focal_rel_sigma:
+                fx, fy, cx, cy = intrinsics
+                step = 1e-5
+                high = inverse(u, v, diameter_px, diameter_m, (fx * (1. + step), fy * (1. + step), cx, cy))
+                low = inverse(u, v, diameter_px, diameter_m, (fx * (1. - step), fy * (1. - step), cx, cy))
+                derivative = (high - low) / (2. * step)
+                covariance += focal_rel_sigma ** 2 * np.outer(derivative, derivative)
+            distance = math.hypot(*position)
+            ray = position / distance
+            covariance += (distance * math.radians(angle_sigma_deg)) ** 2 * (np.eye(3) - np.outer(ray, ray))
+            covariance = (covariance + covariance.T) / 2.
+            if not np.isfinite(covariance).all():
+                raise ValueError('invalid_measurement_covariance')
+            return covariance
+    except (FloatingPointError, OverflowError, ZeroDivisionError) as error:
+        raise ValueError('invalid_measurement_covariance') from error
 
 
 def measurement_covariance(ray: np.ndarray, range_m: float, diameter_px: float, f_px: float,
@@ -131,13 +237,11 @@ def locate_balloon(u, v, diameter_px, *, width_px, height_px, hfov_deg_at_1x, zo
     if intrinsics is None:
         f = focal_px(width_px, hfov_deg_at_1x, zoom)
         intrinsics = (f, f, width_px / 2.0, height_px / 2.0)
-    else:
-        f = (intrinsics[0] + intrinsics[1]) / 2.
-    ray = ned_from_cam(az_deg, el_deg, roll_deg, rotation_order) @ optical_ray(u, v, intrinsics)[[2, 0, 1]]
+    optical = sphere_optical_position(u, v, diameter_px, balloon_diameter_m, intrinsics)
+    optical_to_ned = ned_from_cam(az_deg, el_deg, roll_deg, rotation_order)[:, [1, 2, 0]]
     offset = np.asarray(offset_ned, float)
     if (offset.shape != (3,) or not np.isfinite(offset).all()
             or not np.isfinite([az_deg, el_deg]).all()):
         raise ValueError('invalid_target_pose')
-    r = range_from_diameter(diameter_px, balloon_diameter_m, f)
-    cov = measurement_covariance(ray, r, diameter_px, f, **sigma_kw)
-    return offset + r * ray, cov, r
+    cov = sphere_measurement_covariance(u, v, diameter_px, balloon_diameter_m, intrinsics, **sigma_kw)
+    return offset + optical_to_ned @ optical, optical_to_ned @ cov @ optical_to_ned.T, float(np.linalg.norm(optical))

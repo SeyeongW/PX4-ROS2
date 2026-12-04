@@ -25,6 +25,7 @@ def adapter():
     main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'main')
     cls = next(node for node in main.body if isinstance(node, ast.ClassDef)); cls.bases = []
     namespace = dict(vars(mavros_adapter))
+    namespace['Rotation'] = Rotation
     namespace['SetMode'] = namespace['CommandBool'] = NS(Request=lambda:NS())
     namespace['ExtendedState'] = NS(LANDED_STATE_ON_GROUND=1)
     namespace['CommandVtolTransition']=NS(Request=lambda:NS())
@@ -71,7 +72,7 @@ def adapter():
 def reference_adapter(adapter):
     adapter.aircraft_type='tailsitter20cm_reference'
     adapter.profile=mavros_adapter.aircraft_profile(adapter.aircraft_type,
-        Path(__file__).resolve().parents[2]/'jol_sim/config/tailsitter_20cm_reference.json')
+        Path(__file__).resolve().parent/'fixtures/tailsitter_20cm_reference.json')
     adapter.flight=adapter.profile['flight_parameters']
     adapter.phase='tracking';adapter.fcu.update(armed=True,mode='OFFBOARD')
     adapter.extended.update(landed=False,landed_state=2,vtol_state=3)
@@ -96,7 +97,7 @@ def test_reference_profile_is_explicit_and_enables_distinct_command_bounds():
     with pytest.raises(ValueError,match='reference_physics_profile_required'):
         mavros_adapter.aircraft_profile('tailsitter20cm_reference')
     profile=mavros_adapter.aircraft_profile('tailsitter20cm_reference',
-        Path(__file__).resolve().parents[2]/'jol_sim/config/tailsitter_20cm_reference.json')
+        Path(__file__).resolve().parent/'fixtures/tailsitter_20cm_reference.json')
     assert profile['data_status']=='reference_scaled_not_measured'
     msg=command(velocity=(8.,0.,0.),acceleration=(3.5,0.,0.))
     with pytest.raises(ValueError,match='flight_envelope'):
@@ -111,7 +112,7 @@ def test_reference_profile_is_explicit_and_enables_distinct_command_bounds():
     ('heading_max_rate_deg_s',float('nan')),('heading_max_rate_deg_s',True)])
 def test_reference_heading_limits_reject_invalid_configuration(tmp_path, key, value):
     import json
-    profile=json.loads((Path(__file__).resolve().parents[2]/'jol_sim/config/tailsitter_20cm_reference.json').read_text())
+    profile=json.loads((Path(__file__).resolve().parent/'fixtures/tailsitter_20cm_reference.json').read_text())
     profile['flight_parameters'][key]=value
     path=tmp_path/'profile.json';path.write_text(json.dumps(profile))
     with pytest.raises(ValueError,match='invalid_reference_flight_parameter_'+key):
@@ -275,6 +276,26 @@ def test_home_return_geometry_preserves_height_and_certifies_obstacles():
             obstacles=[dict(min=[18.,3.,7.],max=[22.,7.,9.])])
 
 
+def test_home_return_accepts_explicit_negative_ground_without_changing_absolute_ceiling():
+    plan, goal = mavros_adapter.home_return_plan([40., 10., -5.], [-2., 0., -9.9], [-2., 0., -9.9],
+                                                65., -2., ground_z_world_m=-10.)
+    np.testing.assert_allclose(goal, [-2., 0., -5.])
+    assert plan['motion_validation']['passed']
+    with pytest.raises(ValueError, match='controller_envelope'):
+        mavros_adapter.home_return_plan([40., 10., -9.96], [-2., 0., -9.9], [-2., 0., -9.9],
+                                       65., -2., ground_z_world_m=-10.)
+    with pytest.raises(ValueError, match='controller_envelope'):
+        mavros_adapter.home_return_plan([40., 10., 120.], [-2., 0., 100.1], [-2., 0., 100.1],
+                                       65., 120., ground_z_world_m=100.)
+
+
+@pytest.mark.parametrize('ground', [float('nan'), float('inf'), True, '0', 10**1000])
+def test_home_return_rejects_invalid_ground(ground):
+    with pytest.raises(ValueError, match='ground_z_world_m'):
+        mavros_adapter.home_return_plan([40., 10., 8.], [-2., 0., .1], [-2., 0., .1],
+                                       65., 20., ground_z_world_m=ground)
+
+
 def test_reference_pva_sets_ros_enu_route_yaw_and_keeps_legacy_yaw_ignored(adapter):
     adapter.publish_setpoint=type(adapter).publish_setpoint.__get__(adapter,type(adapter))
     adapter.publish_setpoint(50.)
@@ -325,6 +346,28 @@ def test_reference_heading_turn_requires_actual_fresh_airborne_clearance(adapter
     elif blocked=='future_pose':adapter.pose['stamp']=50.001
     adapter.publish_setpoint(50.)
     assert adapter.setpoints[-1].yaw==pytest.approx(.3)
+
+
+def test_stl_heading_waits_for_measured_clearance_without_changing_pva(adapter):
+    adapter.aircraft_type='stl_pacer_quad';adapter.phase='tracking'
+    adapter.flight={'heading_turn_min_height_m':3.0}
+    adapter.fcu.update(armed=True,mode='OFFBOARD')
+    adapter.extended.update(landed=False,landed_state=2)
+    adapter.publish_setpoint=type(adapter).publish_setpoint.__get__(adapter,type(adapter))
+    adapter.launch_home=np.array([0.,0.,.2]);adapter.route_yaw=0.
+    adapter.command=dict(stamp=50.,position=np.array([0.,0.,10.]),
+                         velocity=np.array([0.,1.,.5]),acceleration=np.array([0.,.1,0.]))
+    for now, height, yaw in ((50.,2.99,0.),(50.02,3.01,np.deg2rad(45.)*.02)):
+        adapter.pose.update(stamp=now,position=adapter.launch_home+[0.,0.,height])
+        adapter.velocity['stamp']=adapter.fcu['received']=adapter.extended['received']=now
+        adapter.command['stamp']=now
+        adapter.publish_setpoint(now)
+        sent=adapter.setpoints[-1]
+        assert sent.yaw==pytest.approx(yaw)
+        for field, key in (('position','position'),('velocity','velocity'),
+                           ('acceleration_or_force','acceleration')):
+            value=getattr(sent,field)
+            np.testing.assert_allclose([value.x,value.y,value.z],adapter.command[key])
 
 
 @pytest.mark.parametrize('phase', ['tracking','returning'])
@@ -539,6 +582,35 @@ def test_explicit_start_requires_fresh_grounded_feedback_and_pre_stream(adapter)
     assert adapter.phase == 'arming'  # Command ACK is not proof of actual arming.
     adapter.fcu['armed'] = True; adapter.tick()
     assert adapter.phase == 'tracking'
+
+
+def test_shared_start_guard_handles_missing_fcu_feedback(adapter):
+    adapter.fcu = None
+    response = adapter.start(None, NS())
+    assert not response.success
+    assert response.message == 'fresh_landed_EKF_reference_and_prestream_required'
+    assert adapter.phase == 'standby' and adapter.mode_calls == [] and adapter.arm_calls == []
+
+
+@pytest.mark.parametrize('missing_feedback', [False, True])
+def test_shared_arming_guard_lands_before_accepting_armed_state(adapter, missing_feedback):
+    adapter.phase = 'arming'; adapter.start_time = 39.9
+    adapter.fcu.update(armed=True, mode='OFFBOARD'); adapter.extended['landed'] = False
+    if missing_feedback:adapter.fcu = None
+    adapter.tick()
+    assert adapter.phase == 'landing' and adapter.reason == 'PX4_arming_timeout_or_feedback_lost'
+    assert adapter.armed_time is None and True not in adapter.arm_calls
+
+
+def test_shared_arming_guard_retries_only_an_unsent_arm_request(adapter):
+    assert adapter.start(None, NS()).success
+    adapter.fcu['mode'] = 'OFFBOARD'; adapter.mode_ack = True
+    adapter.request_arm = lambda armed:adapter.arm_calls.append(armed) or len(adapter.arm_calls) > 1
+    adapter.tick()
+    assert not adapter.arm_requested and adapter.arm_calls == [True]
+    adapter.tick(); adapter.tick()
+    assert adapter.arm_requested and adapter.arm_calls == [True, True]
+    assert adapter.phase == 'arming' and adapter.armed_time is None
 
 
 def test_stale_trajectory_requests_px4_autonomous_landing(adapter):

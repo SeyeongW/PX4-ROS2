@@ -75,6 +75,8 @@ def record_telemetry(msg,received,boot_times,now):
     if kind=='GLOBAL_POSITION_INT':
         if (not -900000000<msg.lat<900000000 or not -1800000000<=msg.lon<=1800000000
                 or not all(math.isfinite(v) for v in (msg.relative_alt,msg.vx,msg.vy,msg.vz))):return False
+    elif kind=='LOCAL_POSITION_NED':
+        if not all(math.isfinite(v) for v in (msg.x,msg.y,msg.z,msg.vx,msg.vy,msg.vz)):return False
     elif kind=='ATTITUDE_QUATERNION':
         q=(msg.q1,msg.q2,msg.q3,msg.q4)
         if not all(math.isfinite(v) for v in q) or abs(sum(v*v for v in q)-1.)>.01:return False
@@ -88,25 +90,32 @@ def record_telemetry(msg,received,boot_times,now):
             if stamp<=boot_times.get(kind,-1):return False
             boot_times[kind]=stamp
     elif kind not in ('HEARTBEAT','EXTENDED_SYS_STATE'):return False
-    if hasattr(msg,'time_boot_ms'):
-        stamp=msg.time_boot_ms
-        if stamp<=boot_times.get(kind,-1):return False
+    if kind in ('GLOBAL_POSITION_INT','LOCAL_POSITION_NED','ATTITUDE_QUATERNION'):
+        stamp=getattr(msg,'time_boot_ms',None)
+        if type(stamp) is not int or not 0<=stamp<2**32 or stamp<=boot_times.get(kind,-1):return False
         boot_times[kind]=stamp
     received[kind]=now
     return True
 
 
-def telemetry_fresh(received,now,timeout,*,attitude=False):
+def telemetry_fresh(received,now,timeout,*,attitude=False,local_position=False):
     limits={'GLOBAL_POSITION_INT':timeout,'HEARTBEAT':2.,'EXTENDED_SYS_STATE':2.}
     if attitude:limits['ATTITUDE_QUATERNION']=timeout
+    if local_position:limits['LOCAL_POSITION_NED']=timeout
     return all(kind in received and 0<=now-received[kind]<=age for kind,age in limits.items())
+
+
+def _ack_addressed_to(msg,system,component):
+    # MAVLink 1 has no recipient extensions; MAVLink 2 may leave them zero.
+    return (getattr(msg,'target_system',0) in (0,system)
+            and getattr(msg,'target_component',0) in (0,component))
 
 
 class CommandWatchdog:
     """ACK acceptance never replaces actual armed/mode feedback from heartbeat."""
     def __init__(self,timeout=3.,state_timeout=5.,takeoff_timeout=30.):
         self.timeout=timeout;self.state_timeout=state_timeout;self.takeoff_timeout=takeoff_timeout
-        self.pending=None;self.waiting_state=None;self.error=None
+        self.pending=None;self.waiting_state=None;self.error=None;self.sender=None
         self.in_air=False;self.relative_alt=None;self.takeoff_relative_alt=None;self.started=False
 
     def request(self,mav,now,cmd,*params,relative_altitude=None):
@@ -115,6 +124,7 @@ class CommandWatchdog:
             if relative_altitude is None or not math.isfinite(relative_altitude) or relative_altitude<=0:
                 raise ValueError('relative_takeoff_height_required_for_state_confirmation')
             self.takeoff_relative_alt=relative_altitude
+        self.sender=(mav.mav.srcSystem,mav.mav.srcComponent)
         command(mav,cmd,*params);self.pending=(cmd,now)
         self.started=True
         if cmd in (M.MAV_CMD_COMPONENT_ARM_DISARM,M.MAV_CMD_DO_SET_MODE,M.MAV_CMD_NAV_TAKEOFF):
@@ -122,7 +132,8 @@ class CommandWatchdog:
         return True
 
     def receive(self,msg):
-        if self.pending is None or msg.command!=self.pending[0]:return
+        if (self.pending is None or msg.command!=self.pending[0]
+                or not _ack_addressed_to(msg,*self.sender)):return
         if msg.result==M.MAV_RESULT_ACCEPTED:self.pending=None
         elif msg.result!=M.MAV_RESULT_IN_PROGRESS:self.error=f'command_rejected:{msg.command}:{msg.result}'
 

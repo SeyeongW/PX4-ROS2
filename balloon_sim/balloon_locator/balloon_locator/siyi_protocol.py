@@ -66,22 +66,22 @@ def encode_rotate(yaw_speed: float, pitch_speed: float) -> bytes:
 
 
 def encode_absolute_zoom(zoom: float) -> bytes:
-    zoom = max(1.0, zoom)
-    whole = int(zoom)
-    tenth = min(9, int(round((zoom - whole) * 10)))
+    whole, tenth = divmod(round(max(1.0, zoom) * 10), 10)
     return struct.pack('<BB', whole, tenth)
 
 
 def decode_zoom(data: bytes) -> float:
-    if len(data) < 2:
-        raise ProtocolError('zoom payload too short')
+    if len(data) != 2:
+        raise ProtocolError('zoom payload must contain two uint8 values')
     whole, tenth = struct.unpack_from('<BB', data)
+    if tenth > 9:
+        raise ProtocolError('zoom decimal digit must be in 0..9')
     return whole + tenth / 10.0
 
 
 def decode_attitude(data: bytes):
     """(yaw, pitch, roll) [deg]. 각속도(뒤 6바이트)는 쓰지 않는다."""
-    if len(data) < 6:
-        raise ProtocolError('attitude payload too short')
+    if len(data) != 12:
+        raise ProtocolError('attitude payload must contain six int16 values')
     yaw, pitch, roll = struct.unpack_from('<hhh', data)
     return yaw / 10.0, pitch / 10.0, roll / 10.0

@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "notes": "출발점만 사용자 지정 근삿값이다. null은 미측정 값이며 자동 대체하지 않는다. 속도/상승/3m 정지거리는 경로 초안용 설정이며 실제 비행 검증값이 아니다. 마지막 접근용 기체 카메라 제어는 아직 연결되지 않았다.",
+  "camera": {
+    "calibration_file": null,
+    "calibration_zoom": 5.5,
+    "balloon_diameter_m": null,
+    "verified": false
+  },
+  "locator": {
+    "base_heading_deg": 0.0,
+    "yaw_sign": 1.0,
+    "yaw_zero_deg": 0.0,
+    "pitch_sign": 1.0,
+    "pitch_zero_deg": 0.0,
+    "roll_sign": 1.0,
+    "roll_zero_deg": 0.0,
+    "gimbal_rotation_order": "zxy",
+    "offset_ned": [0.0, 0.0, 0.0],
+    "pixel_sigma_px": null,
+    "diameter_rel_sigma": null,
+    "focal_rel_sigma": null,
+    "diameter_bias_sigma_px": null,
+    "angle_sigma_deg": null,
+    "extrinsic_translation_std_m": null,
+    "camera_time_std_s": null,
+    "min_samples": 30,
+    "max_sigma_m": 2.0
+  },
+  "mission_context": {
+    "world_frame": "world_z_up",
+    "home_world": [3.0, 0.0, -1.0],
+    "home_source": "manual_user",
+    "home_is_approximate": true,
+    "ned_reference": {
+      "frame_id": "local_ned",
+      "origin_role": "camera_rotation_center",
+      "origin_world": [0.0, 0.0, 0.0],
+      "north_yaw_world_rad": 0.0
+    },
+    "plan_options": {
+      "controller_profile": "legacy",
+      "max_speed": 1.5,
+      "max_acceleration": 0.6,
+      "max_jerk": 1.2,
+      "takeoff_height": 3.0,
+      "standoff": 3.0,
+      "target_is_virtual_waypoint": false,
+      "target_is_pass_through_gate": false
+    }
+  }
+}

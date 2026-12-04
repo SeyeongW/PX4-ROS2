@@ -1,0 +1,2025 @@
+"""One Qt layout for sensor simulation, USB and Ethernet observation.
+
+Aircraft execution is opt-in through a separate Pi process and FC checks.
+Ethernet buttons request coordinate broadcast approval/cancellation only.
+"""
+import argparse
+from collections import deque
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import signal
+import sys
+import time
+
+from PyQt5 import QtCore, QtGui, QtWidgets
+import rclpy
+from rclpy.parameter import Parameter
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
+from sensor_msgs.msg import Image
+from std_msgs.msg import Bool, String
+from vision_msgs.msg import Detection2DArray
+
+from jol_perception.experiment_ui import Dashboard, ExperimentNode, finite, number, vector
+from .camera_display import camera_dashboard, camera_node, coordinate_status_text, current_frame, image_stamp
+
+
+USB_ACTIONS = {'static_start_acquisition': 'patrol', 'static_abort': 'stop',
+               'static_lock': 'lock', 'static_unlock': 'unlock', 'static_preview': 'prepare'}
+CONNECTION_CHECKS = {'video': '영상', 'wifi': 'Wi-Fi', 'ssh': 'Pi SSH', 'clock': '시간차',
+                     'telemetry': '텔레메트리', 'fc': 'FC'}
+MISSION_INPUT_GUIDANCE = {
+    'camera_calibration': ('카메라 교정', '현재 카메라의 실측 교정 파일을 적용하세요.'),
+    'calibration_at_current_zoom': ('현재 줌 교정', '현재 5.5× 배율과 해상도에 맞는 교정을 적용하세요.'),
+    'mission_context': ('실측 임무 설정', '현장 좌표계·출발점·경로 제한을 입력하세요.'),
+    'world_frame': ('좌표계 기준', '현장 World Z-up 좌표계를 확인하세요.'),
+    'home_world': ('기체 시작 위치', '수동 출발점 또는 확인된 FC 위치를 현장 좌표로 입력하세요.'),
+    'vehicle_home_world': ('기체 시작 위치', '수동 출발점 또는 확인된 FC 위치를 현장 좌표로 입력하세요.'),
+    'target_world': ('실측 표적 좌표', '교정된 실제 풍선 관측을 확보하세요.'),
+    'calibrated_world_target': ('실측 표적 좌표', '교정된 실제 풍선 관측을 확보하세요.'),
+    'target_covariance': ('표적 위치 오차', '좌표 추정기의 유효 공분산을 확인하세요.'),
+    'ned_reference': ('현장 NED 기준', '카메라 회전중심과 북쪽 방향을 확인하세요.'),
+    'station_pose': ('카메라 설치 위치', '카메라 높이·방향·설치 위치를 입력하세요.'),
+    'real_balloon_measurement': ('실제 풍선 관측', '휴대폰 사진 시험을 종료하고 실제 풍선을 관측하세요.'),
+    'fresh_locked_observation': ('5.5× 관측 락', '풍선을 추적한 뒤 좌표 락과 새 관측을 확인하세요.'),
+    'command_context': ('좌표 전송 기준값', '전송용 GPS 기준과 실제 FC 식별 정보를 확인하세요.'),
+    'command_context.valid': ('좌표 추정 유효성', '좌표 추정기의 거절 이유와 새 관측을 확인하세요.'),
+    'command_context.frame_id': ('관측 좌표계', '관측이 현장 기준 local_ned인지 확인하세요.'),
+    'command_context.pose_source': ('짐벌 자세 출처', '실제 짐벌 자세가 좌표 추정기에 전달되는지 확인하세요.'),
+    'command_context.calibration_valid': ('현장 교정 검증', '카메라 교정과 설치 축·방향 검증을 완료하세요.'),
+    'command_context.calibration_revision': ('교정 버전', 'USB 관측과 좌표 추정기의 교정 버전을 맞추세요.'),
+    'command_context.station_offset_ned': ('관측 원점', 'NED 원점을 카메라 회전중심에 맞추세요.'),
+    'command_context.cam_lat_deg': ('카메라 위도', '측량한 카메라 기준 위도를 입력하세요.'),
+    'command_context.cam_lon_deg': ('카메라 경도', '측량한 카메라 기준 경도를 입력하세요.'),
+    'command_context.cam_height_above_home_m': ('카메라·HOME 높이차', '카메라와 실제 FC HOME의 높이차를 입력하세요.'),
+    'command_context.declination_deg': ('북쪽 방향 보정', '현장 진북·자북 기준과 편각을 확인하세요.'),
+    'command_context.target_system': ('기체 시스템 ID', '실제 FC 응답에서 MAVLink 시스템 ID를 확인하세요.'),
+    'command_context.target_component': ('기체 컴포넌트 ID', '실제 FC 응답에서 MAVLink 컴포넌트 ID를 확인하세요.'),
+    'command_context.n': ('관측 수', '유효 관측을 30회 이상 축적하세요.'),
+    'command_context.sigma_m': ('위치 불확실도', '위치 불확실도가 2 m 이하인지 확인하세요.'),
+    'command_context.measurement_stamp': ('관측 시각', '좌표 추정기의 유효 관측 시각을 확인하세요.'),
+    'command_context.current_stamp': ('관측 시간차', '현재 시각과 관측 시각의 동기화를 확인하세요.'),
+    'command_context.measurement_wall_age': ('관측 수신 지연', '새 관측 수신과 처리 지연을 확인하세요.'),
+    'observation.freshness': ('관측 신선도', '0.5초 이내의 새 관측을 기다리세요.'),
+    'observation.accepted_frame_stamp': ('교정 영상 일치', '현재 줌에서 교정한 영상의 관측을 기다리세요.'),
+    'observation.confirmed_zoom': ('줌 확인', '실제 5.5× 줌 응답과 새 관측을 기다리세요.'),
+    'observation.ground_truth_used': ('실측 출처', '시뮬 정답값을 사용하지 않은 실제 관측인지 확인하세요.'),
+    'observation.ned': ('NED 표적 좌표', '좌표 추정기의 유효 NED 좌표를 기다리세요.'),
+    'observation.covariance': ('관측 공분산', '좌표 추정기의 유효 공분산을 확인하세요.'),
+    'plan_options': ('비행 경로 설정', '기체 프로필과 속도·상승·접근 제한을 입력하세요.'),
+    'plan_options.controller_profile': ('기체 경로 프로필', '사용할 기체 프로필을 명시하세요.'),
+    'plan_options.max_speed': ('최대 속도', '경로의 최대 속도를 입력하세요.'),
+    'plan_options.max_acceleration': ('최대 가속도', '경로의 최대 가속도를 입력하세요.'),
+    'plan_options.max_jerk': ('가속도 변화 제한', '경로의 최대 jerk를 입력하세요.'),
+    'plan_options.takeoff_height': ('상승 높이', '출발점 기준 상승 높이를 입력하세요.'),
+    'plan_options.standoff': ('표적 접근 거리', '표적 앞 정지 또는 통과에 사용할 거리를 입력하세요.'),
+    'plan_options.target_is_virtual_waypoint': ('표적 통과 방식', '가상 경유점 사용 여부를 명시하세요.'),
+    'plan_options.target_is_pass_through_gate': ('풍선 통과 방식', '풍선 통과 목표 사용 여부를 명시하세요.'),
+    'path': ('경로 계산', '표시된 계산 거절 이유와 경로 제한을 확인하세요.'),
+    'global_coordinate': ('전역 좌표 범위', '카메라 GPS 기준과 좌표 변환을 확인하세요.'),
+}
+MISSION_INPUT_LABELS = {key: value[0] for key, value in MISSION_INPUT_GUIDANCE.items()}
+
+
+def display_path_geometry(packet):
+    """Copy bounded display samples; this is not an execution-plan validator."""
+    plan, target = packet.get('path'), packet.get('target_world')
+    samples = plan.get('samples') if isinstance(plan, dict) else None
+    if ((target is None or vector(target)) and isinstance(samples, list) and 2 <= len(samples) <= 10000
+            and all(isinstance(row, dict) and vector(row.get('position')) for row in samples)):
+        return dict(plan, samples=[dict(row) for row in samples],
+                    home=plan.get('home') if vector(plan.get('home')) else None,
+                    goal=plan.get('goal') if vector(plan.get('goal')) else None), target
+    return {}, None
+
+
+class PathOverview(QtWidgets.QWidget):
+    """Display geometry independently of permission to send aircraft commands."""
+    def __init__(self):
+        super().__init__()
+        from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
+        from matplotlib.figure import Figure
+        self.canvas = FigureCanvasQTAgg(Figure(figsize=(10, 2.8), facecolor='#28292c'))
+        self.canvas.setMinimumSize(400, 180)
+        self.xy, self.height = self.canvas.figure.subplots(1, 2, gridspec_kw={'width_ratios': [1, 1.5]})
+        for axes in (self.xy, self.height):
+            axes.set_facecolor('#28292c')
+            axes.tick_params(colors='#c5c8cd', labelsize=8)
+            for spine in axes.spines.values():
+                spine.set_color('#686a70')
+            axes.grid(alpha=.2)
+        self.xy.set(xlabel='X [m]', ylabel='Y [m]')
+        self.xy.set_aspect('equal', adjustable='datalim')
+        self.height.set(xlabel='Path distance [m]', ylabel='World Z [m]')
+        for axes in (self.xy, self.height):
+            axes.xaxis.label.set_color('#c5c8cd')
+            axes.yaxis.label.set_color('#c5c8cd')
+        self.xy_line, = self.xy.plot([], [], color='#edbd63', linewidth=2)
+        self.height_line, = self.height.plot([], [], color='#edbd63', linewidth=2)
+        self.markers = []
+        for marker, color, label in (('o', '#69b1ff', 'Start'), ('x', '#ff8c91', 'Balloon'),
+                                     ('D', '#72d6aa', 'End')):
+            self.markers.append((self.xy.plot([], [], marker, color=color, label=label)[0],
+                                 self.height.plot([], [], marker, color=color)[0]))
+        self.xy.legend(loc='upper left', fontsize=8, facecolor='#28292c', edgecolor='#686a70',
+                       labelcolor='#f0f1f2', ncol=3)
+        self.canvas.figure.subplots_adjust(left=.055, right=.99, bottom=.23, top=.95, wspace=.2)
+        self.summary = QtWidgets.QLabel('경로 입력 대기')
+        self.summary.setTextFormat(QtCore.Qt.PlainText)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(3)
+        layout.addWidget(self.canvas, 1)
+        layout.addWidget(self.summary)
+        self.planned, self.actual, self.target = [], [], None
+        self._signature = None
+
+    def set_path(self, plan, target=None, state=''):
+        samples = plan.get('samples', [])
+        points = [row['position'] for row in samples]
+        times = [row.get('time_s') for row in samples]
+        signature = (tuple(tuple(point) for point in points), tuple(times), tuple(target or ()), state)
+        if signature == self._signature:
+            return
+        self._signature = signature
+        self.planned, self.target = points, target
+        if not points:
+            self.xy_line.set_data([], [])
+            self.height_line.set_data([], [])
+            for pair in self.markers:
+                for line in pair:
+                    line.set_data([], [])
+            self.summary.setText(state or '경로 입력 대기')
+        else:
+            distance = [0.]
+            for a, b in zip(points, points[1:]):
+                distance.append(distance[-1] + math.dist(a, b))
+            self.xy_line.set_data([p[0] for p in points], [p[1] for p in points])
+            self.height_line.set_data(distance, [p[2] for p in points])
+            target_distance = None
+            target_projection_error = 0.
+            if vector(target):
+                projections = []
+                for i, (a, b) in enumerate(zip(points, points[1:])):
+                    delta = [q-p for p, q in zip(a, b)]
+                    norm2 = sum(value*value for value in delta)
+                    fraction = (max(0., min(1., sum((t-p)*d for t, p, d in zip(target, a, delta)) / norm2))
+                                if norm2 else 0.)
+                    projected = [p+fraction*d for p, d in zip(a, delta)]
+                    projections.append((math.dist(projected, target), distance[i]+fraction*math.sqrt(norm2)))
+                target_projection_error, target_distance = min(projections)
+            for (xy, height), point, along in zip(self.markers, (points[0], target, points[-1]),
+                                                 (0., target_distance, distance[-1])):
+                xy.set_data([point[0]], [point[1]]) if vector(point) else xy.set_data([], [])
+                height.set_data([along], [point[2]]) if vector(point) else height.set_data([], [])
+            for axes in (self.xy, self.height):
+                axes.relim()
+                axes.autoscale_view()
+                axes.margins(.12)
+            z = [point[2] for point in points]
+            summary = f'길이 {distance[-1]:.1f} m · 고도 {min(z):.1f}–{max(z):.1f} m'
+            if times and all(type(t) in (int, float) and math.isfinite(t) for t in times):
+                summary += f' · 예상 이동 {times[-1] - times[0]:.1f} s'
+            elapsed = plan.get('planning_ms')
+            if type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0:
+                summary += f' · 계산 {elapsed:.1f} ms'
+            if target_projection_error > .05:
+                summary += ' · 표적은 경로 밖 (투영 표시)'
+            self.summary.setText(summary + (' · ' + state if state else ''))
+            self.summary.setToolTip('풍선의 누적거리 표시는 경로에서 가장 가까운 구간에 투영한 위치입니다.')
+        self.canvas.draw_idle()
+
+
+class ConnectionCheck(QtCore.QObject):
+    """Bounded JSONL reader; network/serial work never runs on the GUI thread."""
+    changed = QtCore.pyqtSignal()
+    stopped = QtCore.pyqtSignal()
+    timeout_ms = 45000
+    stop_timeout_ms = 2000
+    accept_release_after_stop = False
+
+    def __init__(self, parent=None, command=None):
+        super().__init__(parent)
+        self.command = command or [sys.executable, '-m', 'balloon_locator.station_preflight']
+        self.results = {}
+        self.completed_at = None
+        self.connection_ready = False
+        self.checked_config_hash = None
+        self.process = QtCore.QProcess(self)
+        self.process.readyReadStandardOutput.connect(self._read_stdout)
+        self.process.readyReadStandardError.connect(self._read_stderr)
+        self.process.finished.connect(self._finished)
+        self.process.errorOccurred.connect(self._error)
+        self.deadline = QtCore.QTimer(self)
+        self.deadline.setSingleShot(True)
+        self.deadline.timeout.connect(lambda: self.stop('시간 초과 · 다시 점검하세요'))
+        self.kill_timer = QtCore.QTimer(self)
+        self.kill_timer.setSingleShot(True)
+        self.kill_timer.timeout.connect(self.kill)
+        self._buffer, self._stderr = b'', b''
+        self._complete = self._aborted = self._stopping = False
+
+    @property
+    def running(self):
+        return self.process.state() != QtCore.QProcess.NotRunning
+
+    def start(self):
+        if self.running:
+            return False
+        self.results, self.completed_at, self.connection_ready = {}, None, False
+        self.checked_config_hash = None
+        self._buffer, self._stderr = b'', b''
+        self._complete = self._aborted = self._stopping = False
+        self.deadline.start(self.timeout_ms)
+        self.process.start(self.command[0], self.command[1:])
+        self.changed.emit()
+        return True
+
+    def _read_stdout(self):
+        while self.process.bytesAvailable():
+            capacity = 65536 - len(self._buffer)
+            if capacity <= 0:
+                self._buffer = b''
+                self.stop('점검 응답이 너무 큽니다')
+                return
+            self._buffer += bytes(self.process.read(capacity))
+            while b'\n' in self._buffer:
+                line, self._buffer = self._buffer.split(b'\n', 1)
+                try:
+                    packet = json.loads(line, parse_constant=lambda _: None)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if (not isinstance(packet, dict) or self._aborted and not
+                        (self.accept_release_after_stop and packet.get('event') == 'released')):
+                    continue
+                self._handle_packet(packet)
+
+    def _handle_packet(self, packet):
+        key, state = packet.get('check'), packet.get('state')
+        if key in CONNECTION_CHECKS and state in ('running', 'pass', 'fail', 'skip'):
+            self.results[key] = dict(state=state, detail=str(packet.get('detail', ''))[:512],
+                metrics=packet.get('metrics') if isinstance(packet.get('metrics'), dict) else {},
+                checked_at=time.monotonic())
+            self.changed.emit()
+        elif packet.get('event') == 'complete':
+            self._complete = (packet.get('flight_ready') is False
+                              and packet.get('connection_ready') is True)
+            value = packet.get('config_sha256')
+            self.checked_config_hash = (value if isinstance(value, str) and len(value) == 64
+                and all(char in '0123456789abcdef' for char in value) else None)
+
+    def _read_stderr(self):
+        self._stderr = (self._stderr + bytes(self.process.readAllStandardError()))[-4096:]
+
+    def _finish_results(self, detail):
+        now = time.monotonic()
+        for key in CONNECTION_CHECKS:
+            if self.results.get(key, {}).get('state') in (None, 'running'):
+                self.results[key] = dict(state='fail', detail=detail, metrics={}, checked_at=now)
+        self.completed_at = now
+        self.changed.emit()
+
+    def _finished(self, exit_code, exit_status):
+        self._read_stdout()
+        self._read_stderr()
+        self.deadline.stop()
+        self.kill_timer.stop()
+        self.connection_ready = (not self._aborted and self._complete and exit_code == 0
+            and exit_status == QtCore.QProcess.NormalExit
+            and all(self.results.get(key, {}).get('state') == 'pass' for key in CONNECTION_CHECKS))
+        self._finish_results('점검이 완료되지 않았습니다 · 다시 점검하세요')
+        self.stopped.emit()
+
+    def _error(self, error):
+        if error == QtCore.QProcess.FailedToStart:
+            self.deadline.stop()
+            self.connection_ready = False
+            self._finish_results('점검 프로그램을 시작할 수 없습니다')
+            self.stopped.emit()
+
+    def stop(self, detail='점검 종료'):
+        self._aborted = True
+        self.connection_ready = False
+        self._finish_results(detail)
+        self.deadline.stop()
+        if self.running and not self._stopping:
+            self._stopping = True
+            self.process.terminate()
+            # The runner may need .5 s TERM + 1 s KILL/reap for its SSH child.
+            self.kill_timer.start(self.stop_timeout_ms)
+
+    def kill(self):
+        if self.running:
+            self.process.kill()
+
+    def shutdown_after_event_loop(self):
+        """Final cleanup only after app.exec_ returns; never on an active GUI."""
+        if self.running:
+            self.stop()
+            if not self.process.waitForFinished(self.stop_timeout_ms):
+                self.kill()
+                self.process.waitForFinished(1000)
+
+
+class RehearsalCheck(ConnectionCheck):
+    """Reuse the bounded process lifetime; test data never enters mission state."""
+    timeout_ms = 75000
+
+    def __init__(self, parent=None, command=None):
+        super().__init__(parent, command or [sys.executable, '-m', 'balloon_locator.station_rehearsal',
+                                           '--wait-for-start'])
+        self.result, self.preview, self.success = None, None, False
+        self.detail = '시험 대기'
+        self._candidate = None
+        self.ready_hash = None
+        self.start_sent = False
+
+    def start(self):
+        if self.running:
+            return False
+        self.result, self.preview, self._candidate, self.success = None, None, None, False
+        self.ready_hash, self.start_sent = None, False
+        self.detail = '시험 시작'
+        return super().start()
+
+    @staticmethod
+    def _point(value):
+        return (isinstance(value, (list, tuple)) and len(value) == 3
+                and all(type(item) in (int, float) and math.isfinite(item) for item in value))
+
+    @classmethod
+    def valid_preview(cls, packet):
+        path = packet.get('path')
+        if not isinstance(path, dict):
+            return False
+        samples = path.get('samples')
+        digest = packet.get('plan_sha256')
+        return (packet.get('test_only') is True and packet.get('flight_ready') is False
+            and packet.get('vehicle_source') == 'synthetic_test'
+            and packet.get('frame_id') == 'world_z_up_test'
+            and packet.get('actual_fc_position_observed') is False
+            and isinstance(samples, list) and 2 <= len(samples) <= 10000
+            and all(isinstance(row, dict) and cls._point(row.get('position')) for row in samples)
+            and all(cls._point(value) for value in
+                    (packet.get('home_world'), packet.get('target_world'), path.get('home'), path.get('goal')))
+            and isinstance(digest, str) and len(digest) == 64
+            and all(char in '0123456789abcdef' for char in digest))
+
+    @classmethod
+    def valid_transport(cls, packet):
+        points = packet.get('transport_points')
+        if not isinstance(points, list) or len(points) != 32:
+            return False
+        if not all(isinstance(point, list) and len(point) == 4 and cls._point(point[1:])
+                   and type(point[0]) in (int, float) and math.isfinite(point[0]) and point[0] >= 0
+                   for point in points):
+            return False
+        return (all(b[0] > a[0] for a, b in zip(points, points[1:]))
+                and hashlib.sha256(json.dumps(points, separators=(',', ':'), sort_keys=True,
+                                              allow_nan=False).encode()).hexdigest() == packet.get('plan_sha256'))
+
+    @classmethod
+    def valid_result(cls, packet):
+        if not cls.valid_preview(packet) or not cls.valid_transport(packet):
+            return False
+        points = packet['transport_points']
+        sent, received = packet.get('transmitted_points'), packet.get('acknowledged_points')
+        remote = packet.get('remote_positions')
+        return (packet.get('success') is True
+            and all(packet.get(key) is True for key in
+                    ('start_requested', 'start_acknowledged', 'hold_acknowledged'))
+            and type(sent) is int and sent == len(points) and type(received) is int and sent == received
+            and isinstance(remote, list) and 1 <= len(remote) <= len(points)
+            and all(isinstance(row, dict) and cls._point(row.get('position'))
+                    and type(row.get('index')) is int and 0 <= row['index'] < len(points)
+                    and type(row.get('time_s')) in (int, float)
+                    and [row['time_s'], *row['position']] == points[row['index']] for row in remote))
+
+    def request_start(self):
+        if not self.running or self.ready_hash is None or self.start_sent or self._aborted:
+            return False
+        payload = (json.dumps(dict(action='start', plan_sha256=self.ready_hash)) + '\n').encode()
+        if self.process.write(payload) != len(payload):
+            self.stop('모의 출발 요청을 전달하지 못했습니다')
+            return False
+        self.start_sent = True
+        self.ready_hash = None
+        self.detail = '모의 출발 요청 · Pi ACK 대기'
+        self.changed.emit()
+        return True
+
+    def _handle_packet(self, packet):
+        if packet.get('event') == 'progress':
+            self.detail = str(packet.get('detail', '시험 중'))[:512]
+            self.changed.emit()
+        elif packet.get('event') == 'plan':
+            if self.start_sent:
+                self.stop('출발 요청 이후 경로 변경 · 시험 취소')
+                return
+            self.ready_hash = None
+            self.preview = packet if self.valid_preview(packet) else None
+            self.detail = (f"모의 경로 {len(packet['path']['samples'])}점 · Pi 수신 대기"
+                           if self.preview is not None else '모의 경로 형식 확인 필요')
+            self.changed.emit()
+        elif packet.get('event') == 'ready':
+            candidate = dict(packet)
+            if self.preview:
+                candidate.update({key: self.preview[key] for key in ('path', 'home_world', 'target_world')})
+            expected = self.preview.get('plan_sha256') if self.preview else None
+            valid = (not self.start_sent and expected is not None
+                     and packet.get('plan_sha256') == expected and self.valid_preview(candidate)
+                     and self.valid_transport(packet) and type(packet.get('acknowledged_points')) is int
+                     and packet['acknowledged_points'] == 32 and type(packet.get('transmitted_points')) is int
+                     and packet['transmitted_points'] == 32)
+            self.ready_hash = expected if valid else None
+            self.detail = ('경로 32/32 수신 · 30초 안에 모의 출발' if valid else '경로 수신 응답 불일치 · 출발 차단')
+            self.changed.emit()
+        elif packet.get('event') == 'complete':
+            same_plan = self.preview is not None and all(packet.get(key) == self.preview.get(key)
+                for key in ('plan_sha256', 'path', 'home_world', 'target_world'))
+            self._candidate = packet if same_plan and self.valid_result(packet) else None
+            self._complete = self._candidate is not None
+            self.detail = str(packet.get('detail', '시험 응답 형식 확인 필요'))[:512]
+
+    def _finish_results(self, detail):
+        self.completed_at = time.monotonic()
+        self.result, self.preview, self.success = None, None, False
+        self.ready_hash, self.start_sent = None, False
+        self.detail = detail
+        self.changed.emit()
+
+    def _finished(self, exit_code, exit_status):
+        self._read_stdout()
+        self._read_stderr()
+        self.deadline.stop()
+        self.kill_timer.stop()
+        self.success = (not self._aborted and self._complete and self.start_sent and exit_code == 0
+                        and exit_status == QtCore.QProcess.NormalExit)
+        self.result = self._candidate if self.success else None
+        self.preview = None
+        self.ready_hash, self.start_sent = None, False
+        self.completed_at = time.monotonic()
+        if self.success:
+            self.detail = (f"경로 {self.result['acknowledged_points']}/{self.result['transmitted_points']}"
+                           ' · 모의 출발 ACK · 정지 ACK')
+        elif not self._aborted:
+            self.detail = '시험 미완료 · ' + self.detail
+        self.changed.emit()
+        self.stopped.emit()
+
+
+class PrepareCheck(ConnectionCheck):
+    """Verify the exact local plan in Pi memory, without any flight approval."""
+    timeout_ms = 125000
+    stop_timeout_ms = 3500  # RF cancel ACK (1.4 s) plus SSH TERM/KILL/reap (1.5 s).
+    accept_release_after_stop = True
+    hold_ack_timeout_s = 3.5
+
+    def __init__(self, parent=None, command=None):
+        super().__init__(parent, command or [sys.executable, '-m', 'balloon_locator.station_prepare', '--hold'])
+        self.request = self.envelope = self.result = self._candidate = None
+        self.expected_hash = None
+        self.success = False
+        self.detail = 'Pi 경로 확인 대기 · 비행 미준비'
+        self._payload = b''
+        self.held = False
+        self.release = None
+        self._held_at = None
+        self._heartbeat_seq = 0
+        self._hold_requested = False
+        self._hold_link_lost = False
+        self.deadline.timeout.disconnect()
+        self.deadline.timeout.connect(self._timeout)
+        self.process.started.connect(self._send_request)
+
+    def start(self, request):
+        if self.running:
+            return False
+        from .station_prepare import MAX_INPUT, compact, digest, normalize
+        self.request = self.envelope = self.result = self._candidate = None
+        self.expected_hash, self.success = None, False
+        self.held, self.release, self._held_at, self._heartbeat_seq = False, None, None, 0
+        self._hold_requested = '--hold' in self.command
+        self._hold_link_lost = False
+        try:
+            self.envelope = normalize(request)
+            self._payload = (compact(self.envelope) + '\n').encode()
+            if len(self._payload) > MAX_INPUT:
+                raise ValueError('prepared_input_too_large')
+            self.request = json.loads(self._payload)
+            self.expected_hash = digest(self.envelope)
+            self.expected_bytes = len(compact(self.envelope).encode())
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            self._finish_results('경로 형식 확인 필요 · ' + str(exc))
+            return False
+        self.detail = '고정 경로 전달 확인 중 · 비행 미준비'
+        return super().start()
+
+    def _send_request(self):
+        if self._aborted:
+            return
+        if self.process.write(self._payload) != len(self._payload):
+            self.stop('경로를 점검 프로그램에 전달하지 못했습니다')
+            return
+        if not self._hold_requested:
+            self.process.closeWriteChannel()
+
+    def _timeout(self):
+        self._hold_link_lost = self._hold_link_lost or self.held
+        self.stop('Pi 보관 응답 끊김 · 해제 미확인' if self.held else '시간 초과 · 다시 점검하세요')
+
+    def check_hold(self):
+        if self.held and (self._held_at is None or
+                          time.monotonic() - self._held_at >= self.hold_ack_timeout_s):
+            self._timeout()
+
+    def stop(self, detail='Pi 경로 보관 종료 요청'):
+        was_held = self.held
+        super().stop(detail + (' · 해제 미확인' if was_held and '해제 미확인' not in detail else ''))
+
+    def _valid_release(self, packet):
+        return (self.expected_hash is not None and packet.get('state') == 'released'
+                and packet.get('plan_sha256') == self.expected_hash
+                and packet.get('held') is False and type(packet.get('remote_cleared')) is bool
+                and packet.get('reason') in ('cancelled', 'hold_expired', 'link_lost', 'failed')
+                and all(packet.get(key) is False for key in
+                        ('flight_ready', 'actual_fc_position_observed', 'execution_enabled', 'retained_after_exit')))
+
+    def _release_detail(self):
+        reason = {'cancelled': '취소', 'hold_expired': '30초 대기 종료',
+                  'link_lost': '연결 유실', 'failed': '오류'}[self.release['reason']]
+        if self._hold_link_lost:
+            reason = 'Pi 보관 응답 끊김'
+        return ('Pi 경로 보관 종료 · ' + reason + ' · '
+                + ('Pi 폐기 확인' if self.release['remote_cleared'] else '해제 미확인')
+                + ' · 비행 미준비')
+
+    def _valid_result(self, packet):
+        if self.envelope is None:
+            return False
+        valid = (packet.get('success') is True and packet.get('state') == 'preview_staged'
+            and packet.get('curve_validation') == 'finite_pvaj_c2_v1'
+            and all(packet.get(key) is False for key in
+                    ('flight_ready', 'actual_fc_position_observed', 'execution_enabled', 'retained_after_exit'))
+            and packet.get('plan_sha256') == self.expected_hash
+            and type(packet.get('acknowledged_segments')) is int
+            and packet['acknowledged_segments'] == len(self.envelope['plan']['segments'])
+            and type(packet.get('acknowledged_bytes')) is int
+            and packet['acknowledged_bytes'] == self.expected_bytes
+            and all(packet.get(key) == self.envelope[key] for key in
+                    ('field_profile_revision', 'home_source', 'frame_id', 'target_source',
+                     'target_stamp_sec', 'home_world', 'target_world')))
+        if not valid:
+            return False
+        elapsed, byte_rate, bit_rate = (packet.get(key) for key in
+            ('upload_elapsed_s', 'payload_bytes_per_sec', 'payload_bits_per_sec'))
+        try:
+            return (all(type(value) in (int, float) and math.isfinite(value) and value > 0
+                        for value in (elapsed, byte_rate, bit_rate))
+                    and math.isclose(byte_rate, self.expected_bytes / elapsed, rel_tol=1e-9, abs_tol=1e-9)
+                    and math.isclose(bit_rate, 8 * byte_rate, rel_tol=1e-9, abs_tol=1e-9))
+        except OverflowError:
+            return False
+
+    def _handle_packet(self, packet):
+        event = packet.get('event')
+        if event == 'released':
+            if self.release is None and self._valid_release(packet):
+                self.held, self._held_at = False, None
+                self.release = packet
+                if packet['reason'] != 'hold_expired' or not packet['remote_cleared']:
+                    self.success, self.result = False, None
+                self.deadline.start(self.stop_timeout_ms)  # Await the runner's bounded SSH cleanup.
+                self.detail = self._release_detail()
+                self.changed.emit()
+            return
+        if self._aborted or self.release is not None:
+            return
+        if event == 'held':
+            self.check_hold()
+            if self._aborted:
+                return
+            remaining, sequence = packet.get('hold_remaining_s'), packet.get('heartbeat_seq')
+            if (not self._valid_result(packet) or packet.get('held') is not True
+                    or type(packet.get('lease_seconds')) not in (int, float) or packet['lease_seconds'] != 4.
+                    or type(remaining) not in (int, float) or not 0 <= remaining <= 30.
+                    or type(sequence) is not int or sequence <= self._heartbeat_seq):
+                self.stop('Pi 보관 응답 검증 실패 · 해제 미확인')
+                return
+            self._candidate = self.result = packet
+            self._complete = self.success = self.held = True
+            self._heartbeat_seq, self._held_at = sequence, time.monotonic()
+            self.deadline.start(int(self.hold_ack_timeout_s * 1000))
+            self.detail = (f'Pi 경로 보관 · 곡선 검사 통과 · 비행 미준비 · {math.ceil(remaining)}초'
+                           f" · 경로 {packet['payload_bytes_per_sec']:.0f} B/s"
+                           f" · 업로드 {packet['upload_elapsed_s']:.2f} s")
+            self.changed.emit()
+        elif event == 'progress':
+            if packet.get('plan_sha256', self.expected_hash) != self.expected_hash:
+                self.stop('전달 중 경로 해시 불일치 · 확인 취소')
+                return
+            stage = {'connect': 'Pi 연결 확인 중', 'prepare': '고정 경로 전달 확인 중'}.get(
+                packet.get('stage'), 'Pi 경로 확인 중')
+            self.detail = stage + ' · 비행 미준비'
+            self.changed.emit()
+        elif event == 'complete':
+            if self._hold_requested or self.held:
+                # Hold completion requires a verified release first. An early
+                # failure may contain the only useful port/SSH startup error.
+                failed = (packet.get('success') is False and packet.get('state') in ('failed', 'cancelled')
+                          and all(packet.get(key) is False for key in
+                                  ('flight_ready', 'actual_fc_position_observed', 'execution_enabled',
+                                   'retained_after_exit')))
+                detail = (str(packet.get('detail', '준비 프로그램 실패'))[:512] if failed else
+                          'Pi 해제 확인 없는 완료 응답')
+                self.stop('Pi 경로 준비 실패 · ' + detail)
+                return
+            self._candidate = packet if self._valid_result(packet) else None
+            self._complete = self._candidate is not None
+            self.detail = str(packet.get('detail', '완료 응답과 경로 일치 확인 필요'))[:512]
+
+    def _finish_results(self, detail):
+        self.completed_at = time.monotonic()
+        self.result = self._candidate = None
+        self.success = False
+        self.held, self._held_at = False, None
+        self.detail = detail
+        self.changed.emit()
+
+    def _finished(self, exit_code, exit_status):
+        self._read_stdout()
+        self._read_stderr()
+        self.deadline.stop()
+        self.kill_timer.stop()
+        was_holding = self._hold_requested or self._heartbeat_seq > 0
+        self.held, self._held_at = False, None
+        self.success = (not self._aborted and self._complete and exit_code == 0
+                        and exit_status == QtCore.QProcess.NormalExit
+                        and (not was_holding or self.release is not None
+                             and self.release['reason'] == 'hold_expired' and self.release['remote_cleared']))
+        self.result = self._candidate if self.success else None
+        self.completed_at = time.monotonic()
+        if self.release is not None:
+            self.detail = self._release_detail()
+            if self.success:
+                self.detail += ' · 경로 수신 확인 이력 유지'
+        elif was_holding:
+            self.detail += ' · 보관 종료' + (' · 해제 미확인' if '해제 미확인' not in self.detail else '')
+        elif self.success:
+            self.detail = ('Pi 수신·경로 일치 확인 · 비행 미준비 / 종료 후 보관 안 함'
+                           f" · 경로 {self.result['payload_bytes_per_sec']:.0f} B/s"
+                           f" · 업로드 {self.result['upload_elapsed_s']:.2f} s")
+        elif not self._aborted:
+            self.detail = 'Pi 경로 확인 미완료 · ' + self.detail
+        self.changed.emit()
+        self.stopped.emit()
+
+
+def clear_opencv_qt_environment():
+    """Remove cv2 wheel Qt paths, including those inherited from the parent."""
+    cv2_file = getattr(sys.modules.get('cv2'), '__file__', None)
+    if not cv2_file:
+        # The viewer can inherit cv2's environment without importing cv2 itself.
+        spec = importlib.util.find_spec('cv2')
+        cv2_file = spec.origin if spec is not None else None
+        if not cv2_file:
+            return
+    qt_root = os.path.join(os.path.dirname(os.path.realpath(cv2_file)), 'qt')
+    for key, folder in (('QT_QPA_PLATFORM_PLUGIN_PATH', 'plugins'), ('QT_QPA_FONTDIR', 'fonts')):
+        value = os.environ.get(key)
+        if value and os.path.realpath(value) == os.path.join(qt_root, folder):
+            del os.environ[key]
+
+
+def arguments(argv=None):
+    parser = argparse.ArgumentParser(description='카메라 관측 UI · 명시적 실행 설정 시에만 Pi 비행 제어')
+    parser.add_argument('--mode', choices=('usb', 'ethernet', 'sensor-sim'), required=True)
+    parser.add_argument('--execution-config', help='검증한 현장 기준·FC 포트 실행 설정 (기본 비활성)')
+    parser.add_argument('--image-topic')
+    parser.add_argument('--preview-topic', help='Ethernet 원본 미리보기: 보정 영상이 없을 때만 표시')
+    parser.add_argument('--aiming-topic', default='/balloon/aiming_target')
+    parser.add_argument('--mirror-view', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--pi-host', default=os.environ.get('BALLOON_PI_HOST', 'balloon-pi'))
+    parser.add_argument('--telemetry-device', default=os.environ.get('BALLOON_TELEMETRY_DEVICE',
+        '/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0'))
+    parser.add_argument('--telemetry-baud', type=int,
+                        default=os.environ.get('BALLOON_TELEMETRY_BAUD', '57600'))
+    return parser.parse_args(argv)
+
+
+class StationNode(camera_node(ExperimentNode)):
+    def __init__(self, mode, image_topic=None, mirror_view=True, aiming_topic='/balloon/aiming_target',
+                 preview_topic=None, **kwargs):
+        self.station_mode, self.mirror_view = mode, mirror_view
+        self.usb_status, self.usb_received = {}, None
+        self.recorded_station_key = None
+        self.sensor_detections = None
+        self.sensor_tracking_targets = None
+        self.yolo_proposals = None
+        self.visual_target = None
+        self.preview_image = self.preview_received = None
+        self.preview_fallback_active = False
+        self.approval_pending = False
+        self.pending_broadcast_request = None
+        self.broadcast_request_stamp = None
+        self.usb_command_sequence = 0
+        self.usb_pending = None
+        overrides = list(kwargs.pop('parameter_overrides', []))
+        overrides += [Parameter('static_flight_mode', value=True),
+                      Parameter('use_sim_time', value=mode == 'sensor-sim'),
+                      Parameter('mirror_view', value=mirror_view)]
+        super().__init__(parameter_overrides=overrides, **kwargs)
+        unused_images = {'/jol/camera/annotated'}
+        if mode != 'sensor-sim':
+            unused_images.update(('/jol/onboard_camera/image_raw', '/jol/onboard_camera/annotated'))
+        for subscription in list(self.subscriptions):
+            if subscription.topic_name in unused_images:
+                self.destroy_subscription(subscription)
+        self.image_history = deque(maxlen=3)
+        # Inherited layout expects these clients, but this adapter never calls
+        # their send_command path, including shortcuts and direct requests.
+        self.command_message = '영상·좌표 관측 전용 · 기체 경로 및 비행 제어 연결 안 됨'
+        self.image_topic = image_topic or ('/jol/camera/image_raw' if mode == 'sensor-sim' else '/camera/image_raw')
+        self.create_subscription(Image, self.image_topic, self.receive_image, qos_profile_sensor_data)
+        self.preview_topic = preview_topic or '/camera/preview'
+        if mode == 'ethernet' and self.preview_topic != self.image_topic:
+            self.create_subscription(Image, self.preview_topic, self.receive_preview, qos_profile_sensor_data)
+        self.create_subscription(Detection2DArray, '/balloon/detections', self.receive_detections, 1)
+        if mode == 'usb':
+            self.create_subscription(Detection2DArray, '/balloon/tracking_target', self.receive_tracking_targets, 1)
+            self.create_subscription(Detection2DArray, '/balloon/yolo_proposals', self.receive_yolo_proposals, 1)
+            self.create_subscription(Detection2DArray, '/balloon/visual_target', self.receive_visual_target, 1)
+        elif mode == 'ethernet':
+            self.create_subscription(Detection2DArray, aiming_topic, self.receive_visual_target, 1)
+        self.create_subscription(String, '/balloon/usb_status', self.receive_usb_status, 1)
+        self.approve_pub = self.create_publisher(Bool, '/balloon/launch_approved', 1) if mode == 'ethernet' else None
+        self.usb_command_pub = self.create_publisher(String, '/balloon/usb_command', 1) if mode == 'usb' else None
+
+    def receive_detections(self, message):
+        self.sensor_detections = message
+
+    def receive_preview(self, message):
+        self.preview_image, self.preview_received = message, time.monotonic_ns()
+
+    def receive_tracking_targets(self, message):
+        self.sensor_tracking_targets = message
+
+    def receive_yolo_proposals(self, message):
+        # Display only: never enter display_detections, coordinate or control paths.
+        self.yolo_proposals = message
+
+    def receive_visual_target(self, message):
+        # USB predictions or Ethernet observations: display-only in this UI.
+        self.visual_target = message
+        if self.station_mode == 'ethernet':
+            self.received['aiming'] = time.monotonic_ns()
+
+    def display_visual_target(self, image):
+        target = self.visual_target if self.station_mode in ('usb', 'ethernet') else None
+        if (image is None or target is None or len(target.detections) != 1
+                or target.header.frame_id != image.header.frame_id
+                or abs(image_stamp(target) - image_stamp(image)) >= 1e-6):
+            return None
+        if self.station_mode == 'ethernet' and not current_frame(
+                target, self.received.get('aiming'), self.clocks()['sim_stamp'], min(.5, self.stale_timeout)):
+            return None
+        detection = target.detections[0]
+        box = detection.bbox
+        cx, cy, width, height = box.center.position.x, box.center.position.y, box.size_x, box.size_y
+        allowed_ids = (('yolo_observed', 'opencv_observed') if self.station_mode == 'ethernet'
+                       else ('yolo_detected', 'yolo_predicted'))
+        if (detection.id not in allowed_ids or not detection.results
+                or not all(math.isfinite(v) for v in (cx, cy, width, height))
+                or min(width, height) <= 0 or cx - width / 2 < 0 or cy - height / 2 < 0
+                or cx + width / 2 > image.width or cy + height / 2 > image.height):
+            return None
+        score = detection.results[0].hypothesis.score
+        return detection if math.isfinite(score) and 0 <= score <= 1 else None
+
+    def display_detections(self):
+        """Tracking boxes may aid the preview but never supply metric observations."""
+        measured, tracked = self.sensor_detections, self.sensor_tracking_targets
+        if self.station_mode == 'usb' and tracked is not None and (
+                measured is None or image_stamp(tracked) >= image_stamp(measured)):
+            measured_now = (measured is not None and bool(measured.detections)
+                            and measured.header.frame_id == tracked.header.frame_id
+                            and abs(image_stamp(measured) - image_stamp(tracked)) < 1e-6)
+            return tracked, not measured_now
+        return measured, False
+
+    def receive_usb_status(self, message):
+        try:
+            packet = json.loads(message.data, parse_constant=lambda _: None)
+            if not isinstance(packet, dict):
+                raise ValueError('status must be an object')
+            self.usb_status, self.usb_received = packet, time.monotonic_ns()
+            if self.station_mode == 'usb' and self.usb_pending is not None:
+                pending, ack = self.usb_pending, packet.get('usb_command_ack')
+                if packet.get('usb_session_id') != pending['session_id']:
+                    self.usb_pending = None
+                    self.command_message = '카메라 앱 세션 변경 · 이전 요청 결과 미확인'
+                elif (isinstance(ack, dict) and type(ack.get('sequence')) is int
+                      and ack['sequence'] == pending['sequence']):
+                    self.usb_pending = None
+                    self.command_message = ('카메라 앱 요청 수락 · ' if ack.get('accepted') is True
+                                            else '카메라 앱 요청 거부 · ') + str(ack.get('reason', ''))
+            self.recorder.write('telemetry.jsonl', dict(self.clocks(), topic='/balloon/usb_status', data=packet))
+        except (ValueError, TypeError):
+            self.usb_status, self.usb_received = {}, None
+
+    def current_usb_status(self):
+        if self.usb_received is None:
+            return {}
+        elapsed = (time.monotonic_ns() - self.usb_received) * 1e-9
+        if not 0 <= elapsed <= self.stale_timeout:
+            return {}
+        packet = self.usb_status
+        age = packet.get('result_age_sec')
+        # Transport/status liveness is separate from the USB measurement's
+        # 500 ms lifetime. Keep video and diagnostics when only coordinates expire.
+        if self.station_mode == 'usb' and packet.get('coordinate_valid') is True and not (
+                type(age) in (int, float) and math.isfinite(age) and age >= 0
+                and age + elapsed <= .5):
+            return dict(packet, coordinate_valid=False, coordinate_reason='measurement_stale',
+                        optical_xyz_m=None, range_m=None)
+        return packet
+
+    def current_photo_range(self, image):
+        packet = self.current_usb_status()
+        photo = packet.get('photo_range')
+        visual = self.display_visual_target(image)
+        return photo if (packet.get('photo_test') is True and isinstance(photo, dict)
+            and visual is not None and visual.id == 'yolo_detected'
+            and photo.get('basis') == 'assumed_size_and_fov_photo_test'
+            and photo.get('frame_id') == image.header.frame_id
+            and type(photo.get('stamp')) in (int, float) and math.isfinite(photo['stamp'])
+            and abs(photo['stamp'] - image_stamp(image)) < 1e-6
+            and type(photo.get('range_m')) in (int, float)
+            and math.isfinite(photo['range_m']) and photo['range_m'] > 0) else None
+
+    def recording_context(self):
+        context = super().recording_context()
+        context['telemetry_topics']['usb'] = '/balloon/usb_status'
+        context.update(station_mode=self.station_mode, aircraft_control_connected=False,
+            station_csv='Optical XYZ and NED are separate; invalid/stale coordinates are blank. '
+                        'Photo range is an assumed-size/FOV estimate, never a flight coordinate. '
+                        'CSV samples changed displayed observations/status at up to 10 Hz; '
+                        'JSONL retains decoded source packets, including invalid candidates; nonfinite JSON numbers become null.')
+        return context
+
+    def start_recording(self, directory, method='qt_button'):
+        self.recorded_station_key = None
+        return super().start_recording(directory, method)
+
+    def station_recording_row(self, usb, observation, image):
+        """Use the display's freshness gates without treating predictions as observations."""
+        row = dict(self.clocks(), mode=self.station_mode, position_observed=False,
+                   coordinate_valid=False, image_stamp=image_stamp(image) if image is not None else None)
+        if self.station_mode == 'usb':
+            valid = usb.get('coordinate_valid') is True and vector(usb.get('optical_xyz_m'))
+            row.update(coordinate_frame=usb.get('coordinate_frame', 'camera_optical'),
+                       coordinate_valid=valid, coordinate_reason=usb.get('coordinate_reason', 'status_stale_or_waiting'),
+                       position_observed=valid, result_source_sequence=usb.get('result_source_sequence'))
+            if valid:
+                row.update(zip(('optical_x_m', 'optical_y_m', 'optical_z_m'), usb['optical_xyz_m']))
+                distance = usb.get('range_m')
+                if type(distance) in (int, float) and math.isfinite(distance) and distance > 0:
+                    row['range_m'] = distance
+            photo = self.current_photo_range(image)
+            if photo is not None:
+                row.update(photo_range_m=photo['range_m'], photo_range_basis=photo['basis'])
+            source = (usb.get('result_source_sequence'), photo.get('stamp') if photo else None)
+        else:
+            stamp = observation.get('measurement_stamp')
+            measurement_current = (type(stamp) in (int, float) and math.isfinite(stamp)
+                                   and -.05 <= row['sim_stamp'] - stamp <= self.stale_timeout)
+            valid = (observation.get('valid') is True and vector(observation.get('ned'))
+                     and measurement_current and not self.preview_fallback_active)
+            row.update(coordinate_frame='NED', coordinate_valid=valid, position_observed=valid,
+                       coordinate_reason=('uncalibrated_preview' if self.preview_fallback_active else
+                                          'measurement_stale_or_invalid' if observation.get('valid') is True
+                                          and not measurement_current else observation.get('reason', 'status_stale_or_waiting')),
+                       status_stamp=observation.get('stamp'), position_stamp=observation.get('measurement_stamp'))
+            if valid:
+                row.update(zip(('ned_x_m', 'ned_y_m', 'ned_z_m'), observation['ned']))
+            source = observation.get('measurement_stamp', observation.get('stamp'))
+        # Clocks and live preview frames do not turn an old measurement into a new one.
+        key = (source, tuple((key, value) for key, value in row.items() if key not in
+               ('wall_time', 'monotonic_ns', 'sim_stamp', 'image_stamp', 'status_stamp')))
+        return row, key
+
+    def display_image(self):
+        self.preview_fallback_active = False
+        video = self.current_usb_status().get('video') if self.station_mode == 'usb' else None
+        if video not in (None, 'live'):
+            return None
+        msg = self.latest_image
+        detection, _ = self.display_detections()
+        if (self.station_mode in ('usb', 'ethernet') and self.visual_target is not None
+                and self.visual_target.detections and (detection is None
+                or image_stamp(self.visual_target) >= image_stamp(detection))):
+            detection = self.visual_target
+        if msg is not None and detection is not None and -.05 <= image_stamp(msg) - image_stamp(detection) <= .25:
+            msg = next((image for image in reversed(self.image_history)
+                if image.header.frame_id == detection.header.frame_id
+                and abs(image_stamp(image) - image_stamp(detection)) < 1e-6), msg)
+        if current_frame(msg, self.received.get('image'), self.clocks()['sim_stamp'], self.stale_timeout):
+            return msg
+        if self.station_mode == 'ethernet' and current_frame(
+                self.preview_image, self.preview_received, self.clocks()['sim_stamp'], min(.5, self.stale_timeout)):
+            self.preview_fallback_active = True
+            return self.preview_image
+        return None
+
+    def static_lock_annotation(self):
+        return None
+
+    def static_action_allowed(self, action):
+        if self.station_mode == 'usb':
+            packet = self.current_usb_status()
+            control, session = packet.get('gimbal_control'), packet.get('usb_session_id')
+            if (action not in USB_ACTIONS or not isinstance(control, dict)
+                    or not isinstance(session, str) or not session
+                    or packet.get('gimbal') not in ('waiting', 'ready', 'tracking', 'idle',
+                        'patrolling', 'centering', 'zooming', 'locked', 'blocked',
+                        'lock_lost', 'reacquiring')):
+                return False
+            if action == 'static_abort':
+                return True  # A stop can supersede an unacknowledged camera request.
+            if self.usb_pending is not None:
+                return False
+            if action == 'static_start_acquisition':
+                return control.get('lock_requested') is not True
+            if action == 'static_lock':
+                return control.get('can_lock') is True and control.get('lock_requested') is not True
+            return control.get('lock_requested') is True
+        if self.station_mode != 'ethernet':
+            return False
+        _, bridge = self.station_packets()
+        if action == 'static_unlock':
+            return True  # Revocation remains available even after a link loss.
+        self.display_image()  # Approval must not depend on the last UI refresh.
+        return (action == 'static_lock' and self.pending_broadcast_request is None
+                and not self.preview_fallback_active
+                and bridge.get('coordinate_valid') is True
+                and bridge.get('approval_state') in ('waiting', 'cancelled'))
+
+    def request_command(self, action):
+        if not self.static_action_allowed(action):
+            self.command_message = ('요청 차단 · 최신 짐벌 상태와 관측 락 조건을 확인하세요' if
+                self.station_mode == 'usb' and action in USB_ACTIONS else
+                '요청 차단 · 좌표 송신 취소 확인 후 재승인하세요' if
+                self.station_mode == 'ethernet' and action == 'static_lock' else
+                '요청 차단 · 센서 UI에는 기체 비행 제어가 연결되어 있지 않습니다')
+            return
+        if self.station_mode == 'usb':
+            packet = self.current_usb_status()
+            ack = packet.get('usb_command_ack')
+            acknowledged = ack.get('sequence', 0) if isinstance(ack, dict) else 0
+            self.usb_command_sequence = max(self.usb_command_sequence,
+                acknowledged if type(acknowledged) is int else 0) + 1
+            request = dict(session_id=packet['usb_session_id'], sequence=self.usb_command_sequence,
+                           stamp=self.get_clock().now().nanoseconds * 1e-9, action=USB_ACTIONS[action])
+            self.usb_command_pub.publish(String(data=json.dumps(request, allow_nan=False)))
+            self.usb_pending = dict(request, deadline=time.monotonic() + 3.)
+            self.command_message = '카메라 앱 요청 중 · 수락 응답 대기 · 기체 명령 전송 없음'
+            return
+        approved = action == 'static_lock'
+        self.broadcast_request_stamp = self.get_clock().now().nanoseconds * 1e-9
+        self.pending_broadcast_request = 'approve' if approved else 'cancel'
+        self.approve_pub.publish(Bool(data=approved))
+        self.approval_pending = approved
+        self.command_message = ('좌표 송신 승인 요청 · 브리지 수락 대기' if approved else
+                                '좌표 송신 취소 요청 · 브리지 취소 확인 후 재승인 가능 · 기체 비행 중단 명령은 아님')
+
+    def send_command(self, action):
+        # Explicitly block inherited direct entrypoints as well as UI buttons.
+        self.request_command(action)
+
+    def poll_command(self):
+        if self.station_mode != 'usb':
+            return super().poll_command()
+        if self.usb_pending is not None and time.monotonic() >= self.usb_pending['deadline']:
+            self.usb_pending = None
+            self.command_message = '카메라 앱 응답 시간 초과 · 적용 여부 미확인 · 기체 명령 전송 없음'
+
+    def station_packets(self):
+        if self.station_mode == 'usb':
+            return {}, {}
+        observation, bridge = self.coordinate_status()
+        if self.station_mode == 'sensor-sim':
+            return observation, {}
+        if 'approval_state' not in bridge:
+            bridge = {}
+        state = bridge.get('approval_state')
+        if self.pending_broadcast_request and bridge.get('stamp', -math.inf) >= self.broadcast_request_stamp:
+            acknowledged = (state == 'cancelled' if self.pending_broadcast_request == 'cancel' else
+                            state not in (None, 'waiting', 'cancelled', 'not_required'))
+            if acknowledged:
+                self.pending_broadcast_request = None
+                self.approval_pending = False
+                self.command_message = ('브리지 취소 확인 · 유효 좌표를 다시 승인할 수 있습니다' if state == 'cancelled' else
+                                        '브리지 승인 확인 · 좌표 전송 상태를 확인하세요' if state == 'approved' else
+                                        '브리지 승인 해제 · 좌표 송신 취소 확인 후 재승인하세요')
+        return observation, bridge
+
+
+class StationDashboard(camera_dashboard(Dashboard)):
+    def __init__(self, node, start_timer=True, preflight_command=None, rehearsal_command=None, prepare_command=None,
+                 execution_config=None, execution_command=None):
+        super().__init__(node, start_timer=start_timer)
+        if node.station_mode == 'usb':
+            self.refresh_timer.setInterval(33)
+        label = {'usb': 'USB 실물', 'ethernet': 'Ethernet 실물', 'sensor-sim': '센서 시뮬레이션'}[node.station_mode]
+        self.setWindowTitle('풍선 관측 · ' + label)
+        self.findChild(QtWidgets.QLabel, 'titleLabel').setText('풍선 관측 / ' + label)
+        self.static_buttons['static_lock'].setText('좌표 송신 승인')
+        self.static_buttons['static_unlock'].setText('좌표 송신 취소')
+        self.static_buttons['static_lock'].setToolTip('현재 유효 NED 좌표를 고정하여 전송하도록 요청합니다. 기체 이륙 명령이 아닙니다.')
+        self.static_buttons['static_unlock'].setToolTip('좌표 전송 승인을 취소합니다. 기체 비행 중단 명령이 아닙니다.')
+        for action in ('static_launch', 'static_abort', 'static_preview', 'static_reset', 'static_start_acquisition'):
+            self.static_buttons[action].setToolTip('이 관측 UI에는 해당 기체 제어 기능이 연결되어 있지 않습니다.')
+        if node.station_mode == 'usb':
+            for action, label in [('static_start_acquisition', '순찰 시작'), ('static_abort', '짐벌 정지'),
+                                  ('static_lock', '좌표 락 · 5.5×'), ('static_unlock', '락 해제'),
+                                  ('static_preview', '경로 준비')]:
+                self.static_buttons[action].setText(label)
+                self.static_buttons[action].setToolTip(label + ' 요청 · 실제 기체 명령 전송 없음')
+            self.static_buttons['static_lock'].setToolTip('5.5× 관측 락 요청 · 실측 좌표는 보정 검증 후 별도 확정')
+        self.target_card.layout().itemAt(0).widget().setText('입력 영상')
+        self.speed_card.layout().itemAt(0).widget().setText('좌표 상태')
+        self.distance_card.layout().itemAt(0).widget().setText('고정점 편차')
+        self.observation_card.layout().itemAt(0).widget().setText('좌표 전송')
+        if node.station_mode in ('usb', 'ethernet'):
+            self._build_field_layout(preflight_command, rehearsal_command, prepare_command,
+                                     execution_config, execution_command)
+            if start_timer and node.station_mode == 'usb':
+                self._auto_check_deadline = time.monotonic() + 10.
+                self._auto_check_timer.start(250)
+        self.refresh()
+
+    def _build_field_layout(self, preflight_command, rehearsal_command, prepare_command,
+                            execution_config=None, execution_command=None):
+        self.setWindowTitle('실기체 관제')
+        self.setMinimumSize(960, 600)
+        self.resize(1440, 900)
+        self.setStyleSheet(self.styleSheet() + '''
+            QWidget { background:#202124; color:#f0f1f2; font-family:sans-serif; font-size:13px; }
+            QFrame[role="panel"] { background:#28292c; border:1px solid #48494d; border-radius:2px; }
+            QLabel[role="muted"] { color:#bfc1c6; }
+            QLabel#titleLabel { font-size:20px; font-weight:600; }
+            QLabel[checkState="pass"] { color:#f0f1f2; }
+            QLabel[checkState="fail"] { color:#ffada8; }
+            QLabel[checkState="stale"], QLabel[checkState="skip"] { color:#d5c7a2; }
+            QLabel[checkState="running"] { color:#9bc1ff; }
+            QPushButton { background:#303135; border:1px solid #686a70; border-radius:3px; padding:7px 12px; }
+            QPushButton:hover { background:#3e4045; border-color:#a4a8af; }
+            QPushButton:disabled { background:#292a2d; color:#9b9da4; border-color:#4f5055; }
+            QPushButton#resumeAutoButton { background:#2b64ad; color:white; border-color:#5689cf; }
+            QPushButton#resumeAutoButton:disabled { background:#292a2d; color:#9b9da4; border-color:#4f5055; }
+            QPushButton#staticLockButton { background:#303135; border-color:#686a70; }
+            QPushButton#staticLockButton:hover { background:#3e4045; }
+            QTabWidget::pane { background:#28292c; border:1px solid #48494d; }
+            QTabBar::tab { background:#303135; color:#d4d5da; border-color:#48494d; }
+            QTabBar::tab:selected { background:#28292c; color:#f0f1f2; border-top:2px solid #639ce8; }
+            QSplitter::handle { background:#48494d; }
+        ''')
+        # Reuse the existing feed widgets and command buttons. The old dashboard
+        # remains hidden so its diagnostics/recording and safety gates stay intact.
+        self._legacy_central = self.takeCentralWidget()
+        self._legacy_central.setParent(self)
+        self._legacy_central.hide()
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        layout = QtWidgets.QVBoxLayout(central)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(10)
+        header = QtWidgets.QHBoxLayout()
+        title = self.findChild(QtWidgets.QLabel, 'titleLabel')
+        title.setText('실기체 관제')
+        header.addWidget(title)
+        header.addStretch()
+        self.connection_labels = {}
+        for key, label in CONNECTION_CHECKS.items():
+            widget = QtWidgets.QLabel(label + ' 대기')
+            widget.setObjectName('connection_' + key)
+            widget.setMinimumWidth(110 if key != 'telemetry' else 154)
+            self.connection_labels[key] = widget
+            header.addWidget(widget)
+        layout.addLayout(header)
+
+        old_panels = self.content_splitter.widget(0)
+        gimbal_panel, world_panel = old_panels.widget(0), old_panels.widget(2)
+        self.camera_label.setMinimumSize(300, 160)
+        box = gimbal_panel.layout()
+        box.setContentsMargins(8, 8, 8, 8)
+        box.itemAt(0).widget().setText('짐벌 카메라')
+        self.field_video_meta = box.itemAt(1).widget()
+        self.field_video_meta.setText('미연결')
+        self.field_video_meta.setWordWrap(False)
+        self.camera_summary.hide()
+        layout.addWidget(gimbal_panel, 1)
+        self._display_frame_times = deque(maxlen=90)
+        self._display_frame_message = None
+
+        self.field_details = QtWidgets.QTabWidget()
+        self.field_details.setObjectName('fieldDetails')
+        self.field_details.setMinimumHeight(190)
+        self.field_details.setMaximumHeight(400)
+        checks = QtWidgets.QWidget()
+        checks_layout = QtWidgets.QVBoxLayout(checks)
+        self.check_summary = QtWidgets.QLabel('연결 점검 대기')
+        checks_layout.addWidget(self.check_summary)
+        self.check_detail_labels = {}
+        for key, label in CONNECTION_CHECKS.items():
+            row = QtWidgets.QLabel(label + ': 대기')
+            row.setTextFormat(QtCore.Qt.PlainText)
+            row.setWordWrap(True)
+            checks_layout.addWidget(row)
+            self.check_detail_labels[key] = row
+        checks_layout.addStretch()
+        self.field_details.addTab(checks, '연결 점검')
+        world_panel.layout().itemAt(0).widget().setText('경로 미리보기')
+        world_panel.layout().itemAt(1).widget().hide()
+        self.world_views.hide()
+        for name in ('world3DButton', 'worldXYButton'):
+            self.findChild(QtWidgets.QPushButton, name).hide()
+        self.field_path = PathOverview()
+        world_panel.layout().insertWidget(3, self.field_path, 1)
+        self.path_requirements = QtWidgets.QPlainTextEdit()
+        self.path_requirements.setObjectName('pathRequirements')
+        self.path_requirements.setAccessibleName('경로 준비에 필요한 입력과 다음 조치')
+        self.path_requirements.setReadOnly(True)
+        self.path_requirements.setMinimumHeight(52)
+        self.path_requirements.setMaximumHeight(84)
+        world_panel.layout().addWidget(self.path_requirements)
+        self.path_requirements.hide()
+        self.path_tab = self.field_details.addTab(world_panel, '경로')
+        prepare_actions = QtWidgets.QHBoxLayout()
+        self.prepare_button = QtWidgets.QPushButton('Pi 경로 준비')
+        self.prepare_button.clicked.connect(self.start_prepare)
+        self.prepare_cancel_button = QtWidgets.QPushButton('취소')
+        self.prepare_cancel_button.clicked.connect(self.cancel_prepare)
+        self.prepare_summary = QtWidgets.QLabel('Pi 경로 확인 대기 · 비행 미준비')
+        self.prepare_summary.setWordWrap(True)
+        self.prepare_summary.setTextFormat(QtCore.Qt.PlainText)
+        self.prepare_summary.setToolTip('전송률은 정규화된 경로 데이터 크기 ÷ 업로드 시작부터 최종 수신 확인까지의 시간입니다. '
+                                       'SSH 연결과 종료 대기는 제외하며, 물리 RF 모뎀의 설정 속도가 아닙니다.')
+        for widget in (self.prepare_button, self.prepare_cancel_button, self.prepare_summary):
+            prepare_actions.addWidget(widget)
+            widget.setVisible(self.node.station_mode == 'usb')
+        world_panel.layout().insertLayout(3, prepare_actions)
+        rehearsal_panel = QtWidgets.QWidget()
+        self.rehearsal_layout = QtWidgets.QVBoxLayout(rehearsal_panel)
+        rehearsal_actions = QtWidgets.QHBoxLayout()
+        self.rehearsal_button = QtWidgets.QPushButton('시험 경로 준비')
+        self.rehearsal_button.clicked.connect(self.start_rehearsal)
+        rehearsal_actions.addWidget(self.rehearsal_button)
+        self.rehearsal_start_button = QtWidgets.QPushButton('모의 출발')
+        self.rehearsal_start_button.clicked.connect(lambda: self.rehearsal.request_start())
+        self.rehearsal_start_button.setEnabled(False)
+        rehearsal_actions.addWidget(self.rehearsal_start_button)
+        self.rehearsal_cancel_button = QtWidgets.QPushButton('취소')
+        self.rehearsal_cancel_button.clicked.connect(lambda: self.rehearsal.stop('시험 취소'))
+        self.rehearsal_cancel_button.setEnabled(False)
+        rehearsal_actions.addWidget(self.rehearsal_cancel_button)
+        rehearsal_actions.addWidget(QtWidgets.QLabel('모의 좌표 · 비행 명령 없음'))
+        rehearsal_actions.addStretch()
+        self.rehearsal_layout.addLayout(rehearsal_actions)
+        self.rehearsal_summary = QtWidgets.QLabel('시험 대기')
+        self.rehearsal_summary.setTextFormat(QtCore.Qt.PlainText)
+        self.rehearsal_layout.addWidget(self.rehearsal_summary)
+        self.rehearsal_path = None
+        self._shown_rehearsal_result = None
+        self.rehearsal_tab = self.field_details.addTab(rehearsal_panel, '통신 시험')
+        diagnostics = QtWidgets.QWidget()
+        diagnostics_layout = QtWidgets.QVBoxLayout(diagnostics)
+        for widget in (self.camera_status, self.turret_feedback, self.coordinate_summary, self.command_label):
+            diagnostics_layout.addWidget(widget)
+        diagnostics_layout.addStretch()
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(diagnostics)
+        self.field_details.addTab(scroll, '진단')
+        recording = self.tabs.widget(4)
+        recording.widget().layout().addWidget(self.record_button)
+        self.field_details.addTab(recording, '기록')
+        layout.addWidget(self.field_details)
+        self.field_details.hide()
+
+        actions = QtWidgets.QHBoxLayout()
+        actions.setSpacing(8)
+        self.check_button = QtWidgets.QPushButton('연결 점검')
+        self.check_button.clicked.connect(self.start_connection_check)
+        actions.addWidget(self.check_button)
+        for action, label in (('static_start_acquisition', '순찰'), ('static_abort', '정지'),
+                              ('static_lock', '좌표 락 · 5.5×'), ('static_unlock', '락 해제'),
+                              ('static_preview', '경로 준비'), ('static_launch', '드론 출발')):
+            button = self.static_buttons[action]
+            if self.node.station_mode == 'usb' or action == 'static_launch':
+                button.setText(label)
+            if action == 'static_launch':
+                button.setToolTip('기체 제어 미연결 · 실제 출발 명령 전송은 아직 구현되지 않았습니다.')
+            actions.addWidget(button)
+            button.show()
+        self.flight_connection = QtWidgets.QLabel('FC 경로 실행 미구현')
+        self.flight_connection.setProperty('role', 'muted')
+        actions.addWidget(self.flight_connection)
+        actions.addStretch()
+        self.details_button = QtWidgets.QPushButton('상세')
+        self.details_button.setCheckable(True)
+        self.details_button.toggled.connect(self.field_details.setVisible)
+        actions.addWidget(self.details_button)
+        layout.addLayout(actions)
+        footer = QtWidgets.QHBoxLayout()
+        self.operation_status = QtWidgets.QLabel('짐벌 대기')
+        self.operation_status.setProperty('role', 'muted')
+        footer.addWidget(self.operation_status)
+        footer.addStretch()
+        self.flight_connection.setToolTip('연결 점검과 경로 준비는 비행 승인이나 이륙 명령이 아닙니다.')
+        layout.addLayout(footer)
+        self.preflight = ConnectionCheck(self, preflight_command)
+        self.preflight.changed.connect(self._refresh_connection_checks)
+        self.preflight.stopped.connect(self._preflight_stopped)
+        self.rehearsal = RehearsalCheck(self, rehearsal_command)
+        self.rehearsal.changed.connect(self._refresh_rehearsal)
+        self.rehearsal.stopped.connect(self._preflight_stopped)
+        self.prepare = PrepareCheck(self, prepare_command)
+        self.prepare.changed.connect(self._refresh_prepare)
+        self.prepare.stopped.connect(self._preflight_stopped)
+        self.execution = None
+        self._execution_binding = None
+        self._target_last_stamp = self._target_last_match = self._target_drift_since = None
+        if execution_config and self.node.station_mode == 'usb':
+            from .station_execution_ui import ExecutionCheck
+            self.preflight.command = [*self.preflight.command, '--execution-config', str(execution_config)]
+            self.execution = ExecutionCheck(execution_config, self, execution_command)
+            self.execution.changed.connect(self._refresh_prepare)
+            self.execution.stopped.connect(self._preflight_stopped)
+            self.prepare_button.setText('Pi 실행 경로 준비')
+            self.static_buttons['static_launch'].setToolTip('현재 고정 경로와 FC 상태를 재확인한 뒤 출발을 요청합니다.')
+            self.static_buttons['static_abort'].setToolTip('짐벌 정지와 별도로 Pi 실행 중단을 요청합니다.')
+            self.flight_connection.setText('실행 설정 지정 · FC 확인 대기')
+        self._prepare_binding = None
+        self._close_pending = False
+        self._auto_check_deadline = None
+        self._auto_check_timer = QtCore.QTimer(self)
+        self._auto_check_timer.timeout.connect(self._start_when_video_ready)
+
+    def _radio_checks(self):
+        return (self.preflight, self.rehearsal, self.prepare) + ((self.execution,) if self.execution else ())
+
+    def start_connection_check(self):
+        if (hasattr(self, 'preflight') and not self._close_pending
+                and not any(check.running for check in self._radio_checks())):
+            # A manual request consumes the startup check as well.
+            self._auto_check_timer.stop()
+            self._auto_check_deadline = None
+            self.preflight.start()
+
+    def command(self, action):
+        execution = getattr(self, 'execution', None)
+        if execution and action == 'static_launch':
+            if self._execution_ready() and execution.config_matches():
+                evidence = self._execution_observation()
+                if evidence and math.dist(evidence[0]['ned'], self._execution_binding['target_ned']) < 1.:
+                    self._target_last_stamp = evidence[0]['measurement_stamp']
+                    self._target_last_match = evidence[1]
+                    self._target_drift_since = None
+                    execution.request_start()
+            self._refresh_connection_checks()
+            return
+        if execution and action in ('static_abort', 'static_unlock'):
+            execution.stop('관측 중지 요청 · Pi 실행 정지 확인 중')
+            self._execution_binding = None
+        if (self.node.station_mode == 'usb' and action in ('static_abort', 'static_unlock')
+                and hasattr(self, 'prepare') and (self.prepare.running or self.prepare.success)):
+            # User revocation must not depend on the camera accepting the
+            # stop/unlock request or publishing its next status.
+            self.prepare.stop('관측 중지 요청 · Pi 경로 확인 취소')
+            self._prepare_binding = None
+        if action == 'static_preview' and hasattr(self, 'field_details'):
+            self.details_button.setChecked(True)
+            self.field_details.setCurrentIndex(self.path_tab)
+        super().command(action)
+
+    def start_rehearsal(self):
+        if self._close_pending or any(check.running for check in self._radio_checks()):
+            return False
+        self._auto_check_timer.stop()
+        self._auto_check_deadline = None
+        self.details_button.setChecked(True)
+        self.field_details.setCurrentIndex(self.rehearsal_tab)
+        return self.rehearsal.start()
+
+    def _prepare_input(self):
+        packet = self.node.current_usb_status()
+        mission = packet.get('mission')
+        if self.node.station_mode != 'usb' or not isinstance(mission, dict):
+            return None
+        control = packet.get('gimbal_control')
+        if (not isinstance(control, dict) or control.get('lock_requested') is not True
+                or control.get('phase') not in ('locked', 'reacquiring')
+                or packet.get('video') != 'live' or packet.get('capture') != 'streaming'):
+            return None
+        plan, revision = mission.get('path'), packet.get('field_profile_revision')
+        if (not isinstance(plan, dict) or not isinstance(revision, str) or not revision.strip()
+                or not isinstance(packet.get('usb_session_id'), str) or not packet['usb_session_id'].strip()
+                or mission.get('home_source') != 'manual_user'
+                or mission.get('field_profile_revision', revision) != revision
+                or mission.get('state') not in ('preview_only', 'prepared', 'expired')
+                or mission.get('geometry_ready') is not True
+                or not isinstance(mission.get('calibration_revision'), str)
+                or not mission['calibration_revision'].strip()):
+            return None
+        stamp = mission.get('measurement_stamp')
+        if type(stamp) not in (int, float) or not math.isfinite(stamp) or stamp < 0:
+            return None
+        return dict(action='prepare', field_profile_revision=revision, home_source='manual_user',
+                    frame_id='world_z_up', target_source='usb_ukf',
+                    target_stamp_sec=stamp, home_world=plan.get('home'),
+                    target_world=mission.get('target_world'), local_geometry_ready=True,
+                    command_ready=mission.get('command_ready'), plan=plan)
+
+    def _current_prepare_binding(self):
+        request = self._prepare_input()
+        if request is None:
+            return None
+        from .station_prepare import normalize
+        try:
+            # Display samples/diagnostics and observation expiry do not change
+            # the exact fixed curve being checked. Never refresh its timestamp.
+            request = normalize(dict(request, command_ready=False))
+        except (ValueError, TypeError, KeyError, OverflowError):
+            return None
+        packet = self.node.current_usb_status()
+        control = packet.get('gimbal_control') if isinstance(packet.get('gimbal_control'), dict) else {}
+        mission = packet['mission']
+        if not vector(mission.get('target_ned')):
+            return None
+        return dict(request=request,
+                    session=packet.get('usb_session_id'),
+                    target_ned=list(mission['target_ned']),
+                    calibration_revision=mission.get('calibration_revision'),
+                    zoom_generation=control.get('zoom_generation'),
+                    lock_requested=control.get('lock_requested'))
+
+    def start_prepare(self):
+        if self._close_pending or any(check.running for check in self._radio_checks()):
+            return False
+        request = self._prepare_input()
+        binding = self._current_prepare_binding()
+        if request is None or binding is None:
+            (self.execution or self.prepare).detail = '로컬 경로와 현장 설정을 준비한 뒤 Pi 경로 확인을 누르세요'
+            self._refresh_prepare()
+            return False
+        self._auto_check_timer.stop()
+        self._auto_check_deadline = None
+        self.details_button.setChecked(True)
+        self.field_details.setCurrentIndex(self.path_tab)
+        if self.execution:
+            if self.node.current_usb_status().get('field_calibration_valid') is not True:
+                self.execution.detail = '현장 카메라 교정 설정 확인 필요'
+                self._refresh_prepare()
+                return False
+            self._execution_binding = binding
+            return self.execution.start(request)
+        self._prepare_binding = binding
+        return self.prepare.start(request)
+
+    def cancel_prepare(self):
+        if self.execution:
+            self.execution.stop('사용자 취소 · Pi 정지 확인 중')
+        else:
+            self.prepare.stop('Pi 경로 확인 취소')
+
+    def _execution_observation(self):
+        """Fresh optical/UKF evidence and conservative host measurement time."""
+        binding = self._execution_binding
+        packet = self.node.current_usb_status()
+        control = packet.get('gimbal_control')
+        if (binding is None or not isinstance(control, dict) or control.get('phase') != 'locked'
+                or packet.get('target_confirmed') is not True
+                or packet.get('coordinate_valid') is not True):
+            return None
+        observation, _ = self.node.coordinate_status()
+        if (observation.get('valid') is not True or observation.get('calibration_valid') is not True
+                or observation.get('calibration_revision') != binding['calibration_revision']
+                or observation.get('field_profile_revision') != binding['request']['field_profile_revision']
+                or observation.get('frame_id') != 'local_ned' or observation.get('pose_source') != 'gimbal'
+                or observation.get('ground_truth_used') is not False
+                or not vector(observation.get('station_offset_ned'))
+                or observation.get('station_offset_ned') != [0., 0., 0.]
+                or not vector(observation.get('ned'))
+                or control.get('zoom_confirmed') is not True):
+            return None
+        zoom, observed_zoom = control.get('zoom'), observation.get('zoom')
+        stamp, age = observation.get('measurement_stamp'), observation.get('measurement_wall_age')
+        if not all(type(value) in (int, float) and finite(value)
+                   for value in (zoom, observed_zoom, stamp, age)):
+            return None
+        received_ns = self.node.coordinate_packets['observation'][1]
+        received = received_ns * 1e-9
+        now = time.monotonic()
+        elapsed = (time.monotonic_ns() - received_ns) * 1e-9
+        ros_age = self.node.get_clock().now().nanoseconds*1e-9 - stamp
+        if (not math.isclose(zoom, 5.5, abs_tol=.11)
+                or not math.isclose(observed_zoom, zoom, abs_tol=.11)
+                or not 0 <= ros_age <= .5
+                or not (elapsed >= 0 and age >= 0 and age + elapsed <= .5)):
+            return None
+        # Receipt/ROS ages are bounds available locally, not measured exposure UTC.
+        return observation, now - max(ros_age, age + elapsed), received
+
+    def _execution_ready(self):
+        execution = self.execution
+        now = time.monotonic()
+        if not execution or self._close_pending or not execution.ready(now):
+            return False
+        packet = self.node.current_usb_status()
+        if (self._execution_binding is None or self._execution_binding != self._current_prepare_binding()
+                or packet.get('field_calibration_valid') is not True
+                or self.node.display_image() is None or not self.preflight.connection_ready):
+            return False
+        if (self.preflight.checked_config_hash is None
+                or self.preflight.checked_config_hash != execution.config_hash):
+            return False
+        evidence = self._execution_observation()
+        # Same surveyed camera NED, never FC home/world. Keep the standard
+        # bridge/simulation's strict 1 m consistency (not accuracy) boundary.
+        if not evidence or math.dist(evidence[0]['ned'], self._execution_binding['target_ned']) >= 1.:
+            return False
+        for key in CONNECTION_CHECKS:
+            result = self.preflight.results.get(key, {})
+            stamp = result.get('checked_at')
+            if (result.get('state') != 'pass' or type(stamp) not in (int, float)
+                    or not math.isfinite(stamp) or not 0 <= now - stamp < 60.):
+                return False
+        return not any(check.running for check in (self.preflight, self.rehearsal, self.prepare))
+
+    def _watch_execution_target(self):
+        # Check expiry before accepting a late recovery. This also bounds gaps
+        # where optics still track but the world UKF stops producing coordinates.
+        now = time.monotonic()
+        if self._target_last_match is None or not 0 <= now - self._target_last_match < 2.:
+            self.execution.stop('유효 목표 좌표 2초 유실 · Pi 정지 요청')
+            return
+        evidence = self._execution_observation()
+        if evidence is None:
+            self._target_drift_since = None
+            return
+        observation, measured, received = evidence
+        stamp = observation['measurement_stamp']
+        if stamp <= self._target_last_stamp:
+            return  # Replayed/out-of-order measurements cannot reset either guard.
+        self._target_last_stamp = stamp
+        if math.dist(observation['ned'], self._execution_binding['target_ned']) < 1.:
+            if measured >= self._target_last_match:
+                self._target_last_match = measured
+                self._target_drift_since = None
+            return
+        if self._target_drift_since is None:
+            self._target_drift_since = (received, stamp)
+        since, first_stamp = self._target_drift_since
+        # Legacy drift confirmation: both distinct measurement and receipt time
+        # must advance. Repaints/duplicate packets are not sustained motion.
+        if received - since >= .5 and stamp - first_stamp >= .5:
+            self.execution.stop('고정 목표에서 1m 이상 지속 이탈 · Pi 정지 요청')
+
+    def _refresh_prepare(self):
+        if not hasattr(self, 'prepare'):
+            return
+        detail = self.execution.detail if self.execution else self.prepare.detail
+        if (self.execution and self.execution.ready()
+                and self.preflight.checked_config_hash != self.execution.config_hash):
+            detail = '실행 설정의 연결 점검 필요 · 준비 취소 후 재점검하세요'
+        self.prepare_summary.setText(detail)
+        self._refresh_connection_checks()
+
+    def _validate_prepare_binding(self):
+        self.prepare.check_hold()
+        if (self.execution and self.execution.running and not self.execution.stop_requested
+                and not self.execution.exit_confirmed):
+            execution = self.execution
+            status, received = execution.status or {}, execution.received_at
+            returning = (execution.start_sent and received is not None
+                and 0 <= time.monotonic() - received <= execution.status_timeout_s
+                and status.get('phase') in ('braking', 'returning', 'landing', 'stopping',
+                                            'completed', 'cancelled', 'failed'))
+            # The immutable return/LAND no longer uses the balloon. Explicit
+            # STOP, FC feedback and execution-config watchdogs remain active.
+            if not returning:
+                if (self._execution_binding != self._current_prepare_binding()
+                        or self.node.current_usb_status().get('field_calibration_valid') is not True):
+                    execution.stop('세션·교정·관측 락 또는 경로 변경 · Pi 정지 요청')
+                elif execution.start_sent:
+                    self._watch_execution_target()
+        if ((self.prepare.running or self.prepare.success) and not self.prepare._aborted
+                and self._prepare_binding != self._current_prepare_binding()):
+            self.prepare.stop('세션·설정·관측 락 또는 경로 변경 · Pi 경로 확인 취소')
+
+    def _refresh_rehearsal(self):
+        self.rehearsal_summary.setText(self.rehearsal.detail)
+        result = self.rehearsal.result or self.rehearsal.preview
+        if result is not self._shown_rehearsal_result:
+            self._shown_rehearsal_result = result
+            if result is not None:
+                if self.rehearsal_path is None:
+                    self.rehearsal_path = PathOverview()
+                    self.rehearsal_path.setObjectName('rehearsalPathOverview')
+                    self.rehearsal_layout.addWidget(self.rehearsal_path, 1)
+                self.rehearsal_path.set_path(result['path'], result['target_world'], '모의 좌표 · 실제 비행 경로 아님')
+            elif self.rehearsal_path is not None:
+                self.rehearsal_path.set_path({}, state='모의 경로 대기')
+        self._refresh_connection_checks()
+
+    def _start_when_video_ready(self):
+        if self._auto_check_deadline is None or self._close_pending:
+            return
+        status = self.node.current_usb_status()
+        age = status.get('result_age_sec')
+        video_ready = (status.get('video') == 'live' and status.get('capture') == 'streaming'
+                       and type(age) in (int, float) and math.isfinite(age) and 0 <= age <= 1.
+                       and self.node.display_image() is not None)
+        if video_ready or time.monotonic() >= self._auto_check_deadline:
+            self.start_connection_check()
+
+    def _refresh_connection_checks(self):
+        if not hasattr(self, 'preflight'):
+            return
+        now = time.monotonic()
+        live = self.node.display_image() is not None
+        displayed_states = []
+        for key, title in CONNECTION_CHECKS.items():
+            result = self.preflight.results.get(key, {})
+            state, detail = result.get('state', 'waiting'), result.get('detail', '점검 대기')
+            if state != 'running' and now - result.get('checked_at', now) >= 60:
+                state, detail = 'stale', '마지막 확인 후 60초 경과 · 다시 점검하세요'
+            if key == 'video' and state == 'pass' and not live:
+                state, detail = 'fail', '현재 영상 미수신 · 과거 프레임 숨김'
+            displayed_states.append(state)
+            caption = {'waiting': '대기', 'running': '점검 중', 'pass': '확인',
+                       'fail': '실패', 'skip': '미확인', 'stale': '재점검'}[state]
+            label = self.connection_labels[key]
+            label.setText(title + ' ' + caption)
+            label.setToolTip(detail)
+            if label.property('checkState') != state:
+                label.setProperty('checkState', state)
+                label.style().unpolish(label)
+                label.style().polish(label)
+            self.check_detail_labels[key].setText(title + ': ' + detail)
+        radio_busy = any(check.running for check in self._radio_checks())
+        self.check_button.setEnabled(not radio_busy)
+        self.rehearsal_button.setEnabled(not radio_busy)
+        self.prepare_button.setEnabled(not radio_busy and self._prepare_input() is not None)
+        self.prepare_button.setToolTip('관측 시각을 유지한 고정 경로를 Pi 메모리에 30초 보관합니다. 비행 명령은 보내지 않습니다.'
+                                      if self.prepare_button.isEnabled() else '로컬 경로와 현장 설정·연결을 확인하세요.')
+        owner = self.execution or self.prepare
+        self.prepare_cancel_button.setEnabled(owner.running and not owner._stopping)
+        if self.execution:
+            self.prepare_button.setToolTip('고정 경로·현장 기준·실제 FC 상태를 확인합니다. 출발은 별도 클릭입니다.')
+            self.static_buttons['static_launch'].setEnabled(self._execution_ready())
+            if self.execution.running:
+                # STOP remains reachable even when the camera has disappeared.
+                self.static_buttons['static_abort'].setEnabled(True)
+            self.flight_connection.setText('Pi 실행 상태 · 상세 확인')
+            self.flight_connection.setToolTip(self.execution.detail)
+        self.rehearsal_button.setText('시험 중' if self.rehearsal.running else '시험 경로 준비')
+        self.rehearsal_start_button.setEnabled(self.rehearsal.running and self.rehearsal.ready_hash is not None
+                                              and not self.rehearsal.start_sent)
+        self.rehearsal_cancel_button.setEnabled(self.rehearsal.running and not self.rehearsal._stopping)
+        self.check_button.setText('점검 중' if self.preflight.running else
+                                  '재점검' if self.preflight.completed_at is not None else '연결 점검')
+        outdated = self.preflight.completed_at is not None and now - self.preflight.completed_at >= 60
+        self.check_summary.setText('연결 점검 중' if self.preflight.running else
+            '재점검 필요' if outdated or 'stale' in displayed_states else
+            '연결 확인 완료' if self.preflight.connection_ready and all(state == 'pass' for state in displayed_states) else
+            '연결 점검 미완료' if self.preflight.completed_at is not None else '연결 점검 대기')
+
+    def _refresh_field(self, image, control):
+        now = time.monotonic()
+        if image is not None and image is not self._display_frame_message:
+            self._display_frame_message = image
+            self._display_frame_times.append(now)
+        while self._display_frame_times and now - self._display_frame_times[0] > 2:
+            self._display_frame_times.popleft()
+        meta = '미연결' if image is None else f'{image.width} × {image.height}'
+        if image is not None and len(self._display_frame_times) >= 2:
+            span = self._display_frame_times[-1] - self._display_frame_times[0]
+            if span >= .5:
+                meta += f' · 표시 {(len(self._display_frame_times) - 1) / span:.0f} FPS'
+        self.field_video_meta.setText(meta)
+        phase = {'idle': '대기', 'patrolling': '순찰', 'centering': '중앙 정렬', 'tracking': '추적',
+                 'zooming': '줌 전환', 'locked': '좌표 락', 'reacquiring': '재탐색',
+                 'lock_lost': '표적 유실 · 락 해제 필요', 'blocked': '상세 확인'}.get(control.get('phase'), '대기')
+        zoom = control.get('zoom')
+        zoom_text = (f' · {zoom:g}×' if control.get('zoom_confirmed') is True
+                     and type(zoom) in (int, float) and math.isfinite(zoom) and zoom > 0 else '')
+        self.operation_status.setText('짐벌 ' + phase + zoom_text)
+        self.operation_status.setToolTip(self.turret_feedback.text())
+        self._refresh_connection_checks()
+
+    def _preflight_stopped(self):
+        if self._close_pending:
+            self.close()
+
+    def closeEvent(self, event):
+        if hasattr(self, 'preflight'):
+            self._auto_check_timer.stop()
+            self._auto_check_deadline = None
+            self._close_pending = True
+        if hasattr(self, 'preflight') and any(check.running for check in self._radio_checks()):
+            for check in self._radio_checks():
+                if check.running:
+                    check.stop()
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def refresh(self):
+        node = self.node
+        if hasattr(self, 'prepare'):
+            self._validate_prepare_binding()
+        observation, lock = node.station_packets()
+        usb = node.current_usb_status()
+        control = usb.get('gimbal_control') if isinstance(usb.get('gimbal_control'), dict) else {}
+        mission = usb.get('mission') if isinstance(usb.get('mission'), dict) else {}
+        rough = usb.get('rough_preview') if isinstance(usb.get('rough_preview'), dict) else None
+        rough_display = False
+        prepared_plan, prepared_world = {}, None
+        local_preview = (mission.get('state') == 'preview_only'
+                         and mission.get('geometry_ready') is True)
+        path_needs_revalidation = (mission.get('state') == 'expired'
+                                   or mission.get('command_ready') is not True
+                                   or usb.get('coordinate_valid') is not True)
+        # Incoming JSON is replaced on receipt, never mutated by the display.
+        # Validate/copy its path once, not at the 30 Hz video repaint rate.
+        cached = getattr(self, '_display_path_cache', None)
+        if cached is not None and cached[0] is mission and cached[1] is rough:
+            prepared_plan, prepared_world, rough_display = cached[2:]
+        else:
+            if node.station_mode == 'usb' and (mission.get('state') in ('prepared', 'expired') or local_preview):
+                prepared_plan, prepared_world = display_path_geometry(mission)
+            if (node.station_mode == 'usb' and not prepared_plan and isinstance(rough, dict)
+                    and rough.get('state') == 'rough_preview'
+                    and rough.get('geometry_ready') is True and rough.get('calibration_valid') is False
+                    and rough.get('command_ready') is False and vector(rough.get('target_world'))
+                    and vector(rough.get('home_world')) and type(rough.get('fresh')) is bool
+                    and type(rough.get('frozen')) is bool and isinstance(rough.get('assumptions'), dict)
+                    and type(rough.get('range_m')) in (int, float)
+                    and math.isfinite(rough['range_m']) and rough['range_m'] > 0):
+                prepared_plan, prepared_world = display_path_geometry(rough)
+                rough_display = bool(prepared_plan)
+            self._display_path_cache = mission, rough, prepared_plan, prepared_world, rough_display
+        path_state = ('실측 경로 입력 대기' if not prepared_plan else
+                      '로컬 경로 초안 · 기체 전송 미준비' if local_preview else
+                      '경로 초안 유지 · 재검증 필요 · 기체 명령 전송 없음'
+                      if path_needs_revalidation else
+                      '준비 경로 미리보기 · 기체 명령 전송 없음')
+        execution = getattr(self, 'execution', None)
+        if execution:
+            path_state = execution.detail
+        if prepared_plan and not rough_display and mission.get('home_source') == 'manual_user':
+            path_state += ' · 수동 출발점 · FC 위치 아님'
+        if rough_display:
+            path_state = ('추정 경로 · 미교정 · 전송 불가'
+                          + (' · 고정 경로' if rough['frozen'] else '')
+                          + (' · 관측 유실' if not rough['fresh'] else ''))
+            if hasattr(self, 'field_details') and not getattr(self, '_rough_path_opened', False):
+                self._rough_path_opened = True
+                self.details_button.setChecked(True)
+                self.field_details.setCurrentIndex(self.path_tab)
+        image = node.display_image()
+        for action, button in self.static_buttons.items():
+            button.setEnabled(node.static_action_allowed(action))
+        self.command_label.setText(node.command_message)
+        video = usb.get('video', 'waiting')
+        self.mode_label.setText('실시간 영상 수신' if image is not None else
+            '반복 영상 / 검출 중지' if video == 'repeated_image' else '영상 수신 대기 / 두절')
+        self.clock_label.setText(f"ROS {node.clocks()['sim_stamp']:.2f} s")
+        displayed_topic = node.preview_topic if node.preview_fallback_active else node.image_topic
+        self.target_card.update_value(f'{image.width} × {image.height}' if image is not None else '—', displayed_topic)
+        coordinate_valid = usb.get('coordinate_valid') is True if node.station_mode == 'usb' else observation.get('valid') is True
+        reason = usb.get('coordinate_reason', '수신 대기') if node.station_mode == 'usb' else observation.get('reason', '수신 대기')
+        if node.preview_fallback_active:
+            coordinate_valid, reason = False, '원본 미리보기 · 보정 영상/줌 일치 대기'
+        self.speed_card.update_value('유효' if coordinate_valid else '대기', reason)
+        self.distance_card.update_value(number(lock.get('target_drift_m'), 3) + ' m', '고정 목표와 현재 관측 차이')
+        self.observation_card.update_value('전송 중' if lock.get('broadcasting') is True else '전송 없음',
+                                           lock.get('approval_state', '브리지 연결 안 됨'))
+        reapprove = lock.get('approval_state') not in (None, 'waiting', 'cancelled', 'approved', 'not_required')
+        self.observer_summary.setText('좌표 송신 취소 → 브리지 취소 확인 → 재승인이 필요합니다.' if reapprove else
+            '관측 좌표와 경로 목표를 분리합니다. 작은 측정 흔들림으로 고정 목표를 갱신하지 않습니다.')
+        self.observer_policy.setText('기체 경로·비행 제어 연결 안 됨\n좌표 송신 승인은 Ethernet 브리지에서만 제공')
+        self.observer_detail.setText(self.observer_policy.text() + '\n' + coordinate_status_text(observation, lock))
+        self.world_summary.setText('NED 추정 목표 표시 · 드론 경로/비행 이력 없음')
+        if node.station_mode == 'usb':
+            xyz = usb.get('optical_xyz_m')
+            optical = ', '.join(f'{v:.3f}' for v in xyz) + ' m' if vector(xyz) and coordinate_valid else '미설정 / 유효하지 않음'
+            detail = ('카메라 광학 XYZ(오른쪽·아래·전방): ' + optical
+                      + ('\n' + execution.detail if execution else
+                         '\n경로 미리보기 준비 · 실제 기체 미연결' if prepared_plan else '\nNED 및 경로: 실측 입력 검증 대기'))
+            if mission:
+                detail += '\n경로 준비: ' + str(mission.get('reason', '상태 대기'))
+                missing = mission.get('missing')
+                if isinstance(missing, list) and missing:
+                    detail += '\n필요 조건: ' + ', '.join(str(item) for item in missing)
+                if prepared_plan and not rough_display and vector(mission.get('target_ned')):
+                    detail += '\n준비 목표 NED: ' + ', '.join(f'{value:.3f}' for value in mission['target_ned']) + ' m'
+                if mission.get('home_source') == 'manual_user':
+                    detail += '\n수동 출발점 · FC 위치 아님'
+                detail += '\n' + (execution.detail if execution else '기체 명령 전송 없음')
+            self.observer_policy.setText('짐벌 순찰 · 3× 추적 → 5.5× 관측 락 → 좌표 검증 → 경로 준비\n'
+                                         + ('Pi·FC 검증 후 별도 출발 요청' if execution else '실제 기체 명령 전송 없음'))
+            self.observer_detail.setText(self.observer_policy.text() + '\n' + detail)
+            card_state = ('미교정 추정 경로' if rough_display else
+                          '로컬 경로 초안' if local_preview and prepared_plan else
+                          '경로 재검증 필요' if prepared_plan and path_needs_revalidation else
+                          '경로 준비됨' if prepared_plan else '경로 대기')
+            self.observation_card.update_value(card_state,
+                                               str(mission.get('reason', '실측 좌표·기체 위치 검증 대기')))
+            path_reason = str(mission.get('reason', '카메라 교정·FC 위치 입력 확인'))
+            missing = mission.get('missing')
+            requirements = []
+            if isinstance(missing, list) and missing:
+                keys = list(dict.fromkeys(map(str, missing)))
+                labels = [MISSION_INPUT_LABELS.get(key, key) for key in keys]
+                path_reason += ' · 필요: ' + ', '.join(labels[:3])
+                if len(labels) > 3:
+                    path_reason += f' 외 {len(labels)-3}개'
+                requirements = [': '.join(MISSION_INPUT_GUIDANCE.get(key, (key, '입력값과 상태를 확인하세요.')))
+                                for key in keys]
+            configuration = []
+            revision = usb.get('field_profile_revision')
+            if isinstance(revision, str) and revision.strip():
+                configuration.append('현장 설정 ' + revision)
+            if type(usb.get('locator_enabled')) is bool:
+                configuration.append('좌표 추정 사용 설정' if usb['locator_enabled'] else '좌표 추정 꺼짐')
+            if configuration:
+                detail += '\n' + ' · '.join(configuration)
+            if hasattr(self, 'path_requirements'):
+                text = '\n'.join(requirements)
+                if text != self.path_requirements.toPlainText():
+                    self.path_requirements.setPlainText(text)
+                self.path_requirements.setVisible(bool(requirements))
+            summary = (path_state if prepared_plan else
+                       '영상·관측 상태 미수신 · 연결 점검 필요' if not usb else '실측 경로 대기 · ' + path_reason)
+            if rough_display:
+                assumptions = rough['assumptions']
+                zoom = assumptions.get('zoom')
+                zoom_text = f'{zoom:g}' if type(zoom) in (int, float) and math.isfinite(zoom) else '—'
+                summary += ('\n추정 XYZ ' + ', '.join(f'{value:.2f}' for value in prepared_world)
+                            + f" m · 거리 {rough['range_m']:.2f} m"
+                            + f" · 지름 {number(assumptions.get('diameter_m'), 2)} m"
+                            + f" · HFOV {number(assumptions.get('hfov_deg'), 0)}°"
+                            + f' · {zoom_text}× 가정'
+                            + '\n수동 출발점 ' + ', '.join(f'{value:g}' for value in rough['home_world'])
+                            + ' m · FC 위치 아님')
+                detail += '\n' + summary + '\n' + str(rough.get('reason', ''))
+            self.world_summary.setText(summary + ('\n' + ' · '.join(configuration) if configuration else ''))
+            self.world_summary.setToolTip(detail)
+            if usb.get('photo_test') is True:
+                diameter, hfov = usb.get('photo_test_diameter_m'), usb.get('photo_test_hfov_deg')
+                valid_assumptions = all(type(v) in (int, float) and math.isfinite(v)
+                                        for v in (diameter, hfov))
+                assumptions = (f'사진 시험 · 지름 {diameter:.2f} m · HFOV {hfov:g}° 가정'
+                               if valid_assumptions else '사진 시험 · 크기·화각 가정 미제공')
+                photo = node.current_photo_range(image)
+                detail += '\n' + assumptions + '\n' + (f"가정 거리 ≈ {photo['range_m']:.2f} m"
+                    if photo is not None else '가정 거리: 새 검출 대기')
+                detail += '\n가정 지름의 실제 풍선에 해당하는 거리 · 휴대폰까지의 실측 거리 아님 · 비행 좌표 사용 안 함'
+        else:
+            detail = (reason + '\n보정된 좌표 관측 대기' if node.preview_fallback_active
+                      else coordinate_status_text(observation, lock))
+            self.observer_detail.setText(self.observer_policy.text() + '\n' + detail)
+        self.target_label.setText(detail)
+        self.status_detail.setText(detail)
+        method = {'opencv': 'OpenCV 색상·형상 검출',
+                  'yolo_opencv': 'OpenCV 색상 ROI → YOLO 확인 → 윤곽 측정'}.get(
+                      usb.get('detector_backend'), '풍선 후보 검출 → 원본 윤곽 측정')
+        self.camera_status.setText(f"{method} · {reason}\n입력: {displayed_topic}")
+        if node.station_mode == 'usb' and 'processing_state' in usb:
+            self.camera_status.setText(self.camera_status.text() +
+                f"\n처리 {usb['processing_state']} · {number(usb.get('processing_ms'), 1)} ms · "
+                f"YOLO {usb.get('inference_calls', 0)}회")
+        self.camera_summary.setText(('영상 수신 중' if image is not None else '영상 수신 대기 / 과거 프레임 숨김')
+            + (' · 좌우반전 표시' if node.mirror_view else ' · 원본 방향 표시')
+            + '\n검출·좌표·제어는 원본 방향 기준'
+            + (f"\nYOLO 후보 {usb.get('yolo_proposals', 0)} · 윤곽 측정 "
+               f"{len(node.sensor_detections.detections) if node.sensor_detections is not None else 0}"
+               if node.station_mode == 'usb' and usb.get('detector_backend') == 'yolo_opencv' else ''))
+        if node.station_mode == 'usb':
+            gimbal = {'disabled': '영상만 · 짐벌 제어 꺼짐', 'waiting': '짐벌 제어 대기',
+                      'ready': '짐벌 제어 연결 · 새 표적 대기',
+                      'tracking': '풍선 조준 명령 중'}.get(usb.get('gimbal'),
+                '짐벌 제어 연결' if usb.get('gimbal') in ('idle', 'patrolling', 'centering',
+                    'zooming', 'locked', 'blocked', 'lock_lost', 'reacquiring') else '짐벌 상태 수신 대기')
+            gimbal_reason = usb.get('gimbal_reason')
+            if gimbal_reason == 'attitude received; physical tracking not verified':
+                gimbal_reason = '자세 수신 · 실제 중앙 정렬은 영상으로 확인'
+            if isinstance(gimbal_reason, str) and gimbal_reason:
+                gimbal += '\n' + gimbal_reason
+            if control:
+                phase = {'idle': '정지 / 표적 대기', 'patrolling': '순찰 이동', 'centering': '표적 중앙 조준',
+                         'tracking': '3× 추적', 'locked': '5.5× 관측 락', 'zooming': '줌 전환 대기',
+                         'reacquiring': '근처 재탐색', 'lock_lost': '락 표적 유실 · 락 해제 필요',
+                         'waiting': '상태 대기', 'blocked': '진행 차단'}.get(control.get('phase'), '상태 대기')
+                gimbal += '\n' + phase
+                requested = number(control.get('zoom_requested'), 1)
+                zoom = number(control.get('zoom'), 1)
+                gimbal += '\n추적 3× · 관측 락 5.5× · '
+                gimbal += (f'실제 줌 {zoom}× 확인' if control.get('zoom_confirmed') is True
+                           and type(control.get('zoom')) in (int, float) and math.isfinite(control['zoom'])
+                           and control['zoom'] > 0
+                           else f'{requested}× 요청 · 실제 줌 확인 대기')
+                if control.get('lock_requested') is True:
+                    gimbal += '\n관측 락 요청됨 · 실측 좌표 검증 후 경로 준비'
+            self.turret_feedback.setText(gimbal + '\n화면 반전은 제어축을 바꾸지 않음')
+        else:
+            self.turret_feedback.setText('짐벌 자세는 별도 피드백 필요 · 화면 반전은 제어축을 바꾸지 않음')
+        self.table.setRowCount(0)
+        for key, label in self.health_labels.items():
+            label.setText({'camera': '● 영상' if image is not None else '○ 영상 대기',
+                           'tracks': '● 좌표' if coordinate_valid else '○ 좌표 대기',
+                           'background': ('● Pi 실행 상태 수신' if execution and execution.status
+                                          else '○ Pi 실행 상태 대기' if execution else '○ 기체 경로 미연결')}.get(key, '○ 상태 미연결'))
+        ned = observation.get('ned') if coordinate_valid and node.station_mode != 'usb' else None
+        world = [ned[1], ned[0], -ned[2]] if vector(ned) else None
+        if node.station_mode == 'usb':
+            world = prepared_world
+        if hasattr(self, 'field_path'):
+            self.field_path.set_path(prepared_plan, world, path_state)
+        else:
+            self.flight_3d.set_path(prepared_plan, [], world, stale=not (prepared_plan or coordinate_valid))
+        if node.station_mode == 'usb' and not hasattr(self, 'field_path'):
+            self.flight_3d.summary.setText(f"World XYZ [m] · 준비 경로 {len(prepared_plan.get('samples', []))}점 · 기체 명령 전송 없음")
+        self.plot.tracks = [dict(id=1, position=world, observed=not bool(prepared_plan))] if world else []
+        self.plot.actual_path = []
+        self.plot.observation_path = [row['position'] for row in prepared_plan.get('samples', [])]
+        self.plot.update()
+        self.render_image()
+        if node.station_mode == 'sensor-sim' and hasattr(self, 'onboard_panel'):
+            self.onboard_panel.update_feed(*node.onboard_display())
+        if hasattr(self, 'coordinate_summary'):
+            self.coordinate_summary.setText(detail)
+        if hasattr(self, 'preflight'):
+            self._refresh_field(image, control)
+        if node.recorder.active:
+            row, key = node.station_recording_row(usb, observation, image)
+            if key != node.recorded_station_key and row['monotonic_ns'] - self.last_csv_write >= 100_000_000:
+                node.recorder.write('selected_target.csv', row)
+                node.recorded_station_key = key
+                self.last_csv_write = row['monotonic_ns']
+        self.refresh_recording()
+
+    def render_image(self):
+        self.tracking_only_box_drawn = False
+        self.yolo_proposal_box_drawn = False
+        self.visual_target_box_drawn = False
+        self.visual_target_label = ''
+        msg = self.node.display_image()
+        if msg is None:
+            self.camera_label.setText('영상 수신 대기 / 과거 프레임 숨김')
+            return
+        channels = {'rgb8': 3, 'bgr8': 3, 'mono8': 1}
+        if (msg.encoding not in channels or not 0 < msg.width <= 8192 or not 0 < msg.height <= 8192
+                or msg.step < msg.width * channels[msg.encoding] or len(msg.data) < msg.step * msg.height):
+            self.camera_label.setText('영상 형식 오류')
+            return
+        if self.rendered_image is not msg:
+            fmt = QtGui.QImage.Format_Grayscale8 if msg.encoding == 'mono8' else QtGui.QImage.Format_RGB888
+            image = QtGui.QImage(bytes(msg.data), msg.width, msg.height, msg.step, fmt).copy()
+            if msg.encoding == 'bgr8':
+                image = image.rgbSwapped()
+            if self.node.mirror_view:
+                image = image.mirrored(True, False)
+            self.pixmap = QtGui.QPixmap.fromImage(image)
+            self.rendered_image = msg
+        scaled = self.pixmap.scaled(self.camera_label.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.FastTransformation)
+        if self.node.preview_fallback_active:
+            self.camera_label.setPixmap(scaled)
+            return  # Uncalibrated preview must not inherit metric/aiming overlays.
+        proposals = self.node.yolo_proposals if self.node.station_mode == 'usb' else None
+        visual_target = self.node.display_visual_target(msg)
+        if (visual_target is None and proposals is not None and proposals.header.frame_id == msg.header.frame_id
+                and abs(image_stamp(proposals) - image_stamp(msg)) < 1e-6):
+            painter = QtGui.QPainter(scaled)
+            painter.setPen(QtGui.QPen(QtGui.QColor('#66b8ff'), 2))
+            for detection in proposals.detections:
+                box = detection.bbox
+                cx, cy, width, height = box.center.position.x, box.center.position.y, box.size_x, box.size_y
+                if (not all(math.isfinite(v) for v in (cx, cy, width, height))
+                        or width <= 0 or height <= 0 or not detection.results):
+                    continue
+                hypothesis = detection.results[0].hypothesis
+                if not math.isfinite(hypothesis.score) or not 0 <= hypothesis.score <= 1:
+                    continue
+                x = msg.width - cx - width / 2 if self.node.mirror_view else cx - width / 2
+                sx, sy = scaled.width() / msg.width, scaled.height() / msg.height
+                painter.drawRect(QtCore.QRectF(x * sx, (cy - height / 2) * sy, width * sx, height * sy))
+                painter.drawText(QtCore.QPointF(max(2., x * sx), max(14., (cy - height / 2) * sy - 3)),
+                                 f'ballon {hypothesis.score:.1%} / NO RANGE')
+                self.yolo_proposal_box_drawn = True
+            painter.end()
+        detections, tracking_only = self.node.display_detections()
+        if (detections is not None and detections.header.frame_id == msg.header.frame_id
+                and abs(image_stamp(detections) - image_stamp(msg)) < 1e-6):
+            painter = QtGui.QPainter(scaled)
+            painter.setPen(QtGui.QPen(QtGui.QColor('#ffca28' if tracking_only else '#72d6aa'), 2))
+            for detection in detections.detections:
+                box = detection.bbox
+                cx, cy, width, height = box.center.position.x, box.center.position.y, box.size_x, box.size_y
+                if not all(math.isfinite(v) for v in (cx, cy, width, height)) or width <= 0 or height <= 0:
+                    continue
+                x = msg.width - cx - width / 2 if self.node.mirror_view else cx - width / 2
+                sx, sy = scaled.width() / msg.width, scaled.height() / msg.height
+                painter.drawRect(QtCore.QRectF(x * sx, (cy - height / 2) * sy, width * sx, height * sy))
+                if tracking_only:
+                    painter.drawText(QtCore.QPointF(max(2., x*sx), max(14., (cy-height/2)*sy-3)),
+                                     'TRACK ONLY / NO RANGE')
+                    self.tracking_only_box_drawn = True
+            painter.end()
+        if visual_target is not None:
+            box = visual_target.bbox
+            cx, cy, width, height = box.center.position.x, box.center.position.y, box.size_x, box.size_y
+            predicted = visual_target.id == 'yolo_predicted'
+            painter = QtGui.QPainter(scaled)
+            pen = QtGui.QPen(QtGui.QColor('#ffca28' if predicted else '#72d6aa'), 2)
+            if predicted:
+                pen.setStyle(QtCore.Qt.DashLine)
+            painter.setPen(pen)
+            x = msg.width - cx - width / 2 if self.node.mirror_view else cx - width / 2
+            sx, sy = scaled.width() / msg.width, scaled.height() / msg.height
+            painter.drawRect(QtCore.QRectF(x * sx, (cy - height / 2) * sy, width * sx, height * sy))
+            metric_current = (detections is not None and bool(detections.detections) and not tracking_only
+                              and detections.header.frame_id == msg.header.frame_id
+                              and abs(image_stamp(detections) - image_stamp(msg)) < 1e-6)
+            self.visual_target_label = (f'ballon {visual_target.results[0].hypothesis.score:.1%} / '
+                                        + ('OBSERVED / ' + ('AIMING' if metric_current else 'NO RANGE')
+                                           if self.node.station_mode == 'ethernet'
+                                           else 'PREDICTED' if predicted else 'DETECTED'))
+            painter.drawText(QtCore.QPointF(max(2., x * sx), max(14., (cy - height / 2) * sy - 3)),
+                             self.visual_target_label)
+            painter.end()
+            self.visual_target_box_drawn = True
+        self.camera_label.setPixmap(scaled)
+
+
+def main(argv=None):
+    args = arguments(argv)
+    clear_opencv_qt_environment()
+    rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([sys.argv[0]])
+    node = StationNode(args.mode, args.image_topic, args.mirror_view, args.aiming_topic, args.preview_topic)
+    command = [sys.executable, '-m', 'balloon_locator.station_preflight',
+               '--pi-host', args.pi_host, '--telemetry-device', args.telemetry_device,
+               '--telemetry-baud', str(args.telemetry_baud)]
+    if args.mode == 'ethernet':
+        command += ['--image-topic', node.preview_topic if args.preview_topic else node.image_topic]
+    rehearsal_command = [sys.executable, '-m', 'balloon_locator.station_rehearsal',
+                         '--pi-host', args.pi_host, '--telemetry-device', args.telemetry_device,
+                         '--telemetry-baud', str(args.telemetry_baud), '--wait-for-start']
+    prepare_command = [sys.executable, '-m', 'balloon_locator.station_prepare',
+                       '--pi-host', args.pi_host, '--telemetry-device', args.telemetry_device,
+                       '--telemetry-baud', str(args.telemetry_baud), '--hold']
+    execution_command = ([sys.executable, '-m', 'balloon_locator.station_ground',
+                          '--config', args.execution_config, '--execute', '--pi-host', args.pi_host,
+                          '--telemetry-device', args.telemetry_device,
+                          '--telemetry-baud', str(args.telemetry_baud)] if args.execution_config else None)
+    window = StationDashboard(node, preflight_command=command, rehearsal_command=rehearsal_command,
+                              prepare_command=prepare_command, execution_config=args.execution_config,
+                              execution_command=execution_command)
+    if hasattr(window, 'preflight'):
+        app.aboutToQuit.connect(window.preflight.stop)
+        app.aboutToQuit.connect(window.rehearsal.stop)
+        app.aboutToQuit.connect(window.prepare.stop)
+        if window.execution:
+            app.aboutToQuit.connect(window.execution.stop)
+    previous = {sig: signal.signal(sig, lambda *_: window.close()) for sig in (signal.SIGINT, signal.SIGTERM)}
+    window.show()
+    try:
+        return app.exec_()
+    finally:
+        # Direct app.quit / exceptions also give the runner time to reap SSH.
+        # The event loop has stopped here, so hide before bounded final cleanup.
+        window.hide()
+        if hasattr(window, 'preflight'):
+            window.preflight.shutdown_after_event_loop()
+            window.rehearsal.shutdown_after_event_loop()
+            window.prepare.shutdown_after_event_loop()
+            if window.execution:
+                window.execution.shutdown_after_event_loop()
+        window.close()
+        node.recorder.close()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

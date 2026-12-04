@@ -11,10 +11,17 @@ from launch.actions import ExecuteProcess, OpaqueFunction, Shutdown, TimerAction
 
 
 WORKSPACE = Path(__file__).resolve().parents[3]
+SUPPORT = Path(__file__).resolve().parents[2]
+legacy_monitor = pytest.mark.skipif(
+    not (WORKSPACE / 'src/jol_perception/launch/monitor.launch.py').is_file(),
+    reason='upstream standalone monitor launch is not bundled; bundled entrypoint is intentionally disabled')
+legacy_sim = pytest.mark.skipif(
+    not (WORKSPACE / 'src/jol_sim/launch/sim.launch.py').is_file(),
+    reason='upstream standalone simulator launch is not bundled; bundled entrypoint is intentionally disabled')
 
 
-def load_launch(package, filename):
-    path = WORKSPACE / 'src' / package / 'launch' / filename
+def load_launch(package, filename, *, bundled=False):
+    path = (SUPPORT if bundled else WORKSPACE / 'src') / package / 'launch' / filename
     spec = importlib.util.spec_from_file_location(filename, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -78,12 +85,14 @@ def run_fake_launch(monkeypatch, tmp_path, *, fail=None, code=9, sim=False, over
 
 @pytest.mark.parametrize('role', ['tracker', 'camera', 'pointing'])
 @pytest.mark.parametrize('code', [0, 9])
+@legacy_monitor
 def test_required_monitor_exit_is_failure(monkeypatch, tmp_path, role, code):
     result, started = run_fake_launch(monkeypatch, tmp_path, fail=role, code=code)
     assert started and result == 1
 
 
 @pytest.mark.parametrize('role', ['rviz2', 'experiment_ui', None])
+@legacy_monitor
 def test_optional_or_orderly_shutdown_is_success(monkeypatch, tmp_path, role):
     result, started = run_fake_launch(monkeypatch, tmp_path, fail=role)
     assert started and result == 0
@@ -91,6 +100,7 @@ def test_optional_or_orderly_shutdown_is_success(monkeypatch, tmp_path, role):
 
 @pytest.mark.parametrize('role,code,expected', [
     ('gzserver', 9, 1), ('gzserver', 0, 1), ('gzclient', 9, 0), (None, 0, 0)])
+@legacy_sim
 def test_sim_server_required_client_optional(monkeypatch, tmp_path, role, code, expected):
     result, started = run_fake_launch(monkeypatch, tmp_path, sim=True, fail=role, code=code)
     assert started and result == expected
@@ -106,11 +116,13 @@ def test_sim_server_required_client_optional(monkeypatch, tmp_path, role, code, 
     ['observation:=true', 'observation_scene:=/missing/scene.json'],
     ['observation:=true', 'observation_standoff:=nan'],
 ])
+@legacy_monitor
 def test_invalid_configuration_starts_no_children(monkeypatch, tmp_path, arguments):
     result, started = run_fake_launch(monkeypatch, tmp_path, overrides=arguments)
     assert result == 1 and not started
 
 
+@legacy_monitor
 def test_disabled_camera_and_pointing_do_not_require_their_configuration(monkeypatch, tmp_path):
     result, started = run_fake_launch(monkeypatch, tmp_path, overrides=[
         'camera:=false', 'pointing:=false', 'turret_lead:=100',
@@ -118,8 +130,18 @@ def test_disabled_camera_and_pointing_do_not_require_their_configuration(monkeyp
     assert started and result == 0
 
 
+@legacy_monitor
 def test_observation_preview_can_start_and_exit_without_stopping_tracking(monkeypatch, tmp_path):
     # 관찰 미리보기는 비행 제어기가 아니므로 종료해도 기존 추적 노드는 유지한다.
     result, started = run_fake_launch(monkeypatch, tmp_path, fail='observation',
                                      overrides=['observation:=true'])
     assert started and result == 0
+
+
+@pytest.mark.parametrize('package,filename', [
+    ('jol_perception', 'monitor.launch.py'), ('jol_sim', 'sim.launch.py')])
+def test_bundled_legacy_entrypoint_requires_the_active_balloon_launcher(package, filename):
+    """The vendored helpers remain importable, but must not launch legacy nodes."""
+    module = load_launch(package, filename, bundled=True)
+    with pytest.raises(ValueError, match='ros2 launch balloon_locator gazebo.launch.py'):
+        module.generate_launch_description()

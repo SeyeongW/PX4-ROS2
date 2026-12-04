@@ -81,10 +81,17 @@ def test_wrappers_preserve_reused_node_runtime_guards(monkeypatch, physical_prof
     original = lambda kind, path='': {}
     module.aircraft_profile = original
     observed = []
+    before = deepcopy(physical_profile)
 
     def main(args=None):
         observed.append(args)
-        assert not module.aircraft_profile(stl_runtime.AIRCRAFT_TYPE, 'local.json').get('flight_parameters')
+        profile = module.aircraft_profile(stl_runtime.AIRCRAFT_TYPE, 'local.json')
+        if entrypoint == 'main_adapter':
+            # The adapter must retain the envelope it checks before sending setpoints.
+            assert profile['flight_parameters'] == before['flight_parameters']
+            profile['flight_parameters']['max_speed'] = 99.
+        else:
+            assert not profile.get('flight_parameters')
         # A guard in the original node must propagate through the wrapper.
         raise ValueError('simulation_time_required')
 
@@ -100,15 +107,17 @@ def test_wrappers_preserve_reused_node_runtime_guards(monkeypatch, physical_prof
         getattr(stl_runtime, entrypoint)(args=['--ros-args'])
     assert observed == [['--ros-args']]
     assert module.aircraft_profile is original
+    assert physical_profile == before
 
 
-@pytest.mark.parametrize('aircraft,fresh,mode,expected', [
-    (stl_runtime.AIRCRAFT_TYPE, True, 'live', stl_runtime.AIRCRAFT_LABEL),
-    (stl_runtime.AIRCRAFT_TYPE, True, 'locked_static_terminal', stl_runtime.AIRCRAFT_LABEL+' · 락 좌표 유지(가림)'),
-    (stl_runtime.AIRCRAFT_TYPE, False, 'live', 'original caption'),
-    ('tailsitter20cm_reference', True, 'live', 'original caption'),
+@pytest.mark.parametrize('aircraft,fresh,mode,coarse,expected', [
+    (stl_runtime.AIRCRAFT_TYPE, True, 'live', False, stl_runtime.AIRCRAFT_LABEL),
+    (stl_runtime.AIRCRAFT_TYPE, True, 'live', True, stl_runtime.AIRCRAFT_LABEL+' · 원거리 저신뢰 좌표 실험 · 접촉 미검증'),
+    (stl_runtime.AIRCRAFT_TYPE, True, 'locked_static_terminal', False, stl_runtime.AIRCRAFT_LABEL+' · 락 좌표 유지(가림)'),
+    (stl_runtime.AIRCRAFT_TYPE, False, 'live', False, 'original caption'),
+    ('tailsitter20cm_reference', True, 'live', False, 'original caption'),
 ])
-def test_ui_caption_override_preserves_status_detail_and_controls(aircraft, fresh, mode, expected):
+def test_ui_caption_override_preserves_status_detail_and_controls(aircraft, fresh, mode, coarse, expected):
     class Label:
         def text(self):
             return self.value
@@ -121,7 +130,8 @@ def test_ui_caption_override_preserves_status_detail_and_controls(aircraft, fres
             self.observer_policy = Label()
             self.static_buttons = {'static_preview': SimpleNamespace(setEnabled=lambda value: None)}
             self.node = SimpleNamespace(state_fresh=lambda topic: fresh,
-                packets={'static_status': {'aircraft_type': aircraft, 'coordinate_mode': mode}})
+                packets={'static_status': {'aircraft_type': aircraft, 'coordinate_mode': mode,
+                                          'coarse_range_experiment': coarse}})
             self.controls_refreshed = False
 
         def refresh_static_flight(self, now):

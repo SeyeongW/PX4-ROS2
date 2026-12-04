@@ -1,6 +1,8 @@
 # 설치·빌드·실행 명령
 
-모든 명령은 `PX4-ROS2/balloon_sim`에서 실행한다. 루트의 다른 착륙 프로젝트와 별도 워크스페이스다. 기본 실행은 Gazebo/PX4 SITL이며 실기체 장치나 SIYI 카메라에 연결하지 않는다.
+모든 명령은 `PX4-ROS2/balloon_sim`에서 실행한다. 루트의 다른 착륙 프로젝트와 별도 워크스페이스다.
+이 문서는 공통 빌드와 **MC 비행 시뮬레이션**을 설명한다. USB·Ethernet·항공기 없는 센서 시험의
+진입점은 [실행 모드 표](../README.md)를 따른다. 아래 `run_gazebo.sh`는 실물 카메라에 연결하지 않는다.
 
 ## 1. 환경
 
@@ -59,7 +61,10 @@ PX4 개발 도구가 이미 준비되어 있으면 `mkdir`·수동 clone·`ubunt
 ./tools/run_gazebo.sh
 ```
 
-이 명령이 Gazebo, PX4 SITL, MAVROS, 카메라 검출·좌표 추정, 미션, Qt UI, RViz를 실행한다. UI·RViz의 기존 디자인은 유지했다.
+이 명령이 Gazebo, PX4 SITL, MAVROS, 카메라 검출·좌표 추정, 미션, Qt UI, RViz를 실행한다.
+기본 카메라는1280×720·HFOV81°·15Hz인 `a8_mini_720p`다. 수평40m의30cm 풍선은 명목 약5.6px로,
+현재 좌표 추정의 최소8px보다 작다. 기본 실행에서 화면이 보인다고 락·발사도 가능하다는 뜻은 아니다.
+`camera_profile:=telephoto_reference`는 경로 제어를 분리 검사하는 가상 협각 조건이며 실제 A8 성능이 아니다.
 
 ```bash
 # GUI 없는 프로세스·센서 점검
@@ -72,10 +77,11 @@ PX4 개발 도구가 이미 준비되어 있으면 `mkdir`·수동 clone·`ubunt
 1. UI에서 탐지를 시작한다. 미검출 시 짐벌은 yaw 탐색을 한다.
 2. 좌표/카메라 상태가 유효하면 락한다. 락이 자동 경로 미리보기를 요청한다.
 3. FCU 자기 위치 기준 정합과 경로 검사가 끝나 발사 버튼이 활성화될 때 발사한다.
-4. 기체는 자기 출발점에서 3 m 수직 상승하고 곡선을 따라 센서 락 목표 좌표에 도달해 대기한다.
-5. 비행 중단은 현재 위치에서 착륙을 요청한다. 프로그램 종료는 `Ctrl+C`다.
+4. 기체는 자기 출발점에서3m 수직 상승하고 곡선을 따라 센서 락 목표의 가상 게이트를 통과해5m 뒤에서 대기한다.
+5. 기본 게이트 임무의 중단·실패는 이륙점 복귀·착륙을 요청한다. 요청과 실제 완료를 UI 상태로 구분한다. 프로그램 종료는 `Ctrl+C`다.
 
-락·발사 조건이 안 맞으면 UI 이유를 확인한다. 준비 검사를 우회하거나 Gazebo 정답 좌표를 대신 주입하지 않는다. 기본은 가상 목표점 도달이며 게이트 통과/이륙점 귀환 임무가 아니다.
+락·발사 조건이 안 맞으면 UI 이유를 확인한다. 준비 검사를 우회하거나 Gazebo 정답 좌표를 대신 주입하지 않는다.
+현재 프로파일의 `target_is_pass_through_gate=true`, `gate_exit_distance=5`를 사용하며 과거 목표점 대기 조건과 구분한다.
 
 ### 기존 외부 빌드 재사용
 
@@ -107,7 +113,7 @@ PX4 root에는 `build/px4_sitl_default/etc`와 Classic 모델 템플릿이 필�
 source /opt/ros/humble/setup.bash
 source install/local_setup.bash
 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 \
-  PYTHONPATH="$PWD/balloon_locator:$PYTHONPATH" \
+  PYTHONPATH="$PWD/balloon_locator:$PWD/support/jol_perception:$PWD/support/jol_sim:$PYTHONPATH" \
   python3 -m pytest balloon_locator/test -q -p no:cacheprovider
 bash -n tools/run_gazebo.sh tools/build_workspace.sh tools/build_px4.sh
 ```

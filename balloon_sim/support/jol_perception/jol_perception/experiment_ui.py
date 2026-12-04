@@ -57,7 +57,10 @@ CSV_FIELDS = ['wall_time', 'monotonic_ns', 'sim_stamp', 'status_stamp', 'track_s
               'selected_fusion_current_valid', 'lidar_minus_fused_stamp_s', 'parse_error_count',
               'static_phase', 'ned_x_m', 'ned_y_m', 'ned_z_m', 'takeoff_height_m',
               'flight_tracking_error_m', 'drone_x_m', 'drone_y_m', 'drone_z_m',
-              'camera_centered', 'camera_alignment_error_deg', 'gimbal_tracking']
+              'camera_centered', 'camera_alignment_error_deg', 'gimbal_tracking',
+              'coordinate_frame', 'coordinate_valid', 'coordinate_reason',
+              'optical_x_m', 'optical_y_m', 'optical_z_m', 'range_m',
+              'photo_range_m', 'photo_range_basis', 'result_source_sequence']
 
 
 def utc_now():
@@ -158,7 +161,7 @@ class SessionRecorder:
                 self.handles[name] = (self.directory/name).open('x', encoding='utf-8', newline='', buffering=1)
             self.csv = csv.DictWriter(self.handles['selected_target.csv'], fieldnames=CSV_FIELDS)
             self.csv.writeheader()
-            self.manifest = dict(format_version=3, created_utc=utc_now(), use_sim_time=use_sim_time,
+            self.manifest = dict(format_version=4, created_utc=utc_now(), use_sim_time=use_sim_time,
                     clocks={'sim_stamp': 'ROS clock seconds; simulation time only if use_sim_time=true',
                             'stamp': 'source message acquisition/status stamp in ROS seconds',
                             'monotonic_ns': 'local monotonic receive/write clock, not a ROS stamp',
@@ -174,7 +177,8 @@ class SessionRecorder:
                                'lidar_minus_fused_stamp_s': 'displayed LiDAR state stamp minus displayed fusion state stamp; exposure and valid replay states retain their own stamps',
                                'control_status_age_s': 'ROS now minus pointing status stamp'},
                     raw_bag_included=False, csv_hz_max=10,
-                    telemetry_topics=TOPICS, pointcloud_subscription=False, context=context or {})
+                    telemetry_topics=dict(TOPICS, **(context or {}).get('telemetry_topics', {})),
+                    pointcloud_subscription=False, context=context or {})
             with (self.directory/'manifest.json').open('x', encoding='utf-8') as stream:
                 json.dump(self.manifest, stream, ensure_ascii=False, allow_nan=False, indent=2)
             return True
@@ -1823,7 +1827,15 @@ class Dashboard(QtWidgets.QMainWindow):
         if node.static_flight_mode:
             self.refresh_static_readouts(row)
         self.plot.update()
-        recorder = node.recorder
+        now = row['monotonic_ns']
+        if now-self.last_csv_write >= 100_000_000:
+            node.recorder.write('selected_target.csv', row)
+            self.last_csv_write = now
+        self.refresh_recording()
+
+    def refresh_recording(self):
+        """Shared recorder state for flight and sensor-only dashboards."""
+        recorder = self.node.recorder
         self.record_button.setText('UI 기록 종료' if recorder.active else 'UI 기록 시작')
         tone(self.record_button, 'warning' if recorder.active else 'neutral')
         self.record_badge.setText('●  UI 기록 중' if recorder.active else '○  UI 기록 대기')
@@ -1841,11 +1853,6 @@ class Dashboard(QtWidgets.QMainWindow):
             text = f'기록 중 · {recorder.directory} · {recorder.rows}행' if recorder.active else '기록 대기'
             self.record_label.setText(text+' · JSONL / CSV · 원시 rosbag은 별도 녹화')
             self.record_label.setStyleSheet('color:#c8d4e1;')
-        now = row['monotonic_ns']
-        if now-self.last_csv_write >= 100_000_000:
-            recorder.write('selected_target.csv', row)
-            self.last_csv_write = now
-
     def refresh_static_readouts(self, row):
         """단일 정적 센서 좌표와 실제 드론 궤적만 표시한다. 정답 좌표는 구독하지 않는다."""
         node = self.node
@@ -1948,6 +1955,8 @@ class Dashboard(QtWidgets.QMainWindow):
                 image = QtGui.QImage(bytes(msg.data), msg.width, msg.height, msg.step, fmt).copy()
                 if msg.encoding == 'bgr8':
                     image = image.rgbSwapped()
+                if getattr(node, 'mirror_view', False):
+                    image = image.mirrored(True, False)
                 self.pixmap = QtGui.QPixmap.fromImage(image)
                 self.last_image_sequence = node.image_sequence
                 self.rendered_image = msg
@@ -1964,6 +1973,8 @@ class Dashboard(QtWidgets.QMainWindow):
                 if x+w <= msg.width and y+h <= msg.height and (size is None or size == [msg.width, msg.height]):
                     # 박스는 원본 영상과 같은 노출이다. 선은 축소 후 그려 작은 표적도 보이게 한다.
                     sx, sy = scaled.width()/msg.width, scaled.height()/msg.height
+                    if getattr(node, 'mirror_view', False):
+                        x = msg.width - 1 - x - w
                     painter = QtGui.QPainter(scaled)
                     painter.setPen(QtGui.QPen(QtGui.QColor('#ffca28'), 2.5))
                     painter.drawRect(QtCore.QRectF(x*sx, y*sy, w*sx, h*sy))

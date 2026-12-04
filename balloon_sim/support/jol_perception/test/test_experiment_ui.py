@@ -439,7 +439,7 @@ class ExperimentUITests(unittest.TestCase):
         self.node.start_recording(self.directory.name)
         directory = self.node.recorder.directory
         manifest = json.loads((directory/'manifest.json').read_text())
-        self.assertEqual(manifest['format_version'], 3)
+        self.assertEqual(manifest['format_version'], 4)
         self.assertEqual(manifest['context']['raw_bag_uri'], '/known/recordings/test_trial')
         self.assertFalse(manifest['context']['raw_bag_uri_verified'])
         self.assertIsNone(manifest['context']['reported_model'])

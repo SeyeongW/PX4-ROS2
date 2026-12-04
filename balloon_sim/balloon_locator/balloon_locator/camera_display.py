@@ -4,6 +4,28 @@ import math
 import time
 
 
+COORDINATE_TOPICS = {'observation': '/balloon/status', 'lock': '/balloon/bridge_status'}
+
+
+def coordinate_status_text(observation, lock):
+    """Keep current measurements and the immutable mission target visibly distinct."""
+    def xyz(value):
+        if (not isinstance(value, (list, tuple)) or len(value) != 3
+                or any(type(v) not in (int, float) or not math.isfinite(v) for v in value)):
+            return '미제공'
+        return ', '.join(f'{v:.3f}' for v in value) + ' m'
+    drift = lock.get('target_drift_m')
+    drift_text = f'{drift:.3f} m' if type(drift) in (int, float) and math.isfinite(drift) else '미제공'
+    frozen = ('경로 고정 NED: ' + xyz(lock.get('locked_ned')) if 'locked_ned' in lock else
+              '경로 고정 기체 EKF NED: ' + xyz(lock.get('target_ned') if lock.get('locked') else None))
+    return ('원시 관측 NED: ' + xyz(observation.get('raw_ned'))
+            + '\n필터 관측 NED: ' + xyz(observation.get('ned'))
+            + (' · 유효' if observation.get('valid') is True else ' · 유효하지 않은 후보 / 대기')
+            + '\n' + frozen
+            + '\n고정점 편차: ' + drift_text + ' · 상태: '
+            + str(lock.get('target_lock_state', 'locked' if lock.get('locked') else 'unlocked')))
+
+
 def image_stamp(message):
     return message.header.stamp.sec + message.header.stamp.nanosec * 1e-9
 
@@ -25,13 +47,46 @@ def camera_node(base):
             self.onboard_frames = {}
             self.onboard_observation = {}
             self.onboard_observation_received = None
+            self.coordinate_packets = {}
             super().__init__(**kwargs)
+            self.mirror_view = bool(self.declare_parameter('mirror_view', True).value)
             qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
             for kind, suffix in (('raw', 'image_raw'), ('annotated', 'annotated')):
                 self.create_subscription(Image, '/jol/onboard_camera/' + suffix,
                     lambda msg, kind=kind: self.receive_onboard_image(kind, msg), qos)
             self.create_subscription(String, '/jol/onboard_camera/observation',
                                      self.receive_onboard_observation, 1)
+            for kind, topic in COORDINATE_TOPICS.items():
+                self.create_subscription(String, topic,
+                    lambda msg, kind=kind: self.receive_coordinate_status(kind, msg), 1)
+
+        def recording_context(self):
+            context = super().recording_context()
+            context['telemetry_topics'] = dict(context.get('telemetry_topics', {}), **COORDINATE_TOPICS)
+            return context
+
+        def receive_coordinate_status(self, kind, message):
+            try:
+                packet = json.loads(message.data, parse_constant=lambda _: None)
+                stamp = packet.get('stamp') if isinstance(packet, dict) else None
+                if type(stamp) not in (float, int) or not math.isfinite(stamp):
+                    raise ValueError('invalid_status_stamp')
+                self.coordinate_packets[kind] = (packet, time.monotonic_ns())
+                self.recorder.write('telemetry.jsonl', dict(self.clocks(),
+                    topic=COORDINATE_TOPICS[kind],
+                    data=packet))
+            except (ValueError, TypeError):
+                self.coordinate_packets.pop(kind, None)
+
+        def coordinate_status(self):
+            current = {}
+            now = self.clocks()['sim_stamp']
+            for kind, (packet, received) in self.coordinate_packets.items():
+                if (-.05 <= now - packet['stamp'] <= self.stale_timeout
+                        and 0 <= time.monotonic_ns() - received <= self.stale_timeout * 1e9):
+                    current[kind] = packet
+            mission = self.packets.get('static_status', {}) if self.state_fresh('static_status') else {}
+            return current.get('observation', {}), current.get('lock', mission)
 
         def check_clock(self):
             previous = self.last_ros_stamp
@@ -40,6 +95,7 @@ def camera_node(base):
                 self.onboard_frames.clear()
                 self.onboard_observation = {}
                 self.onboard_observation_received = None
+                self.coordinate_packets.clear()
 
         def receive_onboard_image(self, kind, message):
             self.check_clock()
@@ -154,6 +210,11 @@ def camera_dashboard(base):
             panels = self.content_splitter.widget(0)
             panels.insertWidget(1, self.onboard_panel)
             panels.setSizes([400, 400, 480])
+            self.coordinate_summary = QtWidgets.QLabel()
+            self.coordinate_summary.setObjectName('coordinateStabilitySummary')
+            self.coordinate_summary.setWordWrap(True)
+            self.coordinate_summary.setTextFormat(QtCore.Qt.PlainText)
+            self.world_summary.parentWidget().layout().addWidget(self.coordinate_summary)
             self.refresh()
 
         def refresh(self):
@@ -161,6 +222,7 @@ def camera_dashboard(base):
             if not hasattr(self, 'onboard_panel'):
                 return
             self.onboard_panel.update_feed(*self.node.onboard_display())
+            self.coordinate_summary.setText(coordinate_status_text(*self.node.coordinate_status()))
             if not current_frame(self.node.display_image(), self.node.received.get('image'),
                                  self.node.clocks()['sim_stamp'], self.node.stale_timeout):
                 self.camera_label.setText('영상 수신 대기 / 과거 프레임 숨김')
