@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """온보드: 위방향 카메라로 풍선 검출 → (detected, dx_px, dy_px, radius_px) UDP 송신.
 
+검출기: 기본은 Hailo-8 YOLO(--hef, 기본 ~/balloon.hef). --hsv를 주면 아래 HSV 색 검출 사용.
+
 색 지정 방법 (--hsv-ranges):
   [lo_H lo_S lo_V hi_H hi_S hi_V] 6개씩, 여러 범위는 붙여서 12개·18개···
   빨강처럼 H=0/180 갈라진 색은 범위 두 쌍(12개) 사용.
@@ -33,6 +35,7 @@ import socket
 import struct
 import sys
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -68,6 +71,13 @@ class Picamera2Capture:
 
 
 def run(args):
+    yolo = None
+    if not args.hsv:
+        if not Path(args.hef).expanduser().is_file():
+            sys.exit(f'모델 파일 없음: {args.hef} (--hef로 경로 지정, HSV로 돌리려면 --hsv)')
+        from hailo_detector import HailoYolo
+        yolo = HailoYolo(str(Path(args.hef).expanduser()), conf=args.conf, classes=args.classes)
+
     if args.picamera2:
         cap = Picamera2Capture(args.width, args.height, args.fps)
     else:
@@ -79,10 +89,6 @@ def run(args):
         cap.set(cv2.CAP_PROP_FPS, args.fps)
 
     ranges = parse_hsv_ranges(args.hsv_ranges)
-    yolo = None
-    if args.hef:
-        from hailo_detector import HailoYolo
-        yolo = HailoYolo(args.hef, conf=args.conf, classes=args.classes)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     dst = (args.host, args.port)
@@ -185,8 +191,10 @@ def main():
                     help='원형도 하한 [0-1]')
     ap.add_argument('--min-fill',        type=float, default=0.55,
                     help='채움비 하한 [0-1]')
-    ap.add_argument('--hef', default='',
-                    help='Hailo-8 YOLO 모델(.hef, NMS 포함) 경로. 주면 HSV 대신 YOLO로 검출 (--hsv-ranges 등 무시)')
+    ap.add_argument('--hef', default=str(Path.home() / 'balloon.hef'),
+                    help='Hailo-8 YOLO 모델(.hef, NMS 포함) 경로. 기본 검출기 (기본값: ~/balloon.hef)')
+    ap.add_argument('--hsv', action='store_true',
+                    help='YOLO 대신 HSV 색 검출 사용 (--hsv-ranges, --min-circularity, --min-fill 적용)')
     ap.add_argument('--conf', type=float, default=0.3, help='YOLO 신뢰도 하한 [0-1]')
     ap.add_argument('--classes', type=int, nargs='+', default=None, metavar='ID',
                     help='YOLO에서 풍선으로 볼 클래스 ID (기본: 전부)')
