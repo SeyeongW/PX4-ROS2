@@ -63,6 +63,7 @@ MIN_FILL = 0.55                                                       # 채움�
 DETECTOR = 'yolo'                                                     # yolo: Hailo-8 .hef 모델, hsv: 색 검출(--hsv-ranges 등)
 HEF_PATH = str(Path.home() / 'balloon.hef')                           # Hailo-8 YOLO 모델(.hef, NMS 포함) 경로
 CONF = 0.3                                                            # YOLO 신뢰도 하한 [0-1]
+IOU = 0.45                                                            # NMS IoU 기준 [0-1] (NMS 없는 HEF일 때)
 CLASSES = None                                                        # YOLO에서 표적으로 볼 클래스 ID (기본: 전부)
 
 
@@ -94,7 +95,7 @@ class Picamera2Capture:
 
 
 # ── Hailo-8 YOLO (.hef) ─────────────────────────────────────────────────
-# HailoRT NMS가 HEF에 포함된 모델(Hailo Model Zoo/DFC 기본 YOLO 컴파일) 전용.
+# 출력 1개(HailoRT NMS 포함 HEF)와 YOLOv8/YOLO11 원본 출력 6개(NMS 없는 HEF, CPU에서 디코딩+NMS) 둘 다 지원.
 # NMS 출력 (FLOAT32, by-class): results[name][배치][클래스] = (N, 5) [y_min, x_min, y_max, x_max, score],
 # 좌표는 모델 입력(레터박스 포함) 기준 0~1 정규화.
 # (x0, y0, x1, y1, score, class_id) 원본 프레임 픽셀 좌표
@@ -129,34 +130,89 @@ def decode_nms(by_class, in_w: int, in_h: int, s: float, px: int, py: int,
     return out
 
 
+def decode_raw_yolo(outs, in_w: int, in_h: int, s: float, px: int, py: int, conf: float,
+                    classes: Optional[Sequence[int]], iou: float, reg_max: int = 16) -> List[Box]:
+    """NMS 없는 YOLOv8/YOLO11 HEF 출력(스케일별 박스 (H,W,4*reg_max) + 클래스 (H,W,nc)) -> 원본 프레임 박스.
+
+    박스는 DFL(16칸 softmax 기댓값)로 l,t,r,b 거리를 구하고, 클래스 점수가 0~1 밖이면 sigmoid를 적용한다.
+    """
+    groups = {}
+    for a in outs:
+        a = np.asarray(a, dtype=np.float32)
+        a = a.reshape(a.shape[-3:])
+        groups.setdefault(a.shape[:2], []).append(a)
+    xyxy, scores, cids = [], [], []
+    for (gh, gw), arrs in groups.items():
+        box = [a for a in arrs if a.shape[2] == 4 * reg_max]
+        cls = [a for a in arrs if a.shape[2] != 4 * reg_max]
+        if len(arrs) != 2 or len(box) != 1 or len(cls) != 1:
+            raise RuntimeError(f'YOLO 출력 형식을 알 수 없음: {[a.shape for a in arrs]}')
+        stride = in_w / gw
+        c = cls[0].reshape(-1, cls[0].shape[2])
+        if c.min() < 0 or c.max() > 1:
+            c = 1.0 / (1.0 + np.exp(-c))
+        if classes is not None:
+            keep_cls = np.zeros(c.shape[1], bool)
+            keep_cls[[k for k in classes if k < c.shape[1]]] = True
+            c = np.where(keep_cls, c, 0.0)
+        cid = c.argmax(1)
+        sc = c[np.arange(len(c)), cid]
+        idx = np.nonzero(sc >= conf)[0]
+        if idx.size == 0:
+            continue
+        d = box[0].reshape(-1, 4, reg_max)[idx]
+        d = np.exp(d - d.max(2, keepdims=True))
+        d = (d / d.sum(2, keepdims=True)) @ np.arange(reg_max, dtype=np.float32)   # (n, 4) l,t,r,b
+        ax = (idx % gw + 0.5) * stride
+        ay = (idx // gw + 0.5) * stride
+        xyxy.append(np.stack([ax - d[:, 0] * stride, ay - d[:, 1] * stride,
+                              ax + d[:, 2] * stride, ay + d[:, 3] * stride], 1))
+        scores.append(sc[idx])
+        cids.append(cid[idx])
+    if not xyxy:
+        return []
+    xyxy, scores, cids = np.concatenate(xyxy), np.concatenate(scores), np.concatenate(cids)
+    b = xyxy + cids[:, None] * 4096.0                         # 클래스별 NMS (클래스마다 좌표를 떨어뜨림)
+    keep = cv2.dnn.NMSBoxes(np.c_[b[:, :2], b[:, 2:] - b[:, :2]].tolist(), scores.tolist(), conf, iou)
+    out: List[Box] = []
+    for k in np.asarray(keep).reshape(-1):
+        x0, y0, x1, y1 = xyxy[k]
+        out.append(((x0 - px) / s, (y0 - py) / s, (x1 - px) / s, (y1 - py) / s, float(scores[k]), int(cids[k])))
+    out.sort(key=lambda bx: bx[4], reverse=True)
+    return out
+
+
 class HailoYolo:
-    def __init__(self, hef_path: str, conf: float = 0.3, classes: Optional[Sequence[int]] = None):
+    def __init__(self, hef_path: str, conf: float = 0.3, classes: Optional[Sequence[int]] = None,
+                 iou: float = 0.45):
         from hailo_platform import (HEF, ConfigureParams, FormatType, HailoStreamInterface,
                                     InferVStreams, InputVStreamParams, OutputVStreamParams, VDevice)
-        self.conf, self.classes = conf, (set(classes) if classes else None)
+        self.conf, self.classes, self.iou = conf, (set(classes) if classes else None), iou
         self._stack = ExitStack()
         hef = HEF(hef_path)
         self._dev = self._stack.enter_context(VDevice())
         ng = self._dev.configure(hef, ConfigureParams.create_from_hef(hef, interface=HailoStreamInterface.PCIe))[0]
         in_info = hef.get_input_vstream_infos()[0]
         out_infos = hef.get_output_vstream_infos()
-        if len(out_infos) != 1:
-            raise RuntimeError(f'HEF 출력이 {len(out_infos)}개: NMS가 포함된 HEF가 필요함 '
-                               f'({[o.name for o in out_infos]})')
-        self.in_name, self.out_name = in_info.name, out_infos[0].name
+        self.in_name, self.out_names = in_info.name, [o.name for o in out_infos]
+        self.nms_in_hef = len(out_infos) == 1          # 1개: HailoRT NMS 포함, 여러 개: 원본 출력 -> CPU에서 디코딩+NMS
         self.in_h, self.in_w = int(in_info.shape[0]), int(in_info.shape[1])
         self._pipe = self._stack.enter_context(InferVStreams(
             ng,
             InputVStreamParams.make(ng, format_type=FormatType.UINT8),
             OutputVStreamParams.make(ng, format_type=FormatType.FLOAT32)))
         self._stack.enter_context(ng.activate(ng.create_params()))
-        print(f'[hailo] {hef_path} 입력 {self.in_w}x{self.in_h}, 출력 {self.out_name}', flush=True)
+        mode = 'NMS 포함' if self.nms_in_hef else f'원본 출력 {len(out_infos)}개, CPU 디코딩+NMS'
+        print(f'[hailo] {hef_path} 입력 {self.in_w}x{self.in_h}, {mode}', flush=True)
 
     def detect(self, bgr: np.ndarray) -> List[Box]:
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)          # YOLO 학습 입력은 RGB
         img, s, px, py = letterbox(rgb, self.in_w, self.in_h)
         res = self._pipe.infer({self.in_name: img[np.newaxis]})
-        return decode_nms(res[self.out_name][0], self.in_w, self.in_h, s, px, py, self.conf, self.classes)
+        if self.nms_in_hef:
+            return decode_nms(res[self.out_names[0]][0], self.in_w, self.in_h, s, px, py, self.conf, self.classes)
+        return decode_raw_yolo([res[n] for n in self.out_names], self.in_w, self.in_h, s, px, py,
+                               self.conf, self.classes, self.iou)
 
     def close(self):
         self._stack.close()
@@ -168,7 +224,7 @@ def run(args):
         hef = Path(args.hef).expanduser()
         if not hef.is_file():
             raise RuntimeError(f'모델 파일 없음: {hef} (HEF_PATH 또는 --hef로 지정, HSV는 --detector hsv)')
-        yolo = HailoYolo(str(hef), conf=args.conf, classes=args.classes)
+        yolo = HailoYolo(str(hef), conf=args.conf, classes=args.classes, iou=args.iou)
     if args.camera == 'picamera2':
         try:
             cap = Picamera2Capture(args.width, args.height, args.fps)
@@ -296,6 +352,7 @@ def main(argv=None):
     ap.add_argument('--hef', default=HEF_PATH,
                     help='Hailo-8 YOLO 모델(.hef, NMS 포함) 경로')
     ap.add_argument('--conf', type=float, default=CONF, help='YOLO 신뢰도 하한 [0-1]')
+    ap.add_argument('--iou', type=float, default=IOU, help='NMS IoU 기준 [0-1] (NMS 없는 HEF일 때)')
     ap.add_argument('--classes', type=int, nargs='+', default=CLASSES, metavar='ID',
                     help='YOLO에서 표적으로 볼 클래스 ID (기본: 전부)')
     ap.add_argument('--display', action='store_true',
@@ -306,7 +363,7 @@ def main(argv=None):
             or not all(math.isfinite(v) for v in (args.min_radius,args.max_radius,args.min_circularity,args.min_fill))
             or not 0<args.min_radius<args.max_radius
             or not 0<args.min_circularity<=1 or not 0<args.min_fill<=1
-            or not 0<args.conf<=1):
+            or not 0<args.conf<=1 or not 0<args.iou<=1):
         ap.error('invalid_detector_configuration')
     try:parse_hsv_ranges(args.hsv_ranges)
     except ValueError as error:ap.error(str(error))
