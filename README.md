@@ -1,10 +1,18 @@
 # PX4–ROS2 카메라 레이싱 드론
 
-카메라로 풍선 표식의 위치를 추정하고, PX4/MAVROS로 생성 경로를 추종하는 Gazebo 시뮬레이션입니다. 작업 패키지는 [`balloon_sim`](balloon_sim/)입니다.
+카메라로 풍선 표식의 위치를 추정하고, PX4/MAVROS로 생성 경로를 추종하는 Gazebo 시뮬레이션입니다. 작업 패키지는 [`ground`](ground/)입니다.
 
 실물 지상국은 USB 짐벌 영상·GPU 탐지·3배/5.5배 추적·Pi/텔레메트리 점검과 30cm 가정
-추정 경로 표시를 제공합니다. 실행은 `balloon_sim/tools/run_field_station.sh`이며,
-교정된 비행 경로와 표시용 추정 경로를 구분합니다. [현재 실기체 실행 안내](balloon_sim/README.md)를 참고하세요.
+추정 경로 표시를 제공합니다. 실행은 `ground/tools/run_field_station.sh`이며,
+교정된 비행 경로와 표시용 추정 경로를 구분합니다. [현재 실기체 실행 안내](ground/README.md)를 참고하세요.
+
+| 위치 | 역할 |
+|---|---|
+| [`ground/`](ground/README.md) | 지상 짐벌 영상·탐지·좌표·경로 UI와 시뮬레이션 |
+| [`drone/`](drone/) | Pi 온보드 통신·비행 제어·Hailo/PiCamera2 탐지 코드 |
+
+드론 영상은 지상 UI로 수신하지 않습니다. 온보드 내부 영상처리는 별도이며, 실제 4로터
+테일시터 FC 설정·공통 좌표 교정·비행 준비 검증은 남아 있습니다.
 
 **현재 조건:** 사용자 STL 조립 기체·배터리 포함 총 2kg 가정, 멀티콥터 1대, 지름 30cm 정적 풍선 1개, 시스템 오른쪽 40m·높이 10m. LiDAR는 사용하지 않습니다.
 
@@ -51,16 +59,16 @@ Ubuntu 22.04, ROS 2 Humble, Gazebo Classic 11, MAVROS 및 패키지 의존성이
 
 ```bash
 git clone --branch main --single-branch https://github.com/SeyeongW/PX4-ROS2.git
-cd PX4-ROS2/balloon_sim
+cd PX4-ROS2/ground
 ./tools/build_px4.sh       # PX4·Gazebo 플러그인이 없을 때 최초 빌드
 ./tools/build_workspace.sh
 ./tools/run_tailsitter_sim.sh
 ```
 
-`run_tailsitter_sim.sh`는 기존 명령 호환 이름이며 기본 비행은 멀티콥터입니다. 기존 로컬 PX4 빌드를 사용하는 명령은 [패키지 실행 안내](balloon_sim/README.md)에 있습니다. 새 PC의 클린 빌드는 별도 비행 검증이 필요합니다. 실행 자료는 기본적으로 임시 저장하며, 명시적 `static_output:=/절대경로` 지정 시에만 보존합니다.
+`run_tailsitter_sim.sh`는 기존 명령 호환 이름이며 기본 비행은 멀티콥터입니다. 기존 로컬 PX4 빌드를 사용하는 명령은 [패키지 실행 안내](ground/README.md)에 있습니다. 새 PC의 클린 빌드는 별도 비행 검증이 필요합니다. 실행 자료는 기본적으로 임시 저장하며, 명시적 `static_output:=/절대경로` 지정 시에만 보존합니다.
 
 ## 남은 작업
 
 우선 40m에서 약 8px인 표적의 거리 관측성을 개선해야 합니다. A8 mini의 디지털줌을 광학줌으로 간주하지 않습니다. 실측 크기·내부 교정과 별도로 광학 해상도 또는 추가 거리 관측 수단 검토가 필요합니다. 노출시각 TF 대기/좌표 신선도, 새 속도에서 중단·복귀, 실제 FC 통신 단절과 의도적 게이트 미통과는 추가 검증 대상입니다. 실제 장비·노이즈·바람·코덱·지연·FC 버전·기체 물성은 미확인입니다. **온보드 검출은 유지하지만 시간 동기화가 없는 종말 영상 조향은 비활성화했습니다.** 구형 보조 검사 일부는 시험 입력·폴더 경로 누락으로 미검증입니다.
 
-[경로·제어 수식](balloon_sim/ALGORITHMS.md) · [실기체 준비](balloon_sim/HARDWARE_GUIDE.md) · [PX4 설정과 미확인 사항](balloon_sim/PX4_PARAMETERS.md)
+[경로·제어 수식](ground/ALGORITHMS.md) · [실기체 준비](ground/HARDWARE_GUIDE.md) · [PX4 설정과 미확인 사항](ground/PX4_PARAMETERS.md)
