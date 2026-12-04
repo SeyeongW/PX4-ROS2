@@ -17,20 +17,21 @@
 
 | 경로 | 설명 |
 | :--- | :--- |
-| **[`balloon_sim/`](balloon_sim/README.md)** | **지상 카메라 6-DOF UKF + 쿼드 테일시터(`SYS_AUTOSTART=1045`) 온보드 3D LOS/PN 비전 유도 시뮬레이션 패키지** (시뮬레이션 실행 방법 및 결과 수록) |
-| **[`balloon_sim/ALGORITHMS.md`](balloon_sim/ALGORITHMS.md)** | **`balloon_sim`에 적용된 수학적 알고리즘 및 제어·추정 수식 상세 문서** (6-DOF UKF, 비주얼 서보잉, 테일시터 SO(3) 자세·추력 분리 제어, 3D 비례항법 유도 등) |
-| **[`balloon_sim/HARDWARE_GUIDE.md`](balloon_sim/HARDWARE_GUIDE.md)** | **실기체(SIYI A8 mini + SiK 라디오 + 쿼드 테일시터 온보드) 전환 및 현장 운용 매뉴얼** |
-| **[`balloon_sim/PX4_PARAMETERS.md`](balloon_sim/PX4_PARAMETERS.md)** | **PX4 쿼드 테일시터(`SYS_AUTOSTART=13003/1045`, `CA_AIRFRAME=4`) 전체 파라미터 표 및 QGC 설정 파일** |
+| **[`ground/`](ground/README.md)** | **지상용**: 지상 PC ROS 2 패키지(SIYI 짐벌 + YOLO 검출 + 6-DOF UKF + MAVLink 좌표 송신)와 시뮬레이션 도구 |
+| **[`drone/`](drone/)** | **드론용** (ROS 없음, Raspberry Pi): 지상에서 받은 좌표로 비행(`tailsitter_onboard.py`) + 비행 중 Pi 카메라 Hailo-8 YOLO(.hef) 검출(`detector.py`, 모델 경로는 파일 맨 위 `HEF_PATH`). 실행: `./run_tailsitter.sh` |
+| **[`ground/ALGORITHMS.md`](ground/ALGORITHMS.md)** | **`ground`에 적용된 수학적 알고리즘 및 제어·추정 수식 상세 문서** (6-DOF UKF, 비주얼 서보잉, 테일시터 SO(3) 자세·추력 분리 제어, 3D 비례항법 유도 등) |
+| **[`ground/HARDWARE_GUIDE.md`](ground/HARDWARE_GUIDE.md)** | **실기체(SIYI A8 mini + SiK 라디오 + 쿼드 테일시터 온보드) 전환 및 현장 운용 매뉴얼** |
+| **[`ground/PX4_PARAMETERS.md`](ground/PX4_PARAMETERS.md)** | **PX4 쿼드 테일시터(`SYS_AUTOSTART=13003/1045`, `CA_AIRFRAME=4`) 전체 파라미터 표 및 QGC 설정 파일** |
 | `flight/` · `camera/` · `simulation/` · `gcs/` | 드론 비행 제어, 카메라 비전 처리, 시뮬레이션 환경 및 지상 관제(GCS) 관련 모듈 |
 
 ---
 
 ## 빠른 시작 (시뮬레이션 실행)
 
-현재 메인 시뮬레이션 패키지인 [`balloon_sim/`](balloon_sim/README.md) 실행 방법입니다:
+현재 메인 시뮬레이션 패키지인 [`ground/`](ground/README.md) 실행 방법입니다:
 
 ```bash
-cd balloon_sim
+cd ground
 
 # 1) 지상 카메라 탐색/UKF + 테일시터 비전 유도 시뮬레이션 실행
 ./tools/run_tailsitter_sim.sh
@@ -42,4 +43,4 @@ cd balloon_sim
 ./tools/plot_tailsitter_log.py
 ```
 
-자세한 실행 절차와 아키텍처는 **[`balloon_sim/README.md`](balloon_sim/README.md)** 및 **[`balloon_sim/ALGORITHMS.md`](balloon_sim/ALGORITHMS.md)**를 참고하세요.
+자세한 실행 절차와 아키텍처는 **[`ground/README.md`](ground/README.md)** 및 **[`ground/ALGORITHMS.md`](ground/ALGORITHMS.md)**를 참고하세요.
