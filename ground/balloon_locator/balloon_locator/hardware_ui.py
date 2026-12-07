@@ -37,6 +37,7 @@ NUMBER_FONT = 'JetBrains Mono'  # bundled in ../fonts (fixed-width live numbers)
 PLOT_FONTS = [UI_FONT, 'Noto Sans CJK KR', 'Noto Sans CJK JP', 'DejaVu Sans']
 XYZ_TICKS = 4       # max tick labels per axis on the 3-D path (labels that would overlap are thinned)
 XYZ_ZOOM = 1.2       # 3-D path box zoom inside its canvas (higher clips markers/labels)
+XYZ_OVERSCAN = (.12, 0., .0)   # 3-D axes extend past the canvas edge: left, bottom, right (fraction)
 
 
 def _font_directory():
@@ -274,7 +275,10 @@ class PathOverview(QtWidgets.QWidget):
     def _fit_axes(self, event=None):
         # Keep text-sized margins when opening details reduces the plot height.
         height = max(self.canvas.height(), 240)
-        self.canvas.figure.subplots_adjust(left=.02, right=.96, bottom=.02, top=1-22/height)
+        # Let the 3-D box use matplotlib's large built-in padding: overscan left/right/bottom,
+        # keep the title row at the top.
+        left, bottom, right = XYZ_OVERSCAN
+        self.xyz.set_position([-left, -bottom, 1+left+right, 1+bottom-22/height])
         self._fit_3d_ticks()
 
     def _fit_3d_ticks(self):
@@ -1480,9 +1484,9 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.field_media_splitter.setHandleWidth(6)
         self.field_media_splitter.addWidget(gimbal_panel)
         self.field_media_splitter.addWidget(path_panel)
-        self.field_media_splitter.setStretchFactor(0, 40)
-        self.field_media_splitter.setStretchFactor(1, 60)
-        self.field_media_splitter.setSizes([280, 420])
+        self.field_media_splitter.setStretchFactor(0, 32)
+        self.field_media_splitter.setStretchFactor(1, 68)
+        self.field_media_splitter.setSizes([240, 520])
         self.field_splitter.addWidget(self.field_media_splitter)
         status_column = QtWidgets.QWidget()
         status_layout = QtWidgets.QVBoxLayout(status_column)
