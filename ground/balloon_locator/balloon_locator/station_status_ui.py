@@ -162,6 +162,7 @@ VELOCITY_FILTER = (8., .3, 40.)      # m/s³, m/s, m/s²
 # ── 3-D attitude view ──
 ATTITUDE_PITCH_OFFSET_DEG = 0.       # extra display pitch; the 90 deg FC mounting is in airframe_status_ui.MESH_TO_BODY
 NUMBER_FONT = 'JetBrains Mono'       # fixed-width digits for live values (bundled, loaded by hardware_ui)
+NUMERIC_KEYS = ('speed', 'attitude', 'position', 'velocity')   # status rows that are numbers only
 ATTITUDE_VIEW_AZIMUTH_DEG = 35.      # chase camera: looking north (heading), rotated right
 ATTITUDE_VIEW_ELEVATION_DEG = 22.    # and looking down from above
 ATTITUDE_REPAINT_MS = 100            # ~10 Hz repaint while tracking/predicting
@@ -419,6 +420,7 @@ class StationStatusPanel(QtWidgets.QFrame):
                 name.setProperty('statusName',True)
                 value=QtWidgets.QLabel('—');value.setTextFormat(QtCore.Qt.PlainText)
                 value.setProperty('role','statusValue')
+                value.setProperty('numeric',key in NUMERIC_KEYS)
                 value.setWordWrap(True);value.setSizePolicy(QtWidgets.QSizePolicy.Ignored,QtWidgets.QSizePolicy.Preferred)
                 value.setAccessibleName(label);self.values[key]=value
                 for widget in (name,value):
@@ -462,7 +464,8 @@ class StationStatusPanel(QtWidgets.QFrame):
                 f'QLabel#stationStatusTitle {{ background:transparent; color:#aaaaaa; padding:6px 2px; font-size:{size}px; '
                 'font-weight:600; border-bottom:1px solid #45484d; } '
                 f'QLabel[statusName="true"] {{ color:#aaaaaa; font-size:{max(13,round(size*.9))}px; font-weight:600; }} '
-                f'QLabel[role="statusValue"] {{ color:#f5f5f5; font-family:"{NUMBER_FONT}"; font-size:{size}px; font-weight:500; }} '
+                f'QLabel[role="statusValue"] {{ color:#f5f5f5; font-size:{size}px; font-weight:500; }} '
+                f'QLabel[role="statusValue"][numeric="true"] {{ font-family:"{NUMBER_FONT}"; }} '
                 f'QLabel[statusBand] {{ padding:{padding}px 8px; }} '
                 'QLabel[statusBand="even"] { background:#2a2d31; } '
                 'QLabel[statusBand="odd"] { background:#26292d; } '
