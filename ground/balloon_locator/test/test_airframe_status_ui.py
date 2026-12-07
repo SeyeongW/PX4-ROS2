@@ -21,9 +21,9 @@ def test_fresh_evidence_shows_received_links_and_reported_health():
     assert all(states[k]['state'] == 'ok' for k in ('fc', 'pi', 'radio', 'gps', 'battery', 'imu', 'rc', 'motor_outputs'))
     assert states['fc']['text'] == '수신'
     assert all(states[k]['state'] == 'unknown' for k in (*PODS, 'camera', 'esc'))
-    assert COLORS['unknown'] == '#e8aa50'
+    assert COLORS['unknown'] == '#c9a75a'
     assert 'FC 출력 health와 별개' in states['esc']['reason']
-    assert '매핑' in states['P1']['reason']
+    assert '매핑' in states['M1']['reason']
 
 
 def complete_good_window(widget, p=None):
@@ -315,7 +315,7 @@ def test_real_user_stl_cached_once_and_no_timers(app, size):
     assert one.mesh_error is None
     assert one.image is two.image and not one.image.isNull()
     assert set(one.anchors) == set(PODS)
-    p1, p2, p3, p4 = (one.anchors[key] for key in ('P1', 'P2', 'P3', 'P4'))
+    p1, p2, p3, p4 = (one.anchors[key] for key in ('M1', 'M2', 'M3', 'M4'))
     assert p1[0] < p2[0] and p4[0] < p3[0] and p3[1] < p1[1]
     assert p1[1] == pytest.approx(p2[1]) and p3[1] == pytest.approx(p4[1])
     assert min(math.dist(a, b) for i, a in enumerate(one.anchors.values())

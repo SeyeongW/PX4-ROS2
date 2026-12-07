@@ -31,6 +31,16 @@ from .station_video_recorder import StationVideoRecorder
 
 USB_ACTIONS = {'static_start_acquisition': 'patrol', 'static_abort': 'stop',
                'static_lock': 'lock', 'static_unlock': 'unlock', 'static_preview': 'prepare'}
+APP_NAME = '벌새'   # window / header title
+
+
+def _tracking(widget, pixels):
+    """Letter spacing (Qt style sheets cannot set it): tight for display, open for captions."""
+    font = widget.font()
+    font.setLetterSpacing(QtGui.QFont.AbsoluteSpacing, pixels)
+    widget.setFont(font)
+
+
 CONNECTION_CHECKS = {'video': '영상', 'wifi': '네트워크', 'ssh': 'SSH', 'clock': '시간차',
                      'telemetry': '텔레메트리', 'fc': 'FC 준비'}
 MISSION_INPUT_GUIDANCE = {
@@ -1255,8 +1265,8 @@ class StationDashboard(camera_dashboard(Dashboard)):
         if node.station_mode == 'usb':
             self.refresh_timer.setInterval(33)
         label = {'usb': 'USB 실물', 'ethernet': 'Ethernet 실물', 'sensor-sim': '센서 시뮬레이션'}[node.station_mode]
-        self.setWindowTitle('풍선 관측 · ' + label)
-        self.findChild(QtWidgets.QLabel, 'titleLabel').setText('풍선 관측 / ' + label)
+        self.setWindowTitle(APP_NAME + ' · ' + label)
+        self.findChild(QtWidgets.QLabel, 'titleLabel').setText(APP_NAME + ' / ' + label)
         self.static_buttons['static_lock'].setText('좌표 송신 승인')
         self.static_buttons['static_unlock'].setText('좌표 송신 취소')
         self.static_buttons['static_lock'].setToolTip('현재 유효 NED 좌표를 고정하여 전송하도록 요청합니다. 기체 이륙 명령이 아닙니다.')
@@ -1284,7 +1294,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
 
     def _build_field_layout(self, preflight_command, rehearsal_command, prepare_command,
                             execution_config=None, execution_command=None, monitor_command=None):
-        self.setWindowTitle('실기체 관제')
+        self.setWindowTitle(APP_NAME)
         self.setMinimumSize(960, 700)
         self.resize(1440, 900)
         # Dark operational theme: near-black canvas, gray ladder, hairline rules, small radii.
@@ -1298,7 +1308,8 @@ class StationDashboard(camera_dashboard(Dashboard)):
                                           border-bottom:1px solid #45484d; }
             QLabel[role="linkBadge"] { background:transparent; color:#aaaaaa; border:1px solid #45484d; border-radius:4px;
                                        padding:5px 8px; font-size:12px; font-weight:600; }
-            QLabel#titleLabel { font-size:24px; font-weight:400; color:#f5f5f5; }
+            QLabel#titleLabel { font-size:28px; font-weight:400; color:#f5f5f5; }
+            QLabel[role="caption"] { color:#aaaaaa; font-size:11px; font-weight:600; padding-bottom:5px; }
             QLabel[checkState="pass"] { color:#f5f5f5; }
             QLabel[checkState="fail"] { color:#ff4136; }
             QLabel[checkState="stale"], QLabel[checkState="skip"] { color:#c9a75a; }
@@ -1342,8 +1353,15 @@ class StationDashboard(camera_dashboard(Dashboard)):
         layout.setSpacing(10)
         header = QtWidgets.QHBoxLayout()
         title = self.findChild(QtWidgets.QLabel, 'titleLabel')
-        title.setText('실기체 관제')
+        title.setText(APP_NAME)
+        _tracking(title, -0.6)
         header.addWidget(title)
+        subtitle = QtWidgets.QLabel('<span style="color:#2b5945">●</span>&nbsp;GROUND CONTROL STATION')
+        subtitle.setTextFormat(QtCore.Qt.RichText)
+        subtitle.setProperty('role', 'caption')
+        _tracking(subtitle, 1.5)
+        header.addSpacing(10)
+        header.addWidget(subtitle, 0, QtCore.Qt.AlignBottom)
         header.addStretch()
         self.connection_labels = {}
         for key, label in CONNECTION_CHECKS.items():
@@ -1364,6 +1382,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         video_title = box.itemAt(0).widget()
         video_title.setText('짐벌 카메라')
         video_title.setProperty('role', 'sectionTitle')
+        _tracking(video_title, .4)
         self.field_video_meta = box.itemAt(1).widget()
         self.field_video_meta.setText('미연결')
         self.field_video_meta.setWordWrap(False)
@@ -1414,6 +1433,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         path_layout.setSpacing(3)
         path_title = QtWidgets.QLabel('경로 · 2D / 3D')
         path_title.setProperty('role', 'sectionTitle')
+        _tracking(path_title, .4)
         path_layout.addWidget(path_title)
         self.field_path = PathOverview()
         self.field_path.canvas.setMinimumHeight(200)

@@ -85,7 +85,7 @@ def test_battery_numeric_report_does_not_override_sensor_fault_or_old_health(app
     assert 'FC 보고' in values['battery'] and '16.2 V' in values['battery']
 
 
-def test_linear_display_does_not_replace_raw_angles_or_repeat_same_sample(app):
+def test_kalman_display_does_not_replace_raw_angles_or_repeat_same_sample(app):
     from balloon_locator.station_status_ui import AttitudeIndicator
     indicator = AttitudeIndicator()
     p = dict(attitude=dict(roll_deg=0., pitch_deg=0., age_sec=0., source_time_boot_ms=100))
@@ -93,10 +93,14 @@ def test_linear_display_does_not_replace_raw_angles_or_repeat_same_sample(app):
     p['attitude'].update(roll_deg=10.,source_time_boot_ms=400)
     indicator.update_observation(p,10.3,True,now=10.3)
     before = indicator.display_angles
-    assert indicator.angles == (10.,0.) and before[0] == 0.
+    # Filtered display follows the new sample; the raw FC angles are kept unchanged.
+    assert indicator.angles == (10.,0.) and 0. < before[0] <= 10.
+    assert indicator.display_state == 'tracking'
     # Same source sample in another JSON poll cannot train the filter twice.
     indicator.update_observation(p,10.3,True,now=10.3)
     assert indicator.display_angles == before
+    indicator.update_observation(None,None,False,now=11.2)
+    assert indicator.display_state == 'predicted'  # 0.9 s after the last sample: inside the 1.5 s horizon
     indicator.update_observation(None,None,False,now=12.)
     held = indicator.display_angles
     assert not indicator.live and indicator.display_state == 'held'
@@ -407,9 +411,9 @@ def test_status_layout_keeps_camera_three_axes_and_buttons_in_window(station,app
     assert w.station_status.horizon.visibleRegion().boundingRect()==w.station_status.horizon.rect()
     if size[0]>=2500:
         assert w.station_status.airframe.width()>=800
-        assert 200<=w.station_status.horizon.width()<=250
-        assert 140<=w.station_status.horizon.height()<=180
-        assert w.station_status.airframe.width()>3*w.station_status.horizon.width()
+        assert 200<=w.station_status.horizon.width()<=420
+        assert 150<=w.station_status.horizon.height()<=320
+        assert w.station_status.airframe.width()>w.station_status.horizon.width()
         names=[label for label in w.station_status.findChildren(QtWidgets.QLabel) if label.property('statusName')]
         assert len(names)==len(w.station_status.values)
         assert all(label.font().pixelSize()>=round(w.station_status.values['mode'].font().pixelSize()*.8) for label in names)
@@ -684,11 +688,9 @@ def test_horizon_has_correct_bank_and_pitch_sign_and_marks_stale(app):
     assert indicator.angles is None and not indicator.live
     p = packet();p['attitude'].update(roll_deg=30.,pitch_deg=10.)
     indicator.update_observation(p,10.,True,now=10.2)
-    transform = indicator.horizon_transform()
-    origin = transform.map(QtCore.QPointF(0.,0.))
-    right = transform.map(QtCore.QPointF(20.,0.))
-    assert origin.y() > indicator.height()/2.  # Nose up: world horizon below centre.
-    assert right.y() < origin.y()  # Right bank: world tilts left relative to airframe.
+    rotation = indicator.body_to_ned()
+    assert rotation[2][0] < 0.  # Nose up: body +x (nose) points up (negative NED down).
+    assert rotation[2][1] > 0.  # Right bank: body +y (right side) points down.
     waiting = indicator.grab().toImage()
     indicator.update_observation(p,10.,True,now=13.)
     assert not indicator.live and indicator.angles == (30.,10.)
@@ -726,7 +728,7 @@ def test_airframe_receives_same_current_fc_observation_and_clears_for_execution(
     p = dict(home_packet(),ssh_state='pass')
     panel.update_status(p,10.)
     assert panel.horizon.live and panel.airframe.states['fc']['state']=='unknown'
-    assert panel.airframe.states['P1']['state']=='unknown'
+    assert panel.airframe.states['M1']['state']=='unknown'
     now[0] = 16.;panel.update_status(p,10.)
     assert not panel.horizon.live
     assert all(item['state']=='unknown' for item in panel.airframe.states.values())

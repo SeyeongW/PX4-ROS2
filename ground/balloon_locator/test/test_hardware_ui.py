@@ -94,7 +94,7 @@ def test_field_layout_uses_only_gimbal_video_with_collapsed_details(screen, mode
     topics = {subscription.topic_name for subscription in node.subscriptions}
     assert '/jol/onboard_camera/image_raw' not in topics
     assert '/jol/onboard_camera/annotated' not in topics
-    assert window.windowTitle() == '실기체 관제'
+    assert window.windowTitle() == '벌새'
     assert not window.field_details.isVisible()
     assert not window.turret_feedback.isVisible()
     assert not window.target_card.isVisible()

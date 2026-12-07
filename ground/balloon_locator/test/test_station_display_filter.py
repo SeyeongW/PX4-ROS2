@@ -147,3 +147,29 @@ def test_status_clock_rollback_pause_and_invalid_clock_cannot_revive_receipts(no
     good = {'fc': dict(state='ok', text='정상')}
     window.update(good, now=10., observation_ids={'fc': 1})
     assert window.update(good, now=now, observation_ids={'fc': 1})['fc']['state'] == 'unknown'
+
+
+def test_kalman_predicts_only_within_horizon_then_holds():
+    from balloon_locator.station_display_filter import KalmanDisplayValue, PREDICTION_HORIZON_SEC
+    f = KalmanDisplayValue(accel_sigma=5., meas_sigma=.2, max_rate=40.)
+    assert f.sample(0.)['state'] == 'unavailable'
+    for i in range(8):  # 2 m/s ramp sampled at 2 Hz
+        assert f.observe(i, i*.5, now=i*.5+.05)
+    last = 3.5
+    assert f.sample(last+.3)['state'] == 'tracking'
+    predicted = f.sample(last+1.)
+    assert predicted['state'] == 'predicted' and predicted['value'] == pytest.approx(9., abs=.2)
+    held = f.sample(last+PREDICTION_HORIZON_SEC+.1)
+    assert held['state'] == 'held' and held['value'] == pytest.approx(7., abs=.2)
+    assert f.sample(last+10.)['value'] == held['value']  # no further extrapolation
+
+
+def test_kalman_angles_wrap_and_duplicates_are_ignored():
+    from balloon_locator.station_display_filter import KalmanDisplayValue
+    f = KalmanDisplayValue(angular=True)
+    assert f.observe(170., 0., now=0.) and f.observe(-170., .5, now=.5)
+    assert not f.observe(-170., .5, now=.6)  # same source stamp
+    value = f.sample(.6)['value']
+    assert -180. <= value <= 180. and (value < -160. or value > 170.)
+    with pytest.raises(ValueError):
+        KalmanDisplayValue(meas_sigma=0.)
