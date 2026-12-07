@@ -35,8 +35,12 @@ APP_NAME = 'Hummingbird'   # window / header title
 UI_FONT = 'Pretendard'          # bundled in ../fonts (Hangul + Latin UI text)
 NUMBER_FONT = 'JetBrains Mono'  # bundled in ../fonts (fixed-width live numbers)
 PLOT_FONTS = [UI_FONT, 'Noto Sans CJK KR', 'Noto Sans CJK JP', 'DejaVu Sans']
-XYZ_TICKS = 4       # max tick labels per axis on the 3-D path (labels that would overlap are thinned)
-XYZ_ZOOM = 1.2       # 3-D path box zoom inside its canvas (higher clips markers/labels)
+XYZ_TICKS = 4       # tick labels per axis before a path is set
+XYZ_GRID_CELLS = 5  # 3-D path space is a cube of N x N x N grid cells
+XYZ_MARGIN = 1.2    # cube side = largest path extent x margin
+XYZ_MIN_SIDE_M = 5. # smallest cube side [m]
+XYZ_VIEW = (24, -60)  # default 3-D view (elevation, azimuth); double-click restores it
+XYZ_ZOOM = 1.0       # 3-D path box zoom inside its canvas (higher clips markers/labels)
 XYZ_OVERSCAN = (.12, 0., .0)   # 3-D axes extend past the canvas edge: left, bottom, right (fraction)
 
 
@@ -188,7 +192,9 @@ class PathOverview(QtWidgets.QWidget):
         from matplotlib.figure import Figure
         from matplotlib.font_manager import FontProperties
         from matplotlib.ticker import MaxNLocator
-        korean_font = FontProperties(family=PLOT_FONTS, size=9)
+        from matplotlib import font_manager
+        installed = {entry.name for entry in font_manager.fontManager.ttflist}
+        korean_font = FontProperties(family=[name for name in PLOT_FONTS if name in installed] or 'sans-serif', size=9)
         self._axis_font = korean_font
         self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 6), facecolor='#26292d'))
         self.canvas.setMinimumSize(360, 300)
@@ -209,8 +215,10 @@ class PathOverview(QtWidgets.QWidget):
         self.xyz.set(xlabel='X [m]', ylabel='Y [m]', zlabel='Z [m]')
         self.xyz.set_title('입체 경로 · XYZ', fontproperties=korean_font, loc='left', pad=2, color='#aaaaaa')
         self.xyz.set_proj_type('ortho')
-        self.xyz.view_init(elev=24, azim=-60)
-        self.xyz.disable_mouse_rotation()
+        self.xyz.view_init(elev=XYZ_VIEW[0], azim=XYZ_VIEW[1])
+        # Left-drag rotates the view; pan/zoom stay off so the grid cube keeps its size.
+        self.xyz.mouse_init(rotate_btn=1, pan_btn=[], zoom_btn=[])
+        self.canvas.mpl_connect('button_press_event', self._reset_view_on_double_click)
         self._xyz_ranges = None
         for axes in (self.xy, self.altitude, self.xyz):
             axes.set_facecolor('#26292d')
@@ -259,7 +267,7 @@ class PathOverview(QtWidgets.QWidget):
         self.summary.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         self._path_legend = ('<span style="color:#69b1ff">● 드론 출발점</span>　'
             '<span style="color:#ff8c91">× 경로 목표</span>　'
-            '<span style="color:#72d6aa">◇ 경로 끝</span>　· 3D 고정 시점')
+            '<span style="color:#72d6aa">◇ 경로 끝</span>　· 드래그 회전 · 더블클릭 초기화')
         self.legend = QtWidgets.QLabel(self._path_legend)
         self.legend.setWordWrap(True)
         self.legend.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
@@ -293,8 +301,10 @@ class PathOverview(QtWidgets.QWidget):
         center = [sum(bounds)/2 for bounds in self._xyz_ranges]
         for index, axis in enumerate((self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis)):
             low, high = axis.get_view_interval()
-            values = [value for value in MaxNLocator(nbins=XYZ_TICKS, steps=[1, 2, 5, 10]).tick_values(low, high)
-                      if low <= value <= high]
+            step = getattr(self, '_xyz_step', None)
+            values = ([low + i*step for i in range(XYZ_GRID_CELLS+1)] if step else
+                      [value for value in MaxNLocator(nbins=XYZ_TICKS, steps=[1, 2, 5, 10]).tick_values(low, high)
+                       if low <= value <= high])
             if self._xyz_ranges[index][0] == self._xyz_ranges[index][1]:
                 values = [center[index]]
             labels = axis.get_major_formatter().format_ticks(values)
@@ -310,6 +320,11 @@ class PathOverview(QtWidgets.QWidget):
                     selected.append(value)
                     previous = (x, y, width, height)
             axis.set_major_locator(FixedLocator(selected or [center[index]]))
+
+    def _reset_view_on_double_click(self, event):
+        if event.dblclick and event.inaxes is self.xyz:
+            self.xyz.view_init(elev=XYZ_VIEW[0], azim=XYZ_VIEW[1])
+            self.canvas.draw_idle()
 
     def set_path(self, plan, target=None, state='', *, show_camera=False, camera_axes=False, observation=None):
         points = [row['position'] for row in plan.get('samples', [])]
@@ -374,15 +389,24 @@ class PathOverview(QtWidgets.QWidget):
             self.altitude.relim()
             self.altitude.autoscale_view()
             self.altitude.margins(.12)
-            spans, self._xyz_ranges = [], []
+            # One grid cube for all axes: XYZ_GRID_CELLS cells of a round step (1, 2, 2.5, 5 x 10^n m).
+            self._xyz_ranges = [(min(p[axis] for p in visible), max(p[axis] for p in visible)) for axis in range(3)]
+            span = max(max(high-low for low, high in self._xyz_ranges)*XYZ_MARGIN, XYZ_MIN_SIDE_M)
+            raw = span/XYZ_GRID_CELLS
+            magnitude = 10.**math.floor(math.log10(raw))
+            step = next(m*magnitude for m in (1., 2., 2.5, 5., 10.) if m*magnitude >= raw-1e-9)
+            self._xyz_step = step
             for axis, setter in enumerate((self.xyz.set_xlim, self.xyz.set_ylim, self.xyz.set_zlim)):
-                low, high = min(p[axis] for p in visible), max(p[axis] for p in visible)
-                self._xyz_ranges.append((low, high))
-                span = max(high-low, 1.) * 1.2
-                center = (high+low)/2
-                setter(center-span/2, center+span/2)
-                spans.append(span)
-            self.xyz.set_box_aspect(spans, zoom=XYZ_ZOOM)
+                low, high = self._xyz_ranges[axis]
+                # X/Y centred on the path; Z starts at the lowest point (no empty space underground).
+                start = (math.floor(low/step)*step if axis == 2 else
+                         math.floor(((low+high)/2-step*XYZ_GRID_CELLS/2)/step)*step)
+                if start > low:
+                    start -= step
+                if start+step*XYZ_GRID_CELLS < high:
+                    start += step
+                setter(start, start+step*XYZ_GRID_CELLS)
+            self.xyz.set_box_aspect((1., 1., 1.), zoom=XYZ_ZOOM)
             self._fit_3d_ticks()
             z = [point[2] for point in points]
             summary = f'경로 길이 {distances[-1]:.1f} m · 고도 {min(z):.1f}–{max(z):.1f} m'
