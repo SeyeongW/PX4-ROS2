@@ -12,7 +12,7 @@ from balloon_locator.hardware_ui import CONNECTION_CHECKS, StationDashboard, Sta
 from balloon_locator.station_execution import load_config
 from balloon_locator.station_prepare import digest
 from test_field_execution import inputs
-from test_hardware_ui import fixed_local_path, frame, pump_until
+from test_hardware_ui import FakeLaunchVideo, fixed_local_path, frame, pump_until
 from test_station_execution_transport import config_for
 
 
@@ -35,7 +35,14 @@ def observe_locked_target(node, packet, **changes):
 
 
 @pytest.fixture
-def execution_screen(tmp_path, inputs):
+def execution_screen(tmp_path, inputs, monkeypatch):
+    from balloon_locator import hardware_ui
+    class PreparedVideo(FakeLaunchVideo):
+        def start(self, *args, **kwargs):
+            result = super().start(*args, **kwargs)
+            self.prepared = result
+            return result
+    monkeypatch.setattr(hardware_ui, 'StationVideoRecorder', PreparedVideo)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     rclpy.init(args=[])
     config = config_for(inputs)
@@ -44,6 +51,7 @@ def execution_screen(tmp_path, inputs):
     path.write_text(json.dumps(config))
     node = StationNode('usb')
     window = StationDashboard(node, start_timer=False, execution_config=str(path))
+    window.directory_input.setText(str(tmp_path / 'recordings'))
     window.show()
     app.processEvents()
     packet = fixed_local_path(node)
@@ -504,7 +512,7 @@ def active_execution(execution_screen, monkeypatch, request):
         node.receive_image(frame(node))
         status(window.execution)
         window.command('static_launch')
-        assert window.execution.start_sent
+        pump_until(lambda: window.execution.start_sent)
         binding = window._current_prepare_binding()
 
         def feed(at, *, offset=0., valid=True, stamp=None, phase='tracking', optical=True):

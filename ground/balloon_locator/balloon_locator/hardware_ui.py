@@ -10,6 +10,7 @@ import importlib.util
 import json
 import math
 import os
+from pathlib import Path
 import signal
 import sys
 import time
@@ -25,12 +26,13 @@ from vision_msgs.msg import Detection2DArray
 
 from jol_perception.experiment_ui import Dashboard, ExperimentNode, finite, number, vector
 from .camera_display import camera_dashboard, camera_node, coordinate_status_text, current_frame, image_stamp
+from .station_video_recorder import StationVideoRecorder
 
 
 USB_ACTIONS = {'static_start_acquisition': 'patrol', 'static_abort': 'stop',
                'static_lock': 'lock', 'static_unlock': 'unlock', 'static_preview': 'prepare'}
-CONNECTION_CHECKS = {'video': '영상', 'wifi': 'Wi-Fi', 'ssh': 'Pi SSH', 'clock': '시간차',
-                     'telemetry': '텔레메트리', 'fc': 'FC'}
+CONNECTION_CHECKS = {'video': '영상', 'wifi': '네트워크', 'ssh': 'Pi SSH', 'clock': '시간차',
+                     'telemetry': '텔레메트리', 'fc': 'FC 준비'}
 MISSION_INPUT_GUIDANCE = {
     'camera_calibration': ('카메라 교정', '현재 카메라의 실측 교정 파일을 적용하세요.'),
     'calibration_at_current_zoom': ('현재 줌 교정', '현재 5.5× 배율과 해상도에 맞는 교정을 적용하세요.'),
@@ -113,6 +115,27 @@ class CameraViewport(QtWidgets.QWidget):
         super().resizeEvent(event)
 
 
+def camera_view_xyz(point):
+    """Display camera-base forward/left/up as right/forward/up; never command data."""
+    return [0. if point[1] == 0 else -point[1], point[0], point[2]]
+
+
+def current_camera_observation(packet, received_ns):
+    """Only a fresh camera-base observation may appear beside the held path."""
+    observation = packet.get('rough_observation')
+    if not isinstance(observation, dict) or received_ns is None:
+        return None
+    age = observation.get('age_sec')
+    elapsed = (time.monotonic_ns() - received_ns) * 1e-9
+    if (observation.get('display_only') is not True
+            or observation.get('frame') != 'camera_base_z_up'
+            or not vector(observation.get('target_world'))
+            or type(age) not in (int, float) or not math.isfinite(age)
+            or age < 0 or elapsed < 0 or age + elapsed > .5):
+        return None
+    return observation
+
+
 class PathOverview(QtWidgets.QWidget):
     """Show one display-only path in XY, distance/Z and fixed XYZ views."""
     def __init__(self):
@@ -122,6 +145,7 @@ class PathOverview(QtWidgets.QWidget):
         from matplotlib.font_manager import FontProperties
         from matplotlib.ticker import MaxNLocator
         korean_font = FontProperties(family='Noto Sans CJK JP', size=8)
+        self._axis_font = korean_font
         self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 6), facecolor='#28292c'))
         self.canvas.setMinimumSize(360, 300)
         self.canvas.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
@@ -140,6 +164,7 @@ class PathOverview(QtWidgets.QWidget):
         self.xyz.set_proj_type('ortho')
         self.xyz.view_init(elev=24, azim=-60)
         self.xyz.disable_mouse_rotation()
+        self._xyz_ranges = None
         for axes in (self.xy, self.altitude, self.xyz):
             axes.set_facecolor('#28292c')
             axes.tick_params(colors='#c5c8cd', labelsize=8, pad=2)
@@ -153,12 +178,13 @@ class PathOverview(QtWidgets.QWidget):
                 axis.label.set_fontsize(9)
                 axis.set_major_locator(MaxNLocator(nbins=4))
                 axis.get_offset_text().set_color('#c5c8cd')
-        self.xyz.zaxis.set_major_locator(MaxNLocator(nbins=4))
         self.xyz.zaxis.label.set_color('#c5c8cd')
         self.xyz.zaxis.label.set_fontsize(9)
         for axis in (self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis):
+            axis.set_major_locator(MaxNLocator(nbins=2, steps=[1, 2, 5, 10]))
             axis.pane.set_facecolor('#28292c')
             axis.pane.set_edgecolor('#686a70')
+        self.xyz.yaxis.set_tick_params(pad=8)  # Separate X/Y values on nearly vertical paths.
         self.xy_line, = self.xy.plot([], [], color='#edbd63', linewidth=2)
         self.altitude_line, = self.altitude.plot([], [], color='#edbd63', linewidth=2)
         self.xyz_line, = self.xyz.plot([], [], [], color='#edbd63', linewidth=2)
@@ -171,22 +197,31 @@ class PathOverview(QtWidgets.QWidget):
             self.markers.append((self.xy.plot([], [], marker, label=label, **style)[0],
                                  self.xyz.plot([], [], [], marker, **style)[0]))
             self.altitude_markers.append(self.altitude.plot([], [], marker, **style)[0])
+        camera_style = dict(marker='s', color='#c6a0f6', markersize=8,
+                            markeredgewidth=1.5, linestyle='None', zorder=6)
+        self.camera_markers = (self.xy.plot([], [], label='카메라 원점', **camera_style)[0],
+                               self.xyz.plot([], [], [], **camera_style)[0])
+        observation_style = dict(marker='o', color='#68d5df', markersize=9,
+                                  markerfacecolor='none', markeredgewidth=1.5, linestyle='None', zorder=7)
+        self.observation_markers = (self.xy.plot([], [], **observation_style)[0],
+                                     self.xyz.plot([], [], [], **observation_style)[0])
         self.canvas.mpl_connect('resize_event', self._fit_axes)
         self._fit_axes()
         self.summary = QtWidgets.QLabel('경로 입력 대기')
         self.summary.setTextFormat(QtCore.Qt.PlainText)
         self.summary.setWordWrap(True)
         self.summary.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        legend = QtWidgets.QLabel('<span style="color:#69b1ff">● 드론 출발점</span>　'
-            '<span style="color:#ff8c91">× 풍선 목표</span>　'
+        self._path_legend = ('<span style="color:#69b1ff">● 드론 출발점</span>　'
+            '<span style="color:#ff8c91">× 경로 목표</span>　'
             '<span style="color:#72d6aa">◇ 경로 끝</span>　· 3D 고정 시점')
-        legend.setWordWrap(True)
-        legend.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.legend = QtWidgets.QLabel(self._path_legend)
+        self.legend.setWordWrap(True)
+        self.legend.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
         layout.addWidget(self.canvas, 1)
-        layout.addWidget(legend)
+        layout.addWidget(self.legend)
         layout.addWidget(self.summary)
         self.planned, self.actual, self.target = [], [], None
         self._signature = None
@@ -196,15 +231,57 @@ class PathOverview(QtWidgets.QWidget):
         height = max(self.canvas.height(), 240)
         self.canvas.figure.subplots_adjust(left=.13, right=.89, bottom=(72 if height < 300 else 65)/height,
             top=1-30/height, hspace=110/max(height-150, 1), wspace=.55)
+        self._fit_3d_ticks()
 
-    def set_path(self, plan, target=None, state=''):
+    def _fit_3d_ticks(self):
+        """Thin only 3D labels that cannot fit along their projected axis."""
+        from matplotlib.ticker import FixedLocator, MaxNLocator
+        from mpl_toolkits.mplot3d import proj3d
+        if self._xyz_ranges is None:
+            return
+        self.xyz.apply_aspect()
+        projection = self.xyz.get_proj()
+        renderer = self.canvas.get_renderer()
+        center = [sum(bounds)/2 for bounds in self._xyz_ranges]
+        for index, axis in enumerate((self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis)):
+            low, high = axis.get_view_interval()
+            values = [value for value in MaxNLocator(nbins=2, steps=[1, 2, 5, 10]).tick_values(low, high)
+                      if low <= value <= high]
+            if self._xyz_ranges[index][0] == self._xyz_ranges[index][1]:
+                values = [center[index]]
+            labels = axis.get_major_formatter().format_ticks(values)
+            font = axis.get_major_ticks(1)[0].label1.get_fontproperties()
+            selected, previous = [], None
+            for value, label in zip(values, labels):
+                point = list(center)
+                point[index] = value
+                x, y = self.xyz.transData.transform(proj3d.proj_transform(*point, projection)[:2])
+                width, height, _ = renderer.get_text_width_height_descent(label, font, ismath=False)
+                if (previous is None or abs(x-previous[0]) >= max(width, previous[2])+2
+                        or abs(y-previous[1]) >= max(height, previous[3])+2):
+                    selected.append(value)
+                    previous = (x, y, width, height)
+            axis.set_major_locator(FixedLocator(selected or [center[index]]))
+
+    def set_path(self, plan, target=None, state='', *, show_camera=False, camera_axes=False, observation=None):
         points = [row['position'] for row in plan.get('samples', [])]
         times = [row.get('time_s') for row in plan.get('samples', [])]
-        signature = (tuple(tuple(point) for point in points), tuple(times), tuple(target or ()), state)
+        show_camera = show_camera is True and bool(points)
+        observation = observation if camera_axes and points and vector(observation) else None
+        signature = (tuple(tuple(point) for point in points), tuple(times), tuple(target or ()), state,
+                     show_camera, camera_axes, tuple(observation or ()))
         if signature == self._signature:
             return
         self._signature = signature
         self.planned, self.target = points, target
+        # Keep the source plan untouched: only the camera-frame view changes axes.
+        if camera_axes:
+            points = [camera_view_xyz(point) for point in points]
+            target = camera_view_xyz(target) if vector(target) else None
+            observation = camera_view_xyz(observation) if observation is not None else None
+        for axes in (self.xy, self.xyz):
+            axes.set_xlabel('X 오른쪽 [m]' if camera_axes else 'X [m]', fontproperties=self._axis_font)
+            axes.set_ylabel('Y 정면 [m]' if camera_axes else 'Y [m]', fontproperties=self._axis_font)
         self.xy_line.set_data([p[0] for p in points], [p[1] for p in points])
         distances = [0.] if points else []
         for a, b in zip(points, points[1:]):
@@ -228,26 +305,39 @@ class PathOverview(QtWidgets.QWidget):
             xy.set_data([point[0]], [point[1]]) if valid else xy.set_data([], [])
             xyz.set_data_3d([point[0]], [point[1]], [point[2]]) if valid else xyz.set_data_3d([], [], [])
             altitude.set_data([along], [point[2]]) if valid else altitude.set_data([], [])
+        camera_xy, camera_xyz = self.camera_markers
+        camera_xy.set_data([0.], [0.]) if show_camera else camera_xy.set_data([], [])
+        camera_xyz.set_data_3d([0.], [0.], [0.]) if show_camera else camera_xyz.set_data_3d([], [], [])
+        observed_xy, observed_xyz = self.observation_markers
+        observed_xy.set_data([observation[0]], [observation[1]]) if observation is not None else observed_xy.set_data([], [])
+        observed_xyz.set_data_3d(*[[value] for value in observation]) if observation is not None else observed_xyz.set_data_3d([], [], [])
+        self.legend.setText(self._path_legend +
+            ('　<span style="color:#c6a0f6">■ 카메라 원점 (0, 0, 0)</span>' if show_camera else '') +
+            ('　<span style="color:#68d5df">○ 현재 관측</span>' if observation is not None else '') +
+            ('　· X 오른쪽 / Y 정면 / Z 위' if camera_axes else ''))
         if not points:
             self.summary.setText(state or '경로 입력 대기')
         else:
-            visible = points + ([target] if vector(target) else [])
+            visible = (points + ([target] if vector(target) else []) + ([[0., 0., 0.]] if show_camera else [])
+                       + ([observation] if observation is not None else []))
             self.xy.relim()
             self.xy.autoscale_view()
             self.xy.margins(.12)
             self.altitude.relim()
             self.altitude.autoscale_view()
             self.altitude.margins(.12)
-            spans = []
+            spans, self._xyz_ranges = [], []
             for axis, setter in enumerate((self.xyz.set_xlim, self.xyz.set_ylim, self.xyz.set_zlim)):
                 low, high = min(p[axis] for p in visible), max(p[axis] for p in visible)
+                self._xyz_ranges.append((low, high))
                 span = max(high-low, 1.) * 1.2
                 center = (high+low)/2
                 setter(center-span/2, center+span/2)
                 spans.append(span)
             self.xyz.set_box_aspect(spans, zoom=.92)
+            self._fit_3d_ticks()
             z = [point[2] for point in points]
-            summary = f'길이 {distances[-1]:.1f} m · 고도 {min(z):.1f}–{max(z):.1f} m'
+            summary = f'경로 길이 {distances[-1]:.1f} m · 고도 {min(z):.1f}–{max(z):.1f} m'
             if times and all(type(t) in (int, float) and math.isfinite(t) for t in times):
                 summary += f' · 예상 이동 {times[-1] - times[0]:.1f} s'
             elapsed = plan.get('planning_ms')
@@ -775,6 +865,8 @@ def arguments(argv=None):
         '/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0'))
     parser.add_argument('--telemetry-baud', type=int,
                         default=os.environ.get('BALLOON_TELEMETRY_BAUD', '57600'))
+    parser.add_argument('--status-transport', choices=('telemetry', 'ssh'), default='telemetry',
+                        help='FC 상태 수신 경로 (SSH는 RF 중계 관리에도 사용)')
     return parser.parse_args(argv)
 
 
@@ -784,6 +876,7 @@ class StationNode(camera_node(ExperimentNode)):
         self.station_mode, self.mirror_view = mode, mirror_view
         self.usb_status, self.usb_received = {}, None
         self.recorded_station_key = None
+        self.video_recorder = StationVideoRecorder()
         self.sensor_detections = None
         self.sensor_tracking_targets = None
         self.yolo_proposals = None
@@ -796,6 +889,8 @@ class StationNode(camera_node(ExperimentNode)):
         self.usb_command_sequence = 0
         self.usb_pending = None
         overrides = list(kwargs.pop('parameter_overrides', []))
+        if mode != 'sensor-sim' and not any(value.name == 'record_dir' for value in overrides):
+            overrides.append(Parameter('record_dir', value=str(Path.home() / 'Videos' / 'balloon-station')))
         overrides += [Parameter('static_flight_mode', value=True),
                       Parameter('use_sim_time', value=mode == 'sensor-sim'),
                       Parameter('mirror_view', value=mirror_view)]
@@ -829,6 +924,10 @@ class StationNode(camera_node(ExperimentNode)):
     def receive_detections(self, message):
         self.sensor_detections = message
 
+    def receive_image(self, message):
+        super().receive_image(message)
+        self.video_recorder.submit(message)
+
     def receive_preview(self, message):
         self.preview_image, self.preview_received = message, time.monotonic_ns()
 
@@ -842,16 +941,20 @@ class StationNode(camera_node(ExperimentNode)):
     def receive_visual_target(self, message):
         # USB predictions or Ethernet observations: display-only in this UI.
         self.visual_target = message
-        if self.station_mode == 'ethernet':
+        if self.station_mode in ('usb', 'ethernet'):
             self.received['aiming'] = time.monotonic_ns()
 
     def display_visual_target(self, image):
         target = self.visual_target if self.station_mode in ('usb', 'ethernet') else None
         if (image is None or target is None or len(target.detections) != 1
-                or target.header.frame_id != image.header.frame_id
-                or abs(image_stamp(target) - image_stamp(image)) >= 1e-6):
+                or target.header.frame_id != image.header.frame_id):
             return None
-        if self.station_mode == 'ethernet' and not current_frame(
+        delay = image_stamp(image) - image_stamp(target)
+        # Keep a display box through brief inference jitter, without changing
+        # its observation time or the coordinate/control freshness checks.
+        if not (-1e-6 <= delay <= .25 + 1e-6 if self.station_mode == 'usb' else abs(delay) < 1e-6):
+            return None
+        if not current_frame(
                 target, self.received.get('aiming'), self.clocks()['sim_stamp'], min(.5, self.stale_timeout)):
             return None
         detection = target.detections[0]
@@ -883,6 +986,15 @@ class StationNode(camera_node(ExperimentNode)):
             packet = json.loads(message.data, parse_constant=lambda _: None)
             if not isinstance(packet, dict):
                 raise ValueError('status must be an object')
+            previous_control = self.usb_status.get('gimbal_control')
+            current_control = packet.get('gimbal_control')
+            if self.station_mode == 'usb' and (
+                    self.usb_status.get('usb_session_id') is not None
+                    and self.usb_status.get('usb_session_id') != packet.get('usb_session_id')
+                    or isinstance(previous_control, dict) and isinstance(current_control, dict)
+                    and previous_control.get('zoom_generation') is not None
+                    and previous_control.get('zoom_generation') != current_control.get('zoom_generation')):
+                self.visual_target = None
             self.usb_status, self.usb_received = packet, time.monotonic_ns()
             if self.station_mode == 'usb' and self.usb_pending is not None:
                 pending, ack = self.usb_pending, packet.get('usb_command_ack')
@@ -931,7 +1043,11 @@ class StationNode(camera_node(ExperimentNode)):
     def recording_context(self):
         context = super().recording_context()
         context['telemetry_topics']['usb'] = '/balloon/usb_status'
-        context.update(station_mode=self.station_mode, aircraft_control_connected=False,
+        context['telemetry_topics'].update(fc_monitor='local/fc_status', execution='local/execution_status')
+        context.update(station_mode=self.station_mode,
+            aircraft_control_source='separate execution process; connection evidence in local/execution_status',
+            local_status_topics='local/* names are UI child protocol records, not ROS subscriptions',
+            gimbal_video=self.video_recorder.context() if self.video_recorder.directory else None,
             station_csv='Optical XYZ and NED are separate; invalid/stale coordinates are blank. '
                         'Photo range is an assumed-size/FOV estimate, never a flight coordinate. '
                         'CSV samples changed displayed observations/status at up to 10 Hz; '
@@ -940,7 +1056,20 @@ class StationNode(camera_node(ExperimentNode)):
 
     def start_recording(self, directory, method='qt_button'):
         self.recorded_station_key = None
+        self.video_recorder.close()
+        self.video_recorder = StationVideoRecorder()
         return super().start_recording(directory, method)
+
+    def stop_recording(self, method='qt_button'):
+        self.video_recorder.close()
+        self.recorder.update_context(self.recording_context())
+        return super().stop_recording(method)
+
+    def destroy_node(self):
+        self.video_recorder.close()
+        if self.recorder.active:
+            self.stop_recording(method='node_destroy')
+        return super().destroy_node()
 
     def station_recording_row(self, usb, observation, image):
         """Use the display's freshness gates without treating predictions as observations."""
@@ -990,7 +1119,10 @@ class StationNode(camera_node(ExperimentNode)):
                 and self.visual_target.detections and (detection is None
                 or image_stamp(self.visual_target) >= image_stamp(detection))):
             detection = self.visual_target
-        if msg is not None and detection is not None and -.05 <= image_stamp(msg) - image_stamp(detection) <= .25:
+        # USB inference completes after newer raw frames arrive. Never rewind the
+        # live image to match it; only the display-only visual box may lag briefly.
+        if (self.station_mode != 'usb' and msg is not None and detection is not None
+                and -.05 <= image_stamp(msg) - image_stamp(detection) <= .25):
             msg = next((image for image in reversed(self.image_history)
                 if image.header.frame_id == detection.header.frame_id
                 and abs(image_stamp(image) - image_stamp(detection)) < 1e-6), msg)
@@ -1044,16 +1176,7 @@ class StationNode(camera_node(ExperimentNode)):
                 '요청 차단 · 센서 UI에는 기체 비행 제어가 연결되어 있지 않습니다')
             return
         if self.station_mode == 'usb':
-            packet = self.current_usb_status()
-            ack = packet.get('usb_command_ack')
-            acknowledged = ack.get('sequence', 0) if isinstance(ack, dict) else 0
-            self.usb_command_sequence = max(self.usb_command_sequence,
-                acknowledged if type(acknowledged) is int else 0) + 1
-            request = dict(session_id=packet['usb_session_id'], sequence=self.usb_command_sequence,
-                           stamp=self.get_clock().now().nanoseconds * 1e-9, action=USB_ACTIONS[action])
-            self.usb_command_pub.publish(String(data=json.dumps(request, allow_nan=False)))
-            self.usb_pending = dict(request, deadline=time.monotonic() + 3.)
-            self.command_message = '카메라 앱 요청 중 · 수락 응답 대기 · 기체 명령 전송 없음'
+            self._send_usb_request(USB_ACTIONS[action])
             return
         approved = action == 'static_lock'
         self.broadcast_request_stamp = self.get_clock().now().nanoseconds * 1e-9
@@ -1062,6 +1185,29 @@ class StationNode(camera_node(ExperimentNode)):
         self.approval_pending = approved
         self.command_message = ('좌표 송신 승인 요청 · 브리지 수락 대기' if approved else
                                 '좌표 송신 취소 요청 · 브리지 취소 확인 후 재승인 가능 · 기체 비행 중단 명령은 아님')
+
+    def _send_usb_request(self, action, **values):
+        packet = self.current_usb_status()
+        ack = packet.get('usb_command_ack')
+        acknowledged = ack.get('sequence', 0) if isinstance(ack, dict) else 0
+        self.usb_command_sequence = max(self.usb_command_sequence,
+            acknowledged if type(acknowledged) is int else 0) + 1
+        request = dict(session_id=packet['usb_session_id'], sequence=self.usb_command_sequence,
+                       stamp=self.get_clock().now().nanoseconds * 1e-9, action=action, **values)
+        self.usb_command_pub.publish(String(data=json.dumps(request, allow_nan=False)))
+        self.usb_pending = dict(request, deadline=time.monotonic() + 3.)
+        self.command_message = '카메라 앱 요청 중 · 수락 응답 대기 · 기체 명령 전송 없음'
+
+    def request_diameter(self, diameter_m):
+        packet = self.current_usb_status()
+        if (self.station_mode != 'usb' or packet.get('diameter_editable') is not True
+                or not isinstance(packet.get('usb_session_id'), str) or not packet['usb_session_id']
+                or self.usb_pending is not None or type(diameter_m) not in (int, float)
+                or not math.isfinite(diameter_m) or not .01 <= diameter_m <= 5.):
+            self.command_message = '지름 변경 불가 · 연결 상태 또는 교정 프로필 확인'
+            return False
+        self._send_usb_request('set_diameter', diameter_m=float(diameter_m))
+        return True
 
     def send_command(self, action):
         # Explicitly block inherited direct entrypoints as well as UI buttons.
@@ -1098,6 +1244,9 @@ class StationNode(camera_node(ExperimentNode)):
 class StationDashboard(camera_dashboard(Dashboard)):
     def __init__(self, node, start_timer=True, preflight_command=None, rehearsal_command=None, prepare_command=None,
                  execution_config=None, execution_command=None, monitor_command=None):
+        self._launch_recording_pending = None
+        self._recorded_status_session = None
+        self._recorded_status_keys = {}
         super().__init__(node, start_timer=start_timer)
         if node.station_mode == 'usb':
             self.refresh_timer.setInterval(33)
@@ -1191,6 +1340,28 @@ class StationDashboard(camera_dashboard(Dashboard)):
         box.removeWidget(self.camera_label)
         self.camera_viewport = CameraViewport(self.camera_label)
         box.insertWidget(2, self.camera_viewport, 1)
+        diameter_controls = QtWidgets.QWidget()
+        diameter_row = QtWidgets.QHBoxLayout(diameter_controls)
+        diameter_row.setContentsMargins(0, 0, 0, 0)
+        diameter_row.addWidget(QtWidgets.QLabel('풍선 지름'))
+        self.diameter_input = QtWidgets.QDoubleSpinBox()
+        self.diameter_input.setObjectName('balloonDiameterCm')
+        self.diameter_input.setAccessibleName('풍선 가로 지름 센티미터')
+        self.diameter_input.setRange(1., 500.)
+        self.diameter_input.setDecimals(1)
+        self.diameter_input.setSuffix(' cm')
+        self.diameter_input.setValue(20.)
+        self.diameter_input.setMaximumWidth(115)
+        self.diameter_apply = QtWidgets.QPushButton('적용')
+        self.diameter_apply.clicked.connect(self.apply_diameter)
+        self.diameter_applied = QtWidgets.QLabel('미확인')
+        self.diameter_applied.setProperty('role', 'muted')
+        self._diameter_status_key = None
+        for widget in (self.diameter_input, self.diameter_apply, self.diameter_applied):
+            diameter_row.addWidget(widget)
+        diameter_row.addStretch()
+        box.insertWidget(3, diameter_controls)
+        diameter_controls.setVisible(self.node.station_mode == 'usb')
         self.field_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         self.field_splitter.setChildrenCollapsible(False)
         self.field_splitter.setHandleWidth(6)
@@ -1364,6 +1535,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
             self.preflight.command = [*self.preflight.command, '--execution-config', str(execution_config)]
             self.execution = ExecutionCheck(execution_config, self, execution_command)
             self.execution.changed.connect(self._refresh_prepare)
+            self.execution.changed.connect(self._record_station_status)
             self.execution.stopped.connect(self._preflight_stopped)
             self.prepare_button.setText('Pi 실행 경로 준비')
             self.static_buttons['static_launch'].setToolTip('현재 고정 경로와 FC 상태를 재확인한 뒤 출발을 요청합니다.')
@@ -1377,7 +1549,11 @@ class StationDashboard(camera_dashboard(Dashboard)):
         # Only main explicitly opts into SSH reads. Test/embedded dashboards do
         # not start any new transport merely by constructing a status panel.
         self.monitor = LiveStatusMonitor(self, monitor_command)
+        self.monitor.changed.connect(self._record_station_status)
         self.monitor.stopped.connect(self._preflight_stopped)
+        self._launch_recording_timer = QtCore.QTimer(self)
+        self._launch_recording_timer.setInterval(25)
+        self._launch_recording_timer.timeout.connect(self._finish_recorded_launch)
         self._station_status_at = 0.
         self._monitor_execution_active = False
 
@@ -1400,6 +1576,38 @@ class StationDashboard(camera_dashboard(Dashboard)):
     def _radio_checks(self):
         return (self.preflight, self.rehearsal, self.prepare) + ((self.execution,) if self.execution else ())
 
+    def apply_diameter(self):
+        if ((self.execution and self.execution.running) or self.prepare.running
+                or self.rehearsal.running or self.monitor.pending):
+            return
+        if self.node.request_diameter(self.diameter_input.value() / 100.):
+            if self.prepare.success:
+                self.prepare.stop('풍선 지름 변경 · 이전 경로 확인 취소')
+            self._prepare_binding = self._execution_binding = None
+        self.refresh()
+
+    def _refresh_diameter(self):
+        packet = self.node.current_usb_status()
+        diameter = packet.get('balloon_diameter_m')
+        valid = type(diameter) in (int, float) and math.isfinite(diameter) and .01 <= diameter <= 5.
+        key = (packet.get('usb_session_id'), diameter) if valid else None
+        if key is not None and key != self._diameter_status_key:
+            self.diameter_input.setValue(diameter * 100.)
+            self._diameter_status_key = key
+        busy = ((self.execution and self.execution.running) or self.prepare.running
+                or self.rehearsal.running or self.monitor.pending)
+        session = packet.get('usb_session_id')
+        enabled = (self.node.station_mode == 'usb' and isinstance(session, str) and bool(session)
+                   and packet.get('diameter_editable') is True and not busy
+                   and self.node.usb_pending is None)
+        self.diameter_input.setEnabled(enabled)
+        self.diameter_apply.setEnabled(enabled)
+        pending = self.node.usb_pending or {}
+        self.diameter_applied.setText('적용 중' if pending.get('action') == 'set_diameter' else
+                                      f'적용 {diameter * 100.:g} cm' if valid else '미확인')
+        self.diameter_apply.setToolTip('새 지름으로 거리·경로를 다시 계산합니다. 현재 세션에 적용됩니다.'
+            if enabled else '경로 실행/준비를 종료하거나 연결·교정 프로필을 확인하세요.')
+
     def start_connection_check(self):
         if (hasattr(self, 'preflight') and not self._close_pending
                 and not any(check.running for check in self._radio_checks())):
@@ -1415,18 +1623,17 @@ class StationDashboard(camera_dashboard(Dashboard)):
             self.monitor.cancel_pending()
         execution = getattr(self, 'execution', None)
         if execution and action == 'static_launch':
-            if self._execution_ready() and execution.config_matches():
+            if not self._launch_recording_pending and self._execution_ready() and execution.config_matches():
                 evidence = self._execution_observation()
                 if evidence and math.dist(evidence[0]['ned'], self._execution_binding['target_ned']) < 1.:
-                    self._target_last_stamp = evidence[0]['measurement_stamp']
-                    self._target_last_match = evidence[1]
-                    self._target_drift_since = None
-                    execution.request_start()
+                    self._begin_recorded_launch()
             self._refresh_connection_checks()
             return
         if execution and action in ('static_abort', 'static_unlock'):
             execution.stop('관측 중지 요청 · Pi 실행 정지 확인 중')
             self._execution_binding = None
+        if action in ('static_abort', 'static_unlock'):
+            self._cancel_recorded_launch('사용자 중지')
         if (self.node.station_mode == 'usb' and action in ('static_abort', 'static_unlock')
                 and hasattr(self, 'prepare') and (self.prepare.running or self.prepare.success)):
             # User revocation must not depend on the camera accepting the
@@ -1437,6 +1644,119 @@ class StationDashboard(camera_dashboard(Dashboard)):
             self.details_button.setChecked(True)
             self.field_details.setCurrentIndex(self.path_tab)
         super().command(action)
+
+    def _record_station_status(self):
+        recorder = self.node.recorder
+        if not recorder.active:
+            return
+        if self._recorded_status_session != recorder.directory:
+            self._recorded_status_session = recorder.directory
+            self._recorded_status_keys.clear()
+        for name, owner, packet_name in (('fc_status', getattr(self, 'monitor', None), 'packet'),
+                                        ('execution_status', getattr(self, 'execution', None), 'status')):
+            if owner is None:
+                continue
+            packet = getattr(owner, packet_name, None)
+            received = getattr(owner, 'received_at', None)
+            detail = getattr(owner, 'detail', '')
+            key = (id(packet), received, detail, getattr(owner, 'start_sent', None),
+                   getattr(owner, 'stop_requested', None), getattr(owner, 'exit_confirmed', None))
+            if self._recorded_status_keys.get(name) == key:
+                continue
+            self._recorded_status_keys[name] = key
+            recorder.write('telemetry.jsonl', dict(self.node.clocks(), topic='local/' + name,
+                received_monotonic_s=received, data=packet, detail=detail,
+                start_sent=getattr(owner, 'start_sent', None)))
+
+    def _begin_recorded_launch(self):
+        node = self.node
+        image = node.display_image()
+        if image is None:
+            self.execution.detail = '출발 보류 · 녹화할 최신 짐벌 영상이 없습니다'
+            return
+        created = not node.recorder.active
+        if created and not node.start_recording(self.directory_input.text(), method='drone_launch'):
+            self.execution.detail = '출발 보류 · 기록 폴더 준비 실패'
+            return
+        self._launch_recording_pending = dict(execution=self.execution, binding=dict(self._execution_binding),
+            created=created, video_created=not node.video_recorder.active, deadline=time.monotonic() + 3.)
+        node.event('static_launch', 'recording_prepare', method='drone_launch',
+                   binding=self._execution_binding, success=None)
+        node.recorder.write('telemetry.jsonl', dict(node.clocks(), topic='/balloon/usb_status',
+            data=node.current_usb_status(), snapshot_at_launch=True))
+        self._record_station_status()
+        if not node.video_recorder.start(node.recorder.directory, image, wait=False):
+            self._cancel_recorded_launch('영상 녹화 준비 실패 · ' + node.video_recorder.error)
+            return
+        node.recorder.update_context(node.recording_context())
+        self.execution.detail = '짐벌 영상 녹화 준비 중 · 출발 요청 전'
+        self._launch_recording_timer.start()
+        self.refresh_recording()
+
+    def _finish_recorded_launch(self):
+        pending = self._launch_recording_pending
+        if pending is None:
+            return
+        node, execution = self.node, self.execution
+        video = node.video_recorder
+        if (not node.recorder.active or video.error or not video.active
+                or time.monotonic() > pending['deadline']):
+            self._cancel_recorded_launch('영상 녹화 준비 실패 · ' + (video.error or '기록 종료 또는 시간 초과'))
+            return
+        if not video.prepared:
+            return
+        # Qt/ROS callbacks keep running during encoder startup. Re-read every gate.
+        evidence = self._execution_observation()
+        valid = (execution is pending['execution'] and not self._close_pending
+            and self._execution_binding == pending['binding'] and self._execution_ready()
+            and execution.config_matches() and evidence is not None
+            and math.dist(evidence[0]['ned'], pending['binding']['target_ned']) < 1.)
+        if not valid:
+            self._cancel_recorded_launch('녹화 준비 후 출발 조건 변경 · 다시 확인하세요')
+            return
+        self._target_last_stamp = evidence[0]['measurement_stamp']
+        self._target_last_match = evidence[1]
+        self._target_drift_since = None
+        accepted = execution.request_start()
+        node.event('static_launch', 'request_result', method='drone_launch', success=bool(accepted),
+                   binding=pending['binding'], recording_directory=str(node.recorder.directory))
+        self._record_station_status()
+        if not accepted:
+            self._cancel_recorded_launch('출발 요청 전달 실패')
+            return
+        self._launch_recording_pending = None
+        self._launch_recording_timer.stop()
+        node.recorder.update_context(node.recording_context())
+        self._refresh_connection_checks()
+
+    def _cancel_recorded_launch(self, reason):
+        pending = self._launch_recording_pending
+        if pending is None:
+            return
+        self._launch_recording_pending = None
+        self._launch_recording_timer.stop()
+        self.node.event('static_launch', 'recording_cancelled', method='drone_launch',
+                        success=False, reason=reason)
+        if pending['created']:
+            self.node.stop_recording(method='launch_not_sent')
+        elif pending['video_created']:
+            self.node.video_recorder.close()
+            self.node.recorder.update_context(self.node.recording_context())
+        pending['execution'].detail = '출발 보류 · ' + reason
+        self.refresh_recording()
+
+    def refresh_recording(self):
+        if not self.node.recorder.active and self.node.video_recorder.active:
+            self.node.video_recorder.close()
+        super().refresh_recording()
+        video = self.node.video_recorder
+        if video.active:
+            self.record_badge.setText('● 짐벌 영상 · 상태 기록 중' if video.prepared else '영상 기록 준비 중')
+            self.record_label.setText(f'기록 중 · {self.node.recorder.directory} · 원본 영상 MKV / CSV / JSONL')
+            self.record_badge.setToolTip('원본 짐벌 영상, 최대 15fps · 프레임 간격 보존\n' + str(video.directory))
+        if video.error:
+            self.record_badge.setText('영상 기록 오류')
+            self.record_label.setText('영상 기록 오류 · ' + video.error)
 
     def start_rehearsal(self):
         if self._close_pending or any(check.running for check in self._radio_checks()):
@@ -1454,6 +1774,8 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.rehearsal.stop('시험 취소')
 
     def _prepare_input(self):
+        if (self.node.usb_pending or {}).get('action') == 'set_diameter':
+            return None  # The old-size path cannot be prepared before the change is acknowledged.
         packet = self.node.current_usb_status()
         mission = packet.get('mission')
         if self.node.station_mode != 'usb' or not isinstance(mission, dict):
@@ -1701,6 +2023,8 @@ class StationDashboard(camera_dashboard(Dashboard)):
             displayed_states.append(state)
             caption = {'waiting': '대기', 'running': '점검 중', 'pass': '확인',
                        'fail': '실패', 'skip': '미확인', 'stale': '재점검'}[state]
+            if key == 'fc' and state == 'fail':
+                caption = '미완료'  # Readiness can fail while USB and heartbeat remain connected.
             label = self.connection_labels[key]
             label.setText(title + ' ' + caption)
             label.setToolTip('마지막 점검 결과 · ' + detail if result and state != 'running' else detail)
@@ -1719,7 +2043,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.prepare_cancel_button.setEnabled(owner.running and not owner._stopping or self.monitor.pending)
         if self.execution:
             self.prepare_button.setToolTip('고정 경로·현장 기준·실제 FC 상태를 확인합니다. 출발은 별도 클릭입니다.')
-            self.static_buttons['static_launch'].setEnabled(self._execution_ready())
+            self.static_buttons['static_launch'].setEnabled(self._execution_ready() and not self._launch_recording_pending)
             if self.execution.running:
                 # STOP remains reachable even when the camera has disappeared.
                 self.static_buttons['static_abort'].setEnabled(True)
@@ -1816,10 +2140,13 @@ class StationDashboard(camera_dashboard(Dashboard)):
             self._auto_check_deadline = None
             self._close_pending = True
             self.monitor.close()
-        if hasattr(self, 'preflight') and any(check.running for check in self._radio_checks()):
             for check in self._radio_checks():
                 if check.running:
                     check.stop()
+        # Request flight/transport stop before a bounded encoder flush can wait on IO.
+        self._cancel_recorded_launch('화면 닫기')
+        self.node.video_recorder.close()
+        if hasattr(self, 'preflight') and any(check.running for check in self._radio_checks()):
             event.ignore()
             return
         if hasattr(self, 'monitor') and self.monitor.running:
@@ -1831,6 +2158,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         node = self.node
         if hasattr(self, 'prepare'):
             self._validate_prepare_binding()
+            self._refresh_diameter()
         observation, lock = node.station_packets()
         usb = node.current_usb_status()
         control = usb.get('gimbal_control') if isinstance(usb.get('gimbal_control'), dict) else {}
@@ -1862,6 +2190,8 @@ class StationDashboard(camera_dashboard(Dashboard)):
                 prepared_plan, prepared_world = display_path_geometry(rough)
                 rough_display = bool(prepared_plan)
             self._display_path_cache = mission, rough, prepared_plan, prepared_world, rough_display
+        camera_axes = rough_display and rough.get('frame') == 'camera_base_z_up'
+        camera_observation = current_camera_observation(usb, node.usb_received) if camera_axes else None
         path_state = ('실측 경로 입력 대기' if not prepared_plan else
                       '로컬 경로 초안 · 기체 전송 미준비' if local_preview else
                       '경로 초안 유지 · 재검증 필요 · 기체 명령 전송 없음'
@@ -1873,8 +2203,8 @@ class StationDashboard(camera_dashboard(Dashboard)):
         if prepared_plan and not rough_display and mission.get('home_source') == 'manual_user':
             path_state += ' · 수동 출발점 · FC 위치 아님'
         if rough_display:
-            path_state = ('추정 경로 · 미교정 · 전송 불가'
-                          + (' · 고정 경로' if rough['frozen'] else '')
+            path_state = (f"추정 경로 · 카메라 기준 {rough['range_m']:.2f}m · 미교정 · 전송 불가"
+                          + (' · 5m 이내 유지' if rough['frozen'] else '')
                           + (' · 관측 유실' if not rough['fresh'] else ''))
         elif (not prepared_plan and isinstance(rough, dict)
               and rough.get('calibration_valid') is False and rough.get('command_ready') is False
@@ -1959,14 +2289,38 @@ class StationDashboard(camera_dashboard(Dashboard)):
                 assumptions = rough['assumptions']
                 zoom = assumptions.get('zoom')
                 zoom_text = f'{zoom:g}' if type(zoom) in (int, float) and math.isfinite(zoom) else '—'
-                summary += ('\n추정 XYZ ' + ', '.join(f'{value:.2f}' for value in prepared_world)
-                            + f" m · 거리 {rough['range_m']:.2f} m"
+                reference = assumptions.get('range_reference_distance_m')
+                reference_text = (f' · 단일거리 보정({reference:g}m 기준)'
+                    if assumptions.get('zoom_reference_applied') is True
+                    and assumptions.get('range_reference_basis') == 'single_distance_reference'
+                    and type(reference) in (int, float) and math.isfinite(reference) and reference > 0 else '')
+                home_offset = ' · '.join(f'{positive if value >= 0 else negative} {abs(value):g} m'
+                    for value, (positive, negative) in zip(rough['home_world'],
+                        (('앞', '뒤'), ('왼쪽', '오른쪽'), ('위', '아래'))) if value != 0) or '원점'
+                display_target = camera_view_xyz(prepared_world) if camera_axes else prepared_world
+                display_home = camera_view_xyz(rough['home_world']) if camera_axes else rough['home_world']
+                summary += ('\n경로 목표 XYZ ' + ', '.join(f'{value:.0f}' for value in display_target)
+                            + f" m · 경로 기준 거리 {rough['range_m']:.2f} m"
                             + f" · 지름 {number(assumptions.get('diameter_m'), 2)} m"
                             + f" · HFOV {number(assumptions.get('hfov_deg'), 0)}°"
-                            + f' · {zoom_text}× 가정'
-                            + '\n수동 출발점 ' + ', '.join(f'{value:g}' for value in rough['home_world'])
-                            + ' m · FC 위치 아님')
+                            + f' · {zoom_text}× 가정' + reference_text
+                            + '\n수동 출발점 ' + ', '.join(f'{value:g}' for value in display_home)
+                            + ' m · 카메라 ' + home_offset + ' · 수동 가정, FC 위치 아님')
+                if camera_axes:
+                    summary += ('\n현재 관측 XYZ ' + ', '.join(f'{value:.2f}' for value in
+                        camera_view_xyz(camera_observation['target_world'])) + ' m' if camera_observation else
+                        '\n현재 관측 없음 · 경로 목표만 유지')
                 detail += '\n' + summary + '\n' + str(rough.get('reason', ''))
+                detail += '\n수동 출발점은 입력한 카메라 상대 위치이며 SSH·텔레메트리로 측정한 위치가 아닙니다.'
+                detail += ('\n경로 기준 거리는 마지막 채택 경로의 카메라–목표 직선거리입니다. '
+                           '5m 이내 경로 유지 중에는 실시간 관측 거리와 다를 수 있습니다. '
+                           '경로 길이는 드론 출발점부터의 누적 이동거리입니다.')
+            if (isinstance(rough, dict) and rough.get('frame') == 'camera_base_z_up'
+                    and rough.get('calibration_valid') is False and rough.get('command_ready') is False
+                    and (not prepared_plan or rough_display)):
+                camera_reference = ('카메라 원점 (0, 0, 0) m · 화면 X 오른쪽 / Y 정면 / Z 위 · FC·GPS 위치 아님')
+                summary += '\n' + camera_reference
+                detail += '\n' + camera_reference
             self.world_summary.setText(summary + ('\n' + ' · '.join(configuration) if configuration else ''))
             self.world_summary.setToolTip(detail)
             if usb.get('photo_test') is True:
@@ -2039,7 +2393,9 @@ class StationDashboard(camera_dashboard(Dashboard)):
         if node.station_mode == 'usb':
             world = prepared_world
         if hasattr(self, 'field_path'):
-            self.field_path.set_path(prepared_plan, world, path_state)
+            self.field_path.set_path(prepared_plan, world, path_state,
+                show_camera=camera_axes, camera_axes=camera_axes,
+                observation=camera_observation['target_world'] if camera_observation else None)
         else:
             self.flight_3d.set_path(prepared_plan, [], world, stale=not (prepared_plan or coordinate_valid))
         if node.station_mode == 'usb' and not hasattr(self, 'field_path'):
@@ -2150,6 +2506,9 @@ class StationDashboard(camera_dashboard(Dashboard)):
                                         + ('OBSERVED / ' + ('AIMING' if metric_current else 'NO RANGE')
                                            if self.node.station_mode == 'ethernet'
                                            else 'PREDICTED' if predicted else 'DETECTED'))
+            delay = image_stamp(msg) - image_stamp(self.node.visual_target)
+            if self.node.station_mode == 'usb' and delay > 1e-6:
+                self.visual_target_label += f' / +{delay * 1000:.0f} ms'
             painter.drawText(QtCore.QPointF(max(2., x * sx), max(14., (cy - height / 2) * sy - 3)),
                              self.visual_target_label)
             painter.end()
@@ -2179,6 +2538,7 @@ def main(argv=None):
                           '--telemetry-device', args.telemetry_device,
                           '--telemetry-baud', str(args.telemetry_baud)] if args.execution_config else None)
     monitor_command = [sys.executable, '-m', 'balloon_locator.station_live_status',
+                       '--transport', args.status_transport,
                        '--pi-host', args.pi_host, '--telemetry-device', args.telemetry_device,
                        '--telemetry-baud', str(args.telemetry_baud)]
     if args.execution_config:
@@ -2209,7 +2569,7 @@ def main(argv=None):
             if window.execution:
                 window.execution.shutdown_after_event_loop()
         window.close()
-        node.recorder.close()
+        node.stop_recording(method='application_exit')
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

@@ -60,6 +60,8 @@ def test_defaults_keep_display_mirror_separate_from_camera_input():
     assert arguments(['--mode', 'usb']).mirror_view is True
     assert arguments(['--mode', 'usb', '--no-mirror-view']).mirror_view is False
     assert arguments(['--mode', 'ethernet']).aiming_topic == '/balloon/aiming_target'
+    assert arguments(['--mode', 'usb']).status_transport == 'telemetry'
+    assert arguments(['--mode', 'usb', '--status-transport', 'ssh']).status_transport == 'ssh'
 
 
 def pump_until(predicate, timeout=2.):
@@ -153,6 +155,38 @@ def test_three_path_views_share_samples_and_profile_uses_distance_not_time(scree
     plot.set_path({})
     assert not len(plot.altitude_line.get_xdata())
     assert all(not len(line.get_xdata()) for line in plot.altitude_markers)
+    plot.close()
+
+
+def test_camera_origin_only_changes_xy_and_xyz_extent_not_path_or_altitude(screen):
+    screen()
+    plot = PathOverview()
+    points = [[3., 4., 2.], [8., 10., 6.]]
+    plan = dict(samples=[dict(position=point) for point in points])
+    plot.set_path(plan, points[-1])
+    profile = tuple(list(values) for values in plot.altitude_line.get_data())
+    profile_limits = plot.altitude.get_xlim(), plot.altitude.get_ylim()
+    summary = plot.summary.text()
+    assert not len(plot.camera_markers[0].get_xdata())
+    assert '카메라 원점' not in plot.legend.text()
+    plot.set_path(plan, points[-1], show_camera=True)
+    plot.canvas.draw()
+    assert plot.planned == points
+    assert tuple(list(values) for values in plot.altitude_line.get_data()) == profile
+    assert (plot.altitude.get_xlim(), plot.altitude.get_ylim()) == profile_limits
+    assert plot.summary.text() == summary
+    assert list(plot.camera_markers[0].get_xdata()) == [0.]
+    assert all(list(values) == [0.] for values in plot.camera_markers[1].get_data_3d())
+    assert '카메라 원점 (0, 0, 0)' in plot.legend.text()
+    for bounds in (plot.xy.get_xlim(), plot.xy.get_ylim(), plot.xyz.get_xlim(),
+                   plot.xyz.get_ylim(), plot.xyz.get_zlim()):
+        assert bounds[0] <= 0. <= bounds[1]
+    assert (plot.xyz.elev, plot.xyz.azim) == (24, -60)
+    plot.set_path(plan, points[-1])
+    assert all(not len(values) for values in plot.camera_markers[1].get_data_3d())
+    plot.set_path({}, show_camera=True)
+    assert not len(plot.camera_markers[0].get_xdata())
+    assert '카메라 원점' not in plot.legend.text()
     plot.close()
 
 
@@ -357,7 +391,7 @@ def test_fc_failure_is_visible_even_when_radio_and_ssh_pass(screen):
     window.details_button.setChecked(True)
     window.field_details.setCurrentIndex(0)
     window._refresh_connection_checks()
-    assert window.connection_labels['fc'].text() == 'FC 실패'
+    assert window.connection_labels['fc'].text() == 'FC 준비 미완료'
     assert '수평 위치' in window.check_detail_labels['fc'].text()
     assert window.check_detail_labels['fc'].isVisible()
     assert window.preflight.results['fc']['metrics']['tx_bytes'] == 0
@@ -632,6 +666,67 @@ def test_visible_xy_and_xyz_axes_fit_laptop_viewport(screen, points, details):
     assert window.size() == QtCore.QSize(1366, 768)
 
 
+@pytest.mark.parametrize('size', [(1366, 768), (1440, 900)])
+@pytest.mark.parametrize('details', [False, True])
+@pytest.mark.parametrize('points', [
+    [[3., 0., -1.], [3., 0., 2.], [12., 5., 8.]],
+    [[3., 0., -1.], [3., 0., 2.], [-12., -5., -8.]],
+    [[3., 0., -1.], [3., 0., 2.], [45., 20., 18.]],
+    [[-1200., -800., -20.], [-1200., -800., 45.]],
+])
+def test_projected_3d_tick_labels_do_not_overlap_in_laptop_viewport(screen, size, details, points):
+    node, window = screen()
+    packet = rough_path_packet(path=dict(samples=[dict(position=p) for p in points]),
+                               target_world=points[-1])
+    usb_workflow(node, rough_preview=packet)
+    window.resize(*size)
+    window.details_button.setChecked(details)
+    window.field_details.setCurrentIndex(window.path_tab)
+    window.refresh()
+    QtWidgets.QApplication.processEvents()
+    plot = window.field_path
+    plot.canvas.draw()
+    renderer = plot.canvas.get_renderer()
+    all_bounds = []
+    for name, axis in zip('XYZ', (plot.xyz.xaxis, plot.xyz.yaxis, plot.xyz.zaxis)):
+        low, high = axis.get_view_interval()
+        labels = [tick.label1 for tick in axis.get_major_ticks()
+                  if low <= tick.get_loc() <= high and tick.label1.get_visible()]
+        assert labels and all(label.get_text() for label in labels)
+        bounds = [label.get_window_extent(renderer) for label in labels]
+        all_bounds.extend(bounds)
+        for left, right in zip(bounds, bounds[1:]):
+            assert not left.overlaps(right), (name, [label.get_text() for label in labels])
+    for index, bounds in enumerate(all_bounds):
+        assert not any(bounds.overlaps(other) for other in all_bounds[index+1:])
+    assert (plot.xyz.elev, plot.xyz.azim) == (24, -60)
+    assert tuple(list(values) for values in plot.xyz_line.get_data_3d()) == tuple(map(list, zip(*[(-p[1], p[0], p[2]) for p in points])))
+
+
+def test_projected_3d_ticks_return_when_more_space_is_available(screen):
+    node, window = screen()
+    usb_workflow(node, rough_preview=rough_path_packet())
+    window.resize(1366, 768)
+    window.details_button.setChecked(True)
+    window.field_details.setCurrentIndex(window.path_tab)
+    window.refresh()
+    QtWidgets.QApplication.processEvents()
+    plot = window.field_path
+    plot.canvas.draw()
+    axes = (plot.xyz.xaxis, plot.xyz.yaxis, plot.xyz.zaxis)
+    small_counts = [len(axis.get_majorticklocs()) for axis in axes]
+    limits = (plot.xyz.get_xlim(), plot.xyz.get_ylim(), plot.xyz.get_zlim())
+    window.resize(1440, 900)
+    window.details_button.setChecked(False)
+    QtWidgets.QApplication.processEvents()
+    plot.canvas.draw()
+    large_counts = [len(axis.get_majorticklocs()) for axis in axes]
+    assert all(count >= 2 for count in large_counts)
+    assert sum(large_counts) > sum(small_counts)
+    assert (plot.xyz.get_xlim(), plot.xyz.get_ylim(), plot.xyz.get_zlim()) == limits
+    assert (plot.xyz.elev, plot.xyz.azim) == (24, -60)
+
+
 def test_hardware_path_does_not_redraw_hidden_legacy_views(screen, monkeypatch):
     node, window = screen()
     usb_workflow(node, rough_preview=rough_path_packet())
@@ -766,7 +861,7 @@ def test_failed_and_aged_checks_never_hide_local_video_or_disable_stop_unlock(sc
     assert not window.static_buttons['static_launch'].isEnabled()
     window.preflight.results['wifi']['checked_at'] -= 61
     window.refresh()
-    assert window.connection_labels['wifi'].text() == 'Wi-Fi 확인'
+    assert window.connection_labels['wifi'].text() == '네트워크 확인'
     assert '마지막 점검 결과' in window.connection_labels['wifi'].toolTip()
     assert window.check_summary.text() == '마지막 점검 결과 · 미완료'
     node.received['image'] -= 3_000_000_000
@@ -1450,6 +1545,79 @@ def test_usb_ack_requires_pending_sequence_and_current_session(screen):
     assert node.usb_pending is None and '세션 변경' in node.command_message
 
 
+def test_diameter_edit_uses_centimeters_and_waits_for_camera_ack(screen):
+    node, window = screen()
+    sent = []
+    node.usb_command_pub = SimpleNamespace(publish=lambda message: sent.append(json.loads(message.data)))
+    packet = usb_workflow(node, balloon_diameter_m=.3, diameter_editable=True)
+    window.refresh()
+    assert window.diameter_input.value() == 30. and window.diameter_apply.isEnabled()
+    window.diameter_input.setValue(20.)
+    window.refresh()
+    assert window.diameter_input.value() == 20.  # Polling must not overwrite an edit.
+    window.diameter_apply.click()
+    assert len(sent) == 1 and sent[0]['action'] == 'set_diameter'
+    assert sent[0]['diameter_m'] == .2 and sent[0]['session_id'] == 'camera-session'
+    assert '적용 중' in window.diameter_applied.text() and not window.diameter_apply.isEnabled()
+    assert node.current_usb_status()['balloon_diameter_m'] == .3
+    packet.update(balloon_diameter_m=.2,
+                  usb_command_ack=dict(sequence=sent[0]['sequence'], accepted=True, reason='applied'))
+    node.receive_usb_status(String(data=json.dumps(packet)))
+    window.refresh()
+    assert window.diameter_applied.text() == '적용 20 cm' and window.diameter_apply.isEnabled()
+    assert node.pending is None and node.usb_pending is None
+    assert not window.static_buttons['static_launch'].isEnabled()
+
+
+def test_diameter_can_be_set_when_usb_session_has_no_previous_size(screen):
+    node, window = screen()
+    sent = []
+    node.usb_command_pub = SimpleNamespace(publish=lambda message: sent.append(json.loads(message.data)))
+    usb_workflow(node, balloon_diameter_m=None, diameter_editable=True)
+    window.refresh()
+    assert window.diameter_applied.text() == '미확인' and window.diameter_apply.isEnabled()
+    window.diameter_input.setValue(20.)
+    window.diameter_apply.click()
+    assert sent[0]['diameter_m'] == .2
+
+
+def test_diameter_ack_pending_blocks_preparing_the_old_size_path(screen):
+    node, window = screen()
+    packet = fixed_local_path(node)
+    packet.update(balloon_diameter_m=.3, diameter_editable=True)
+    node.receive_usb_status(String(data=json.dumps(packet)))
+    assert window._prepare_input() is not None
+    node.usb_command_pub = SimpleNamespace(publish=lambda message: None)
+    assert node.request_diameter(.2)
+    assert window._prepare_input() is None and not window.start_prepare()
+    assert not window.prepare.running
+
+
+@pytest.mark.parametrize('state', ['stale', 'profile', 'pending', 'prepare', 'execution', 'ethernet'])
+def test_diameter_edit_is_blocked_without_current_editable_idle_session(screen, state):
+    node, window = screen('ethernet' if state == 'ethernet' else 'usb')
+    sent = []
+    node.usb_command_pub = SimpleNamespace(publish=lambda message: sent.append(message))
+    usb_workflow(node, balloon_diameter_m=.2, diameter_editable=state != 'profile')
+    if state == 'stale': node.usb_received -= 5_000_000_000
+    if state == 'pending': node.usb_pending = dict(action='lock', sequence=1, deadline=time.monotonic()+3.)
+    if state in ('prepare', 'execution'):
+        owner = SimpleNamespace(running=True)
+        if state == 'prepare': window.prepare, previous = owner, window.prepare
+        else: window.execution, previous = owner, window.execution
+    try:
+        window._refresh_diameter()
+        assert not window.diameter_apply.isEnabled()
+        if state in ('prepare', 'execution'):
+            window.apply_diameter()
+        else:
+            assert not node.request_diameter(.3)
+        assert sent == []
+    finally:
+        if state == 'prepare': window.prepare = previous
+        if state == 'execution': window.execution = previous
+
+
 def test_lock_request_progress_is_visible_before_physical_zoom_confirmation(screen):
     node, window = screen()
     usb_workflow(node, gimbal_control=dict(phase='tracking', can_lock=True,
@@ -1623,12 +1791,68 @@ def test_usb_zoom_request_does_not_claim_readback_or_metric_coordinate_lock(scre
 def rough_path_packet(**updates):
     home, target = [3., 0., -1.], [12., 5., 8.]
     result = dict(state='rough_preview', geometry_ready=True, command_ready=False,
-        calibration_valid=False, target_world=target, home_world=home,
+        calibration_valid=False, target_world=target, home_world=home, frame='camera_base_z_up',
         path=dict(samples=[dict(position=point) for point in (home, [3., 0., 2.], target)]),
         range_m=15.26, assumptions=dict(diameter_m=.30, hfov_deg=81., zoom=3.),
         reason='nominal optics and manual home', frozen=False, fresh=True)
     result.update(updates)
     return result
+
+
+@pytest.mark.parametrize('frame_name', [None, 'LOCAL_NED', 'world', 'camera_base_z_up'])
+def test_only_camera_frame_rough_path_labels_origin_as_camera(screen, frame_name):
+    node, window = screen()
+    usb_workflow(node, rough_preview=rough_path_packet(frame=frame_name))
+    window.refresh()
+    assert window.field_path.planned
+    expected = frame_name == 'camera_base_z_up'
+    assert bool(len(window.field_path.camera_markers[0].get_xdata())) is expected
+    assert ('카메라 원점' in window.field_path.legend.text()) is expected
+    assert ('카메라 원점 (0, 0, 0) m' in window.world_summary.text()) is expected
+    assert len(window.field_path.altitude_markers) == 3
+
+
+def test_camera_frame_description_is_available_before_path_but_not_before_observation(screen):
+    node, window = screen()
+    usb_workflow(node)
+    window.refresh()
+    assert '카메라 원점' not in window.world_summary.text()
+    rough = rough_path_packet(state='blocked', geometry_ready=False, path={},
+                              reason='target_too_low_for_preview_ascent')
+    usb_workflow(node, rough_preview=rough)
+    window.refresh()
+    assert not window.field_path.planned
+    assert not len(window.field_path.camera_markers[0].get_xdata())
+    text = window.world_summary.text()
+    assert '카메라 원점 (0, 0, 0) m' in text and '화면 X 오른쪽 / Y 정면 / Z 위' in text
+    assert 'FC·GPS 위치 아님' in text
+    assert not window.static_buttons['static_launch'].isEnabled()
+
+
+@pytest.mark.parametrize('home, description', [
+    ([3., 0., -1.], '카메라 앞 3 m · 아래 1 m'),
+    ([-2., 1., .5], '카메라 뒤 2 m · 왼쪽 1 m · 위 0.5 m'),
+])
+def test_rough_start_is_manual_camera_offset_independent_of_fc_connection(screen, home, description):
+    node, window = screen()
+    rough = rough_path_packet(home_world=home)
+    rough['path']['samples'][0]['position'] = home
+    usb_workflow(node, rough_preview=rough)
+    fc = dict(event='fc_status', transport='ssh', fc_port_state='pass', connected=True,
+              tx_bytes=0, rx_bytes=100, heartbeat_age_sec=0., horizontal_valid=True,
+              estimator_age_sec=0., position=dict(valid=True, frame='LOCAL_NED',
+                  xyz_m=[9., 8., -7.], velocity_m_s=[0., 0., 0.], age_sec=0.))
+    for connected in (True, False):
+        window.monitor.accept(dict(fc, connected=connected,
+                                   fc_port_state='pass' if connected else 'fail'))
+        window._station_status_at = 0.
+        window.refresh()
+        assert window.field_path.planned[0] == home
+        assert description in window.world_summary.text()
+        assert '수동 가정, FC 위치 아님' in window.world_summary.text()
+        assert 'SSH·텔레메트리로 측정한 위치가 아닙니다' in window.world_summary.toolTip()
+        if connected:
+            assert '9.00 / 8.00 / -7.00' in window.station_status.values['position'].text()
 
 
 def test_rough_path_shows_geometry_without_becoming_mission_or_pi_prepare(screen):
@@ -1642,11 +1866,14 @@ def test_rough_path_shows_geometry_without_becoming_mission_or_pi_prepare(screen
     window.refresh()
     assert window.field_path.planned == [row['position'] for row in rough['path']['samples']]
     assert window.field_path.target == rough['target_world']
+    assert list(window.field_path.camera_markers[0].get_xdata()) == [0.]
+    assert '카메라 원점' in window.field_path.legend.text()
     assert window.plot.actual_path == []
     for text in (window.world_summary.text(), window.field_path.summary.text()):
         assert '추정 경로' in text and '미교정' in text and '전송 불가' in text
-    assert '15.26 m' in window.world_summary.text()
-    assert '12.00, 5.00, 8.00' in window.world_summary.text()
+    assert '경로 기준 거리 15.26 m' in window.world_summary.text()
+    assert '카메라 기준 15.26m' in window.field_path.summary.text()
+    assert '경로 목표 XYZ -5, 12, 8 m' in window.world_summary.text()
     assert '지름 0.30 m' in window.world_summary.text()
     assert 'HFOV 81' in window.world_summary.text() and '3×' in window.world_summary.text()
     assert 'FC 위치 아님' in window.world_summary.text()
@@ -1677,6 +1904,38 @@ def test_rough_path_shows_geometry_without_becoming_mission_or_pi_prepare(screen
     assert window.field_path.planned and not window.field_details.isVisible()
 
 
+@pytest.mark.parametrize('reference, shown', [
+    ({}, False),
+    (dict(zoom_reference_applied=True, range_reference_basis='single_distance_reference',
+          range_reference_distance_m=3.15), True),
+    (dict(zoom_reference_applied=False, range_reference_basis='single_distance_reference',
+          range_reference_distance_m=3.15), False),
+    (dict(zoom_reference_applied=1, range_reference_basis='single_distance_reference',
+          range_reference_distance_m=3.15), False),
+    (dict(zoom_reference_applied=True, range_reference_basis='nominal',
+          range_reference_distance_m=3.15), False),
+    *[(dict(zoom_reference_applied=True, range_reference_basis='single_distance_reference',
+            range_reference_distance_m=value), False)
+      for value in (None, True, '3.15', 0., -1., float('nan'), float('inf'))],
+])
+def test_rough_path_names_only_applied_valid_single_distance_reference(screen, reference, shown):
+    node, window = screen()
+    rough = rough_path_packet(frozen=True)
+    rough['assumptions'].update(reference)
+    usb_workflow(node, rough_preview=rough)
+    window.refresh()
+    text = window.world_summary.text()
+    assert ('단일거리 보정(3.15m 기준)' in text) is shown
+    assert ('단일거리 보정' in text) is shown
+    assert '경로 기준 거리 15.26 m' in text
+    assert all(label in text for label in ('미교정', '전송 불가', '5m 이내 유지'))
+    assert '마지막 채택 경로의 카메라–목표 직선거리' in window.world_summary.toolTip()
+    assert '실시간 관측 거리와 다를 수 있습니다' in window.world_summary.toolTip()
+    assert '경로 길이' in window.field_path.summary.text()
+    assert window.field_path.planned == [row['position'] for row in rough['path']['samples']]
+    assert not window.static_buttons['static_launch'].isEnabled()
+
+
 def test_calibrated_mission_path_takes_precedence_over_rough_preview(screen):
     node, window = screen()
     packet = fixed_local_path(node)
@@ -1684,8 +1943,12 @@ def test_calibrated_mission_path_takes_precedence_over_rough_preview(screen):
     node.receive_usb_status(String(data=json.dumps(packet)))
     window.refresh()
     assert window.field_path.planned == [row['position'] for row in packet['mission']['path']['samples']]
+    assert not len(window.field_path.camera_markers[0].get_xdata())
+    assert '카메라 원점' not in window.field_path.legend.text()
+    assert '카메라 원점' not in window.world_summary.text()
     assert window.field_path.target == packet['mission']['target_world']
     assert '추정 경로' not in window.world_summary.text()
+    assert '카메라 기준' not in window.field_path.summary.text()
     assert not window.details_button.isChecked()
     assert window._prepare_input()['target_world'] == packet['mission']['target_world']
 
@@ -1707,7 +1970,7 @@ def test_rough_path_labels_frozen_geometry_and_observation_loss(screen, fresh, f
     node, window = screen()
     usb_workflow(node, rough_preview=rough_path_packet(fresh=fresh, frozen=frozen))
     window.refresh()
-    assert bool('고정 경로' in window.world_summary.text()) == frozen
+    assert bool('5m 이내 유지' in window.world_summary.text()) == frozen
     assert bool('관측 유실' in window.world_summary.text()) == (not fresh)
     assert window._prepare_input() is None
 
@@ -2086,7 +2349,7 @@ def test_usb_coordinate_display_requires_a_valid_result_age(screen,age):
     assert '1.000, 2.000, 3.000 m' not in window.coordinate_summary.text()
 
 
-def test_raw_subscription_is_unique_and_matching_detection_uses_bounded_history(screen):
+def test_raw_subscription_is_unique_and_usb_detection_never_rewinds_video(screen):
     node, window = screen()
     image_topics = [sub.topic_name for sub in node.subscriptions if sub.msg_type is Image]
     assert '/jol/camera/annotated' not in image_topics
@@ -2098,7 +2361,7 @@ def test_raw_subscription_is_unique_and_matching_detection_uses_bounded_history(
     node.receive_image(second)
     detections = Detection2DArray(header=first.header)
     node.receive_detections(detections)
-    assert node.display_image() is first
+    assert node.display_image() is second
     assert node.image_history.maxlen == 3
 
 
@@ -2366,7 +2629,8 @@ def test_visual_target_is_mirrored_display_only_and_suppresses_duplicate_proposa
     assert not window.static_buttons['static_launch'].isEnabled()
 
 
-@pytest.mark.parametrize('invalid', ['stamp', 'frame', 'stale', 'empty', 'unknown', 'nan', 'outside', 'score'])
+@pytest.mark.parametrize('invalid', ['stamp', 'future', 'frame', 'stale', 'expired_receipt',
+                                   'empty', 'unknown', 'nan', 'outside', 'score'])
 def test_visual_target_invalid_or_stale_is_hidden(screen, invalid):
     node, window = screen()
     image = frame(node)
@@ -2376,7 +2640,8 @@ def test_visual_target_invalid_or_stale_is_hidden(screen, invalid):
     target.header = type(image.header)()
     target.header.frame_id = 'wrong' if invalid == 'frame' else image.header.frame_id
     target.header.stamp = Time(nanoseconds=Time.from_msg(image.header.stamp).nanoseconds
-                             - (20_000_000 if invalid == 'stamp' else 0)).to_msg()
+                             - (251_000_000 if invalid == 'stamp' else
+                                -20_000_000 if invalid == 'future' else 0)).to_msg()
     if invalid == 'stale':
         node.received['image'] -= 3_000_000_000
     elif invalid == 'empty':
@@ -2390,11 +2655,13 @@ def test_visual_target_invalid_or_stale_is_hidden(screen, invalid):
     elif invalid == 'score':
         target.detections[0].results[0].hypothesis.score = float('nan')
     node.receive_visual_target(target)
+    if invalid == 'expired_receipt':
+        node.received['aiming'] -= 600_000_000
     window.refresh()
     assert not window.visual_target_box_drawn
 
 
-def test_visual_target_history_is_bounded_and_expired_prediction_does_not_freeze_video(screen):
+def test_visual_target_uses_latest_usb_video_and_expired_prediction_is_hidden(screen):
     node, window = screen()
     first = frame(node)
     node.receive_image(first)
@@ -2402,13 +2669,88 @@ def test_visual_target_history_is_bounded_and_expired_prediction_does_not_freeze
     second = frame(node)
     second.header.stamp = Time(nanoseconds=Time.from_msg(first.header.stamp).nanoseconds + 20_000_000).to_msg()
     node.receive_image(second)
-    assert node.display_image() is first
+    assert node.display_image() is second
     later = frame(node)
     first.header.stamp = Time(nanoseconds=Time.from_msg(later.header.stamp).nanoseconds - 300_000_000).to_msg()
     node.receive_image(later)
     assert node.display_image() is later
     window.refresh()
     assert not window.visual_target_box_drawn
+
+
+@pytest.mark.parametrize('predicted', [False, True])
+def test_delayed_usb_visual_box_does_not_rewind_video_or_refresh_measurement(screen, predicted):
+    node, window = screen()
+    start = node.get_clock().now().nanoseconds - 350_000_000
+    def at(offset_ms):
+        image = frame(node)
+        image.header.stamp = Time(nanoseconds=start + offset_ms * 1_000_000).to_msg()
+        return image
+    first, second, third = at(0), at(100), at(300)
+    node.receive_image(first)
+    node.receive_image(second)
+    window.refresh()
+    assert window.rendered_image is second
+    target = visual_message(first, predicted)
+    node.receive_visual_target(target)
+    node.receive_detections(visual_message(first))
+    node.receive_usb_status(String(data=json.dumps(dict(video='live', coordinate_valid=False,
+        photo_test=True, photo_range=dict(range_m=2.34, basis='assumed_size_and_fov_photo_test',
+        frame_id=first.header.frame_id, stamp=image_stamp(first))))))
+    window.refresh()
+    assert window.rendered_image is second and node.display_image() is second
+    assert window.visual_target_box_drawn and window.visual_target_label.endswith('/ +100 ms')
+    assert node.current_photo_range(second) is None
+    assert image_stamp(target) == image_stamp(first)
+    node.receive_image(third)
+    window.refresh()
+    assert window.rendered_image is third and not window.visual_target_box_drawn
+    node.receive_visual_target(visual_message(second, predicted))
+    window.refresh()
+    assert window.rendered_image is third and window.visual_target_box_drawn
+    assert window.visual_target_label.endswith('/ +200 ms')
+    assert image_stamp(node.sensor_detections) == image_stamp(first)
+    assert node.display_detections()[0] is node.sensor_detections
+    assert not window.tracking_only_box_drawn and window.plot.tracks == []
+    assert not window.static_buttons['static_lock'].isEnabled()
+    assert not window.static_buttons['static_launch'].isEnabled()
+
+
+@pytest.mark.parametrize('delay_ms', [151, 230, 250])
+def test_usb_visual_box_tolerates_brief_inference_jitter_without_new_measurement(screen, delay_ms):
+    node, window = screen()
+    image = frame(node)
+    target = visual_message(frame(node))
+    target.header.stamp = Time(nanoseconds=Time.from_msg(image.header.stamp).nanoseconds
+                              - delay_ms * 1_000_000).to_msg()
+    node.receive_image(image)
+    node.receive_visual_target(target)
+    window.refresh()
+    assert window.rendered_image is image and window.visual_target_box_drawn
+    assert window.visual_target_label.endswith(f'/ +{delay_ms} ms')
+    assert node.sensor_detections is None and node.sensor_tracking_targets is None
+    assert not window.static_buttons['static_lock'].isEnabled()
+    assert not window.static_buttons['static_launch'].isEnabled()
+
+
+@pytest.mark.parametrize('change', ['session', 'zoom', 'empty'])
+def test_usb_display_box_is_cleared_when_its_observation_context_changes(screen, change):
+    node, window = screen()
+    packet = dict(video='live', usb_session_id='old', gimbal_control=dict(zoom_generation=3))
+    node.receive_usb_status(String(data=json.dumps(packet)))
+    image = frame(node)
+    node.receive_image(image)
+    node.receive_visual_target(visual_message(image))
+    window.refresh()
+    assert window.visual_target_box_drawn
+    if change == 'empty':
+        node.receive_visual_target(Detection2DArray(header=image.header))
+    else:
+        if change == 'session': packet['usb_session_id'] = 'new'
+        else: packet['gimbal_control']['zoom_generation'] += 1
+        node.receive_usb_status(String(data=json.dumps(packet)))
+    window.refresh()
+    assert node.display_image() is image and not window.visual_target_box_drawn
 
 
 @pytest.mark.parametrize('state', ['fresh', 'prediction', 'old_stamp', 'wrong_frame', 'stale_status', 'invalid_range'])
@@ -2573,7 +2915,7 @@ def test_station_record_button_saves_coordinates_and_stale_state_only_when_enabl
     assert [row['data']['optical_xyz_m' if mode == 'usb' else 'ned'][0] for row in telemetry] == [2., 3., 4.]
     manifest = json.loads((directory / 'manifest.json').read_text())
     assert manifest['format_version'] == 4 and manifest['context']['station_mode'] == mode
-    assert manifest['context']['aircraft_control_connected'] is False
+    assert 'local/execution_status' in manifest['context']['aircraft_control_source']
     assert set(row['topic'] for row in telemetry) <= set(manifest['telemetry_topics'].values())
     assert manifest['telemetry_topics']['usb'] == '/balloon/usb_status'
     assert manifest['telemetry_topics']['observation'] == '/balloon/status'
@@ -2646,3 +2988,162 @@ def test_shared_flight_camera_recorder_declares_actual_balloon_topics(tmp_path):
         node.recorder.close()
         node.destroy_node()
         rclpy.shutdown()
+
+
+class FakeLaunchVideo:
+    def __init__(self, fails=False):
+        self.active = self.prepared = False
+        self.directory = None
+        self.error = ''
+        self.fails = fails
+        self.starts = self.closes = self.submitted = 0
+
+    def start(self, directory, image, *, wait=True):
+        assert not wait  # The Qt callback must keep ROS and FC status processing alive.
+        self.starts += 1
+        self.directory = directory
+        self.active = not self.fails
+        self.error = 'synthetic encoder failure' if self.fails else ''
+        return self.active
+
+    def close(self):
+        self.closes += 1
+        self.active = False
+
+    def submit(self, image):
+        if self.active:
+            self.submitted += 1
+
+    def context(self):
+        return dict(file='gimbal_video.mkv', error=self.error or None)
+
+
+def mock_recorded_launch(screen, tmp_path, monkeypatch, *, manual=False, fail_video=False):
+    from balloon_locator import hardware_ui
+    node, window = screen()
+    node.receive_image(frame(node))
+    usb_workflow(node, video='live')
+    window.directory_input.setText(str(tmp_path))
+    video = FakeLaunchVideo(fail_video)
+    monkeypatch.setattr(hardware_ui, 'StationVideoRecorder', lambda: video)
+    if manual:
+        assert node.start_recording(str(tmp_path))
+    else:
+        node.video_recorder = video
+    requested = []
+    execution = SimpleNamespace(running=False, status=None, received_at=None, detail='모의 준비',
+        start_sent=False, stop_requested=False, exit_confirmed=False,
+        config_matches=lambda: True, request_start=lambda: requested.append('start') or True,
+        stop=lambda reason: None)
+    window.execution = execution
+    window._execution_binding = dict(target_ned=[1., 2., -3.], field_profile_revision='mock')
+    monkeypatch.setattr(window, '_execution_ready', lambda: True)
+    monkeypatch.setattr(window, '_execution_observation', lambda:
+        (dict(ned=[1., 2., -3.], measurement_stamp=node.clocks()['sim_stamp']), time.monotonic()))
+    monkeypatch.setattr(window, '_refresh_connection_checks', lambda: None)
+    monkeypatch.setattr(window, 'refresh', window.refresh_recording)
+    return node, window, video, execution, requested
+
+
+@pytest.mark.parametrize('manual', [False, True])
+def test_launch_records_before_start_reuses_session_and_stops_on_record_button(screen, tmp_path, monkeypatch, manual):
+    node, window, video, execution, requested = mock_recorded_launch(screen, tmp_path, monkeypatch, manual=manual)
+    previous = node.recorder.directory
+    window.command('static_launch')
+    directory = node.recorder.directory
+    assert node.recorder.active and video.starts == 1 and not requested
+    if manual:
+        assert directory == previous
+    window.command('static_launch')
+    assert video.starts == 1
+    video.prepared = True
+    window._finish_recorded_launch()
+    assert requested == ['start'] and window._launch_recording_pending is None
+    node.receive_image(frame(node))
+    assert video.submitted == 1
+    window.record_button.click()
+    assert not video.active and not node.recorder.active
+    events = [json.loads(line) for line in (directory / 'events.jsonl').read_text().splitlines()]
+    assert any(row['phase'] == 'recording_prepare' and row['binding']['target_ned'] == [1., 2., -3.] for row in events)
+    assert any(row['phase'] == 'request_result' and row['success'] is True for row in events)
+
+
+@pytest.mark.parametrize('manual', [False, True])
+@pytest.mark.parametrize('failure', ['video', 'freshness', 'binding', 'request', 'cancel'])
+def test_failed_launch_never_starts_or_discards_existing_manual_session(screen, tmp_path, monkeypatch, manual, failure):
+    node, window, video, execution, requested = mock_recorded_launch(
+        screen, tmp_path, monkeypatch, manual=manual, fail_video=failure == 'video')
+    window.command('static_launch')
+    if failure == 'freshness':
+        monkeypatch.setattr(window, '_execution_ready', lambda: False)
+    elif failure == 'binding':
+        window._execution_binding = dict(target_ned=[9., 9., -9.])
+    elif failure == 'request':
+        execution.request_start = lambda: False
+    elif failure == 'cancel':
+        window._cancel_recorded_launch('모의 사용자 중지')
+    video.prepared = True
+    window._finish_recorded_launch()
+    assert not requested and window._launch_recording_pending is None
+    assert node.recorder.active is manual
+    assert not video.active and '출발 보류' in execution.detail
+
+
+def test_recorded_fc_and_execution_packets_are_source_distinct_and_not_repeated(screen, tmp_path, monkeypatch):
+    node, window, video, execution, _ = mock_recorded_launch(screen, tmp_path, monkeypatch)
+    window.command('static_launch')
+    directory = node.recorder.directory
+    packet = dict(event='fc_status', transport='ssh', ssh_state='fail', fc_port_state='fail',
+                  rx_bytes=0, tx_bytes=0, connected=False)
+    window.monitor.accept(packet)
+    execution.status = dict(phase='prepared', position_valid=False)
+    execution.received_at = time.monotonic()
+    window._record_station_status()
+    rows = node.recorder.rows
+    for _ in range(5):
+        window._record_station_status()
+    assert node.recorder.rows == rows
+    window._cancel_recorded_launch('모의 종료')
+    records = [json.loads(line) for line in (directory / 'telemetry.jsonl').read_text().splitlines()]
+    assert any(row['topic'] == 'local/fc_status' and row['data'] == packet for row in records)
+    assert any(row['topic'] == 'local/execution_status' and row['data'] == execution.status for row in records)
+
+
+def test_video_is_closed_after_log_failure(screen, tmp_path, monkeypatch):
+    node, window, video, _, _ = mock_recorded_launch(screen, tmp_path, monkeypatch)
+    window.command('static_launch')
+    node.recorder.fail(OSError('synthetic full disk'))
+    window.refresh_recording()
+    assert not video.active
+    window._finish_recorded_launch()
+    assert window._launch_recording_pending is None
+
+
+def test_window_close_requests_execution_stop_before_encoder_flush(screen, tmp_path, monkeypatch):
+    node, window, video, execution, requested = mock_recorded_launch(screen, tmp_path, monkeypatch)
+    window.command('static_launch')
+    order = []
+    execution.running = True
+    def stop():
+        order.append('stop')
+        execution.running = False
+    execution.stop = stop
+    monkeypatch.setattr(window, '_radio_checks', lambda: [execution])
+    video.close = lambda: order.append('video_flush')
+    window.close()
+    assert order[0] == 'stop' and 'video_flush' in order and not requested
+
+
+def test_node_destroy_finalizes_video_even_after_session_failure(tmp_path):
+    rclpy.init(args=[])
+    node = StationNode('usb')
+    try:
+        assert node.start_recording(str(tmp_path))
+        video = FakeLaunchVideo()
+        video.active = True
+        node.video_recorder = video
+        node.recorder.fail(OSError('synthetic log failure'))
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+    assert not video.active and video.closes > 0
