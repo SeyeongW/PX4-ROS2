@@ -234,29 +234,29 @@ class AttitudeIndicator(QtWidgets.QWidget):
         scale = max(1., min(2.5, self.height()/92., self.width()/132.))
         font = painter.font();font.setPixelSize(round(12*min(scale,1.7)));painter.setFont(font)
         bounds = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        painter.fillRect(bounds, QtGui.QColor('#253442'))
+        painter.fillRect(bounds, QtGui.QColor('#26292d'))
         if self.angles is not None:
             painter.save()
             painter.setClipRect(bounds)
             painter.setTransform(self.horizon_transform())
             extent = 4.*max(self.width(), self.height())
-            painter.fillRect(QtCore.QRectF(-extent, -extent, 2*extent, extent), QtGui.QColor('#346e90'))
-            painter.fillRect(QtCore.QRectF(-extent, 0., 2*extent, extent), QtGui.QColor('#85613d'))
-            painter.setPen(QtGui.QPen(QtGui.QColor('#e3ecf1'), 1.))
+            painter.fillRect(QtCore.QRectF(-extent, -extent, 2*extent, extent), QtGui.QColor('#3d5566'))
+            painter.fillRect(QtCore.QRectF(-extent, 0., 2*extent, extent), QtGui.QColor('#5a4a3a'))
+            painter.setPen(QtGui.QPen(QtGui.QColor('#f5f5f5'), 1.))
             painter.drawLine(QtCore.QPointF(-extent, 0.), QtCore.QPointF(extent, 0.))
             for degrees in (-30, -20, -10, 10, 20, 30):
                 y = -degrees*self.height()/70.
                 half = (15. if degrees % 20 == 0 else 9.)*scale
                 painter.drawLine(QtCore.QPointF(-half, y), QtCore.QPointF(half, y))
             painter.restore()
-            painter.setPen(QtGui.QPen(QtGui.QColor('#ffd276'), 2.))
+            painter.setPen(QtGui.QPen(QtGui.QColor('#f5f5f5'), 2.))
             cx, cy = self.width()/2., self.height()/2.
             for x1, x2 in ((cx-28.*scale, cx-8.*scale), (cx+8.*scale, cx+28.*scale)):
                 painter.drawLine(QtCore.QPointF(x1, cy), QtCore.QPointF(x2, cy))
             painter.drawEllipse(QtCore.QPointF(cx, cy), 2., 2.)
         if not self.display_live:
-            painter.fillRect(bounds, QtGui.QColor(20, 29, 37, 155))
-        painter.setPen(QtGui.QColor('#f3f5f7'))
+            painter.fillRect(bounds, QtGui.QColor(30, 33, 36, 170))
+        painter.setPen(QtGui.QColor('#f5f5f5'))
         painter.drawText(bounds.adjusted(5, 2, -5, -2), QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft, 'FC 수평계')
         if self.angles is None:
             label = '자세 미수신'
@@ -278,7 +278,7 @@ class StationStatusPanel(QtWidgets.QFrame):
         header=QtWidgets.QHBoxLayout()
         self.title=QtWidgets.QLabel('기체 · MAVLink');self.title.setObjectName('stationStatusTitle')
         header.addWidget(self.title,1)
-        self.rtl_button=QtWidgets.QPushButton('RTL · 복귀')
+        self.rtl_button=QtWidgets.QPushButton('RTL · 복귀');self.rtl_button.setObjectName('rtlButton')
         self.rtl_button.setAccessibleName('RTL 복귀 요청')
         self.rtl_button.clicked.connect(self.rtl_requested.emit)
         header.addWidget(self.rtl_button);layout.addLayout(header)
@@ -363,18 +363,22 @@ class StationStatusPanel(QtWidgets.QFrame):
             self._display_font_size=size
             padding=3 if size>=18 else 2
             self.setStyleSheet(
-                'QWidget#stationStatusBody { background:#24313d; } '
-                f'QLabel#stationStatusTitle {{ background:#344858; color:#f3f6f8; padding:6px 8px; font-size:{size}px; font-weight:600; }} '
-                f'QLabel[statusName="true"] {{ color:#c8d5df; font-size:{max(13,round(size*.9))}px; font-weight:600; }} '
-                f'QLabel[role="statusValue"] {{ color:#f3f6f8; font-size:{size}px; font-weight:500; }} '
+                'QWidget#stationStatusBody { background:#26292d; } '
+                f'QLabel#stationStatusTitle {{ background:transparent; color:#aaaaaa; padding:6px 2px; font-size:{size}px; '
+                'font-weight:600; border-bottom:1px solid #45484d; } '
+                f'QLabel[statusName="true"] {{ color:#aaaaaa; font-size:{max(13,round(size*.9))}px; font-weight:600; }} '
+                f'QLabel[role="statusValue"] {{ color:#f5f5f5; font-size:{size}px; font-weight:500; }} '
                 f'QLabel[statusBand] {{ padding:{padding}px 8px; }} '
-                'QLabel[statusBand="even"] { background:#2c3b48; } '
-                'QLabel[statusBand="odd"] { background:#24313d; } '
-                'QLabel[secondColumn="true"] { border-left:6px solid #1b2732; } '
-                'QLabel[homeColumn="distance"] { background:#2c3b48; padding:4px 10px; } '
-                'QLabel[homeColumn="altitude"] { background:#344858; padding:4px 10px; } '
-                f'QLabel[role="homeValue"] {{ color:#f3f6f8; font-size:{size*2+4}px; font-weight:600; }} '
-                'QLabel[observationHeld="true"] { color:#aeb9c3; }')
+                'QLabel[statusBand="even"] { background:#2a2d31; } '
+                'QLabel[statusBand="odd"] { background:#26292d; } '
+                'QLabel[secondColumn="true"] { border-left:6px solid #1e2124; } '
+                'QLabel[homeColumn="distance"] { background:#2a2d31; padding:4px 10px; } '
+                'QLabel[homeColumn="altitude"] { background:#2f3236; padding:4px 10px; } '
+                f'QLabel[role="homeValue"] {{ color:#f5f5f5; font-size:{size*2+4}px; font-weight:400; }} '
+                'QLabel[observationHeld="true"] { color:#8d8d8d; } '
+                'QPushButton#rtlButton { color:#ff4136; border:1px solid #ff4136; } '
+                'QPushButton#rtlButton:hover { background:rgba(255,65,54,0.12); } '
+                'QPushButton#rtlButton:disabled { color:#767676; border-color:#34373b; background:transparent; }')
         super().resizeEvent(event)
 
     def set_rtl_state(self, enabled, detail):

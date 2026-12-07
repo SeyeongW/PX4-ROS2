@@ -13,10 +13,10 @@ from .station_display_filter import StatusWindow
 from .stl_airframe import ASSET_NAMES, _mesh_bounds
 
 
-COLORS = {'ok': '#59cc95', 'fault': '#ff8b8b', 'unknown': '#e8aa50'}
-MUTED = '#c8d5df'
-SURFACE = '#24313d'
-TEXT = '#f3f6f8'
+COLORS = {'ok': '#4f9a78', 'fault': '#ff4136', 'unknown': '#c9a75a'}
+MUTED = '#aaaaaa'
+SURFACE = '#26292d'
+TEXT = '#f5f5f5'
 ROWS = (('fc', 'FC'), ('pi', 'Pi'), ('radio', 'RF'), ('gps', 'GPS'),
         ('battery', '배터리'), ('imu', 'IMU'), ('rc', 'RC'), ('motor_outputs', 'FC 출력'))
 # Exploded schematic boxes, not measured physical board positions. In the source
@@ -167,7 +167,7 @@ def _render_airframe(directory):
     painter.setPen(QtCore.Qt.NoPen)
     for index in np.argsort(faces.mean(axis=1) @ depth):
         shade = int(65+85*light[index])
-        painter.setBrush(QtGui.QColor(shade, shade+9, shade+17))
+        painter.setBrush(QtGui.QColor(shade, shade+2, shade+4))
         painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(*point) for point in xy[index]]))
     painter.end()
     anchors = {name: tuple(np.asarray(point) @ projection*scale+offset) for name, point in PODS.items()}
@@ -305,7 +305,7 @@ class AirframeStatusWidget(QtWidgets.QWidget):
         if self.image is not None:
             painter.drawImage(image_rect, self.image)
             painter.fillRect(QtCore.QRectF(image_rect.left()+side*.35, image_rect.top()+side*.29,
-                                          side*.30, side*.43), QtGui.QColor(36, 49, 61, 210))
+                                          side*.30, side*.43), QtGui.QColor(38, 41, 45, 210))
             box_font = painter.font()
             box_font.setPixelSize(max(6, min(text_size, round(side*.04))))
             painter.setFont(box_font)

@@ -146,7 +146,7 @@ class PathOverview(QtWidgets.QWidget):
         from matplotlib.ticker import MaxNLocator
         korean_font = FontProperties(family='Noto Sans CJK JP', size=8)
         self._axis_font = korean_font
-        self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 6), facecolor='#28292c'))
+        self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 6), facecolor='#26292d'))
         self.canvas.setMinimumSize(360, 300)
         self.canvas.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
         grid = self.canvas.figure.add_gridspec(2, 2, height_ratios=[1, 2])
@@ -166,28 +166,28 @@ class PathOverview(QtWidgets.QWidget):
         self.xyz.disable_mouse_rotation()
         self._xyz_ranges = None
         for axes in (self.xy, self.altitude, self.xyz):
-            axes.set_facecolor('#28292c')
-            axes.tick_params(colors='#c5c8cd', labelsize=8, pad=2)
-            axes.title.set_color('#f0f1f2')
+            axes.set_facecolor('#26292d')
+            axes.tick_params(colors='#aaaaaa', labelsize=8, pad=2)
+            axes.title.set_color('#f5f5f5')
             axes.title.set_fontsize(10)
             for spine in axes.spines.values():
-                spine.set_color('#686a70')
+                spine.set_color('#45484d')
             axes.grid(alpha=.2)
             for axis in (axes.xaxis, axes.yaxis):
-                axis.label.set_color('#c5c8cd')
+                axis.label.set_color('#aaaaaa')
                 axis.label.set_fontsize(9)
                 axis.set_major_locator(MaxNLocator(nbins=4))
-                axis.get_offset_text().set_color('#c5c8cd')
-        self.xyz.zaxis.label.set_color('#c5c8cd')
+                axis.get_offset_text().set_color('#aaaaaa')
+        self.xyz.zaxis.label.set_color('#aaaaaa')
         self.xyz.zaxis.label.set_fontsize(9)
         for axis in (self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis):
             axis.set_major_locator(MaxNLocator(nbins=2, steps=[1, 2, 5, 10]))
-            axis.pane.set_facecolor('#28292c')
-            axis.pane.set_edgecolor('#686a70')
+            axis.pane.set_facecolor('#26292d')
+            axis.pane.set_edgecolor('#45484d')
         self.xyz.yaxis.set_tick_params(pad=8)  # Separate X/Y values on nearly vertical paths.
-        self.xy_line, = self.xy.plot([], [], color='#edbd63', linewidth=2)
-        self.altitude_line, = self.altitude.plot([], [], color='#edbd63', linewidth=2)
-        self.xyz_line, = self.xyz.plot([], [], [], color='#edbd63', linewidth=2)
+        self.xy_line, = self.xy.plot([], [], color='#f5f5f5', linewidth=1.6)
+        self.altitude_line, = self.altitude.plot([], [], color='#f5f5f5', linewidth=1.6)
+        self.xyz_line, = self.xyz.plot([], [], [], color='#f5f5f5', linewidth=1.6)
         self.markers, self.altitude_markers = [], []
         for marker, color, label in (('o', '#69b1ff', '드론 출발점'), ('x', '#ff8c91', '풍선 목표'),
                                      ('D', '#72d6aa', '경로 끝')):
@@ -1287,31 +1287,48 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.setWindowTitle('실기체 관제')
         self.setMinimumSize(960, 700)
         self.resize(1440, 900)
+        # Dark operational theme: near-black canvas, gray ladder, hairline rules, small radii.
+        # Green only marks a passed check; red only marks failures and stop/return actions.
         self.setStyleSheet(self.styleSheet() + '''
-            QWidget { background:#18212a; color:#f3f6f8; font-family:"Noto Sans CJK KR",sans-serif; font-size:14px; }
-            QFrame[role="panel"] { background:#24313d; border:1px solid #526574; border-radius:2px; }
+            QWidget { background:#1e2124; color:#f5f5f5; font-family:"Inter","Noto Sans CJK KR",sans-serif; font-size:14px; }
+            QFrame[role="panel"] { background:#26292d; border:1px solid #45484d; border-radius:2px; }
             QLabel { background:transparent; }
-            QLabel[role="muted"] { color:#c8d5df; }
-            QLabel[role="sectionTitle"] { background:#344858; color:#f3f6f8; padding:5px 8px; font-size:16px; font-weight:600; }
-            QLabel[role="linkBadge"] { background:#2c3b48; border:1px solid #526574; padding:5px 6px; font-weight:600; }
-            QLabel#titleLabel { font-size:22px; font-weight:700; }
-            QLabel[checkState="pass"] { color:#f0f1f2; }
-            QLabel[checkState="fail"] { color:#ffada8; }
-            QLabel[checkState="stale"], QLabel[checkState="skip"] { color:#d5c7a2; }
-            QLabel[checkState="running"] { color:#9bc1ff; }
-            QPushButton { background:#344858; border:1px solid #718697; border-radius:3px; padding:7px 10px; font-weight:600; }
-            QPushButton:hover { background:#425d71; border-color:#b2c9d9; }
-            QPushButton:focus { border:2px solid #9bc1ff; }
-            QPushButton:disabled { background:#222d37; color:#a7b4bf; border-color:#465564; }
-            QPushButton#resumeAutoButton { background:#2b64ad; color:white; border-color:#5689cf; }
-            QPushButton#resumeAutoButton:disabled { background:#222d37; color:#a7b4bf; border-color:#465564; }
-            QPushButton#staticLockButton { background:#344858; border-color:#718697; }
-            QPushButton#staticLockButton:hover { background:#425d71; }
-            QAbstractSpinBox { background:#2c3b48; border:1px solid #718697; padding:4px; }
-            QTabWidget::pane { background:#24313d; border:1px solid #526574; }
-            QTabBar::tab { background:#2c3b48; color:#c8d5df; border-color:#526574; padding:7px 10px; font-weight:600; }
-            QTabBar::tab:selected { background:#344858; color:#f3f6f8; border-top:2px solid #9bc1ff; }
-            QSplitter::handle { background:#526574; }
+            QLabel[role="muted"] { color:#aaaaaa; }
+            QLabel[role="sectionTitle"] { background:transparent; color:#aaaaaa; padding:6px 2px; font-size:13px; font-weight:600;
+                                          border-bottom:1px solid #45484d; }
+            QLabel[role="linkBadge"] { background:transparent; color:#aaaaaa; border:1px solid #45484d; border-radius:4px;
+                                       padding:5px 8px; font-size:12px; font-weight:600; }
+            QLabel#titleLabel { font-size:24px; font-weight:400; color:#f5f5f5; }
+            QLabel[checkState="pass"] { color:#f5f5f5; }
+            QLabel[checkState="fail"] { color:#ff4136; }
+            QLabel[checkState="stale"], QLabel[checkState="skip"] { color:#c9a75a; }
+            QLabel[checkState="running"] { color:#aaaaaa; }
+            QLabel[role="linkBadge"][checkState="pass"] { border-left:4px solid #2b5945; }
+            QLabel[role="linkBadge"][checkState="fail"] { border-color:#ff4136; }
+            QPushButton { background:transparent; color:#f5f5f5; border:1px solid #5c5f64; border-radius:4px;
+                          padding:8px 14px; font-weight:600; }
+            QPushButton:hover { background:#2f3236; border-color:#aaaaaa; }
+            QPushButton:pressed { background:#383b40; }
+            QPushButton:focus { border:2px solid #f5f5f5; }
+            QPushButton:checked { background:#2f3236; border-color:#f5f5f5; }
+            QPushButton:disabled { background:transparent; color:#767676; border-color:#34373b; }
+            QPushButton#staticLaunchButton, QPushButton#resumeAutoButton { background:#f5f5f5; color:#1e2124; border-color:#f5f5f5; }
+            QPushButton#staticLaunchButton:hover, QPushButton#resumeAutoButton:hover { background:#ffffff; }
+            QPushButton#staticLaunchButton:disabled, QPushButton#resumeAutoButton:disabled {
+                background:transparent; color:#767676; border-color:#34373b; }
+            QPushButton#staticAbortButton { color:#ff4136; border-color:#ff4136; }
+            QPushButton#staticAbortButton:hover { background:rgba(255,65,54,0.12); }
+            QPushButton#staticAbortButton:disabled { color:#767676; border-color:#34373b; background:transparent; }
+            QAbstractSpinBox, QPlainTextEdit { background:#2f3236; color:#f5f5f5; border:1px solid #45484d; border-radius:4px; padding:4px 6px; }
+            QAbstractSpinBox:focus, QPlainTextEdit:focus { border:1px solid #f5f5f5; }
+            QScrollArea { background:transparent; border:none; }
+            QTabWidget::pane { background:#26292d; border:1px solid #45484d; border-radius:2px; }
+            QTabBar::tab { background:transparent; color:#aaaaaa; border:none; border-bottom:2px solid transparent;
+                           padding:8px 12px; font-weight:600; }
+            QTabBar::tab:selected { color:#f5f5f5; border-bottom:2px solid #f5f5f5; }
+            QTabBar::tab:hover { color:#f5f5f5; }
+            QSplitter::handle { background:#45484d; }
+            QToolTip { background:#2f3236; color:#f5f5f5; border:1px solid #45484d; padding:4px 6px; }
         ''')
         # Reuse the existing feed widgets and command buttons. The old dashboard
         # remains hidden so its diagnostics/recording and safety gates stay intact.
