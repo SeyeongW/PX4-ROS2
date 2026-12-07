@@ -223,6 +223,40 @@ class HailoYolo:
         self._stack.close()
 
 
+
+def detection_payload(measurement, shape):
+    """현재 관측만 기존 16바이트 UDP 형식으로 변환한다."""
+    if measurement is None:
+        return struct.pack('<4f', 0., 0., 0., 0.)
+    height, width = shape[:2]
+    return struct.pack('<4f', 1., measurement.cx-width/2,
+                       height/2-measurement.cy, measurement.diameter_px/2)
+
+
+def draw_roi_overlay(frame, result):
+    """광류 계산 이후에만 호출한다: 청록 검색 영역, 초록 관측, 노랑 예측."""
+    cyan, green, yellow = (255, 255, 0), (0, 255, 0), (0, 255, 255)
+    if result.search_roi is not None:
+        x, y, width, height = result.search_roi
+        cv2.rectangle(frame, (x, y), (x+width-1, y+height-1), cyan, 1)
+    for detection in result.observations:
+        x, y, width, height = map(int, detection.bbox)
+        cv2.rectangle(frame, (x, y), (x+width, y+height), green, 2)
+        cv2.putText(frame, f'{detection.score:.2f}', (x, max(y-5, 60)),
+                    cv2.FONT_HERSHEY_SIMPLEX, .5, green, 1)
+    if result.target is not None and result.target.source == 'predicted':
+        x, y, width, height = map(int, result.target.bbox)
+        cv2.rectangle(frame, (x, y), (x+width, y+height), yellow, 2)
+        cv2.putText(frame, 'PREDICT', (x, max(y-5, 60)),
+                    cv2.FONT_HERSHEY_SIMPLEX, .5, yellow, 1)
+    search = 'ROI' if result.search_roi is not None else 'FULL SEARCH'
+    state = 'TRACKING' if result.state == 'detected' else result.state.upper()
+    status = f'{search} | {state}'
+    cv2.rectangle(frame, (0, 0), (frame.shape[1]-1, 28), (20, 20, 20), -1)
+    cv2.putText(frame, status, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, .52,
+                yellow if result.measurement is None else cyan, 1)
+
+
 def run(args):
     yolo = None
     if args.detector == 'yolo':
@@ -254,6 +288,15 @@ def run(args):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         dst = (args.host, args.port)
 
+        roi_pipeline = None
+        if args.roi_tracking:
+            from roi_tracking import OnboardRoiTracker
+            roi_pipeline = OnboardRoiTracker(yolo, confidence=args.conf,
+                                            min_radius=args.min_radius, max_radius=args.max_radius)
+        if args.display:
+            cv2.namedWindow('balloon detector', cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
+            cv2.resizeWindow('balloon detector', 960, 540)
+
         t_log = 0.0
         while True:
             ok, frame = cap.read()
@@ -264,7 +307,11 @@ def run(args):
             h, w = frame.shape[:2]
             cx0, cy0 = w / 2.0, h / 2.0
 
-            if yolo is not None:
+            roi_result = None
+            if roi_pipeline is not None:
+                roi_result = roi_pipeline.process(frame, time.monotonic())
+                dets = list(roi_result.observations)
+            elif yolo is not None:
                 dets = []
                 for x0, y0, x1, y1, sc, _ in yolo.detect(frame):     # score 내림차순
                     d = ((x1 - x0) + (y1 - y0)) / 2.0                # 가로/세로 평균을 지름으로
@@ -280,14 +327,15 @@ def run(args):
                     min_fill=args.min_fill,
                 )
 
-            if dets:
-                best = dets[0]                          # score 기준 가장 신뢰도 높은 것
+            best = (roi_result.measurement if roi_result is not None else
+                    dets[0] if dets else None)
+            payload = detection_payload(best, frame.shape)
+            if best is not None:
                 dx = best.cx - cx0
                 dy = -(best.cy - cy0)                   # 이미지 y 아래 양수 → 반전
                 r = best.diameter_px / 2.0
-                payload = struct.pack('<4f', 1.0, dx, dy, r)
 
-                if args.display:
+                if args.display and roi_result is None:
                     if yolo is not None:
                         bx, by, bw, bh = (int(v) for v in best.bbox)
                         cv2.rectangle(frame, (bx, by), (bx + bw, by + bh), (0, 255, 0), 2)
@@ -297,18 +345,23 @@ def run(args):
                         cv2.circle(frame, (int(best.cx), int(best.cy)), int(r), (0, 255, 0), 2)
                     cv2.putText(frame, f'r={r:.0f}px dx={dx:.0f} dy={dy:.0f}',
                                 (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
-            else:
-                payload = struct.pack('<4f', 0.0, 0.0, 0.0, 0.0)
+            if args.display and roi_result is not None:
+                draw_roi_overlay(frame, roi_result)
 
             sock.sendto(payload, dst)
 
             now = time.monotonic()
             if now - t_log > 2.0:
-                if dets:
-                    print(f'[detector] 검출: r={dets[0].diameter_px/2:.0f}px  '
-                          f'dx={dets[0].cx-cx0:.0f}  dy={-(dets[0].cy-cy0):.0f}', flush=True)
+                if best is not None:
+                    print(f'[detector] 검출: r={best.diameter_px/2:.0f}px  '
+                          f'dx={best.cx-cx0:.0f}  dy={-(best.cy-cy0):.0f}', flush=True)
                 else:
                     print('[detector] 미검출', flush=True)
+                if roi_result is not None:
+                    search = 'ROI' if roi_result.search_roi is not None else 'FULL SEARCH'
+                    print(f'[roi] {search} state={roi_result.state} roi={roi_result.search_roi} '
+                          f'udp_detected={int(best is not None)} '
+                          f'gmc={roi_result.camera_motion.get("reason", "unknown")}', flush=True)
                 t_log = now
 
             if args.display:
@@ -360,10 +413,14 @@ def main(argv=None):
     ap.add_argument('--iou', type=float, default=IOU, help='NMS IoU 기준 [0-1] (NMS 없는 HEF일 때)')
     ap.add_argument('--classes', type=int, nargs='+', default=CLASSES, metavar='ID',
                     help='YOLO에서 표적으로 볼 클래스 ID (기본: 전부)')
+    ap.add_argument('--roi-tracking', action='store_true',
+                    help='Hailo YOLO에 지상국 ROI/시간 추적 적용; 예측은 표시 전용')
     ap.add_argument('--display', action='store_true',
                     help='디버그 창 (헤드리스 환경에서는 끌 것)')
 
     args=ap.parse_args(argv)
+    if args.roi_tracking and args.detector != 'yolo':
+        ap.error('--roi-tracking requires --detector yolo')
     if (min(args.width,args.height,args.fps)<=0 or not 1<=args.port<=65535
             or not all(math.isfinite(v) for v in (args.min_radius,args.max_radius,args.min_circularity,args.min_fill))
             or not 0<args.min_radius<args.max_radius
