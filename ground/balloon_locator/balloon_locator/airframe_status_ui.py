@@ -13,17 +13,25 @@ from .station_display_filter import StatusWindow
 from .stl_airframe import ASSET_NAMES, _mesh_bounds
 
 
-COLORS = {'ok': '#59cc95', 'fault': '#ff8b8b', 'unknown': '#e8aa50'}
-MUTED = '#c8d5df'
-SURFACE = '#24313d'
-TEXT = '#f3f6f8'
+COLORS = {'ok': '#4f9a78', 'fault': '#ff4136', 'unknown': '#c9a75a'}
+MUTED = '#aaaaaa'
+SURFACE = '#26292d'
+TEXT = '#f5f5f5'
 ROWS = (('fc', 'FC'), ('pi', 'Pi'), ('radio', 'RF'), ('gps', 'GPS'),
         ('battery', '배터리'), ('imu', 'IMU'), ('rc', 'RC'), ('motor_outputs', 'FC 출력'))
 # Exploded schematic boxes, not measured physical board positions. In the source
 # model battery/ESC/FC/Pi occupy different depths and overlap in the top view.
 INTERNAL_BOXES = (('battery', 'BAT'), ('esc', 'ESC'), ('fc', 'FC'),
                   ('pi', 'Pi'), ('radio', 'RF'), ('gps', 'GPS'))
-PODS = {f'P{i}': point for i, point in enumerate(
+# Source STL axes -> FC body FRD axes (rows: FC body x/forward, y/right, z/down in STL coordinates).
+# The FC is mounted pitched 90 deg: in hover it reads level, its yaw (heading) axis is the
+# fuselage axis, and the STL nose (+Y) points along FC -z (up). FC +x is the STL -Z side
+# (the face that leads when the aircraft pitches over into forward flight).
+# Check on the aircraft: roll it right and the right side must go down on screen.
+MESH_TO_BODY = ((0., 0., -1.), (1., 0., 0.), (0., -1., 0.))
+MESH_NOSE = (0., 1., 0.)   # STL nose / thrust direction
+ATTITUDE_MESH_CELLS = 30   # decimation grid for the live 3-D attitude view (higher = finer, slower)
+PODS = {f'M{i}': point for i, point in enumerate(
     ((0., 1049., 120.), (120., 1049., 0.), (0., 1049., -120.), (-120., 1049., 0.)), 1)}
 
 
@@ -134,16 +142,48 @@ def _mesh_directory():
     return next((p for p in candidates if all((p/(name+'.stl')).is_file() for name in ASSET_NAMES)), candidates[0])
 
 
-@lru_cache(maxsize=2)
-def _render_airframe(directory):
-    """One fixed orthographic raster per asset directory, shared across widgets."""
+def _load_faces(directory):
+    """All airframe triangles (N, 3, 3) in source STL millimetres."""
     dtype = np.dtype([('normal', '<f4', (3,)), ('v', '<f4', (3, 3)), ('attribute', '<u2')])
     parts = []
     for name in ASSET_NAMES:
         path = Path(directory)/(name+'.stl')
         _mesh_bounds(path, [0., 0., 0.], 1.)  # Reuse the existing binary/finite validation.
         parts.append(np.frombuffer(path.read_bytes()[84:], dtype=dtype)['v'].astype(float))
-    faces = np.concatenate(parts)
+    return np.concatenate(parts)
+
+
+@lru_cache(maxsize=2)
+def attitude_mesh(directory, cells=ATTITUDE_MESH_CELLS):
+    """Decimated airframe for the live 3-D attitude view, in FC body FRD axes.
+
+    Vertex clustering on a cells^3 grid keeps the silhouette while cutting the
+    ~85k source triangles to a few thousand. Returns (vertices (V,3), triangles (F,3)),
+    centred and scaled so the longest side is 1.
+    """
+    faces = _load_faces(directory)
+    points = faces.reshape(-1, 3)
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    size = float(max(hi-lo))
+    cell = size/cells
+    index = np.floor((points-lo)/cell).astype(np.int64)
+    key = (index[:, 0]*(cells+1)+index[:, 1])*(cells+1)+index[:, 2]
+    unique, inverse = np.unique(key, return_inverse=True)
+    vertices = np.zeros((len(unique), 3))
+    np.add.at(vertices, inverse, points)
+    vertices /= np.bincount(inverse)[:, None]
+    triangles = inverse.reshape(-1, 3)
+    keep = ((triangles[:, 0] != triangles[:, 1]) & (triangles[:, 1] != triangles[:, 2])
+            & (triangles[:, 0] != triangles[:, 2]))
+    triangles = np.unique(np.sort(triangles[keep], axis=1), axis=0)
+    vertices = (vertices-(lo+hi)*.5)/size
+    return vertices @ np.asarray(MESH_TO_BODY, float).T, triangles
+
+
+@lru_cache(maxsize=2)
+def _render_airframe(directory):
+    """One fixed orthographic raster per asset directory, shared across widgets."""
+    faces = _load_faces(directory)
     # Fixed upper oblique view: 40 degrees from the source +Y nose/top axis,
     # azimuth 45 degrees. All four pods stay separate; this is not FC attitude.
     tilt, diagonal = math.radians(40.), math.sqrt(.5)
@@ -167,7 +207,7 @@ def _render_airframe(directory):
     painter.setPen(QtCore.Qt.NoPen)
     for index in np.argsort(faces.mean(axis=1) @ depth):
         shade = int(65+85*light[index])
-        painter.setBrush(QtGui.QColor(shade, shade+9, shade+17))
+        painter.setBrush(QtGui.QColor(shade, shade+2, shade+4))
         painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(*point) for point in xy[index]]))
     painter.end()
     anchors = {name: tuple(np.asarray(point) @ projection*scale+offset) for name, point in PODS.items()}
@@ -266,7 +306,7 @@ class AirframeStatusWidget(QtWidgets.QWidget):
         lines = [f'{label}: {self.states[key]["text"]} — {self.states[key]["reason"]}' for key, label in ROWS]
         lines += [f'{key}: {self.states[key]["text"]} — {self.states[key]["reason"]}'
                   for key in ('gyro', 'accel', 'mag', 'baro', 'camera', 'esc')]
-        lines += ['P1–P4는 STL 도면 위치이며 FC 모터 번호가 아닙니다.',
+        lines += ['M1–M4는 STL 도면 위치이며 FC 모터 번호와 아직 매핑되지 않았습니다.',
                   '표시 상태는 10초 구간의 유효 수신을 집계하며, 명시 이상·비활성은 즉시 반영합니다.',
                   'FC 출력 health는 개별 모터 연결/RPM 실측이 아닙니다.',
                   '기수(+Y) 상단 축에서 40° 기울여 내려다본 고정 상부 사선 도면입니다.',
@@ -305,7 +345,7 @@ class AirframeStatusWidget(QtWidgets.QWidget):
         if self.image is not None:
             painter.drawImage(image_rect, self.image)
             painter.fillRect(QtCore.QRectF(image_rect.left()+side*.35, image_rect.top()+side*.29,
-                                          side*.30, side*.43), QtGui.QColor(36, 49, 61, 210))
+                                          side*.30, side*.43), QtGui.QColor(38, 41, 45, 210))
             box_font = painter.font()
             box_font.setPixelSize(max(6, min(text_size, round(side*.04))))
             painter.setFont(box_font)
@@ -360,7 +400,7 @@ class AirframeStatusWidget(QtWidgets.QWidget):
         painter.setFont(font)
         painter.setPen(QtGui.QColor(MUTED))
         footer_y = int(min(self.height()-footer_size-13, content_top+content_height+footer_size+3))
-        painter.drawText(7, footer_y, 'P1–P4 · FC 번호 매핑 미설정')
+        painter.drawText(7, footer_y, 'M1–M4 · FC 모터 번호 매핑 미설정')
         painter.setPen(QtGui.QColor(COLORS['unknown']))
         painter.drawText(7, footer_y+footer_size+3, '카메라·HEF 미확인')
         for index, (state, text) in enumerate((('ok', '정상'), ('fault', '이상'), ('unknown', '미확인'))):

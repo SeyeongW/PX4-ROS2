@@ -7,7 +7,9 @@ import time
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-from .station_display_filter import StatusWindow
+from .station_display_filter import PREDICTION_HORIZON_SEC, StatusWindow
+
+PREDICTION_HORIZON_TEXT = f'{PREDICTION_HORIZON_SEC:g}초'
 
 
 def _number(value):
@@ -153,33 +155,90 @@ def status_values(packet, received_at, *, now=None, radio=None, execution=False)
     return values, detail
 
 
+# ── Display filter tuning: (process accel sigma, measurement sigma, max rate) ──
+ATTITUDE_FILTER = (200., .5, 360.)   # deg/s², deg, deg/s
+POSITION_FILTER = (4., .3, 40.)      # m/s², m, m/s
+VELOCITY_FILTER = (8., .3, 40.)      # m/s³, m/s, m/s²
+# ── 3-D attitude view ──
+ATTITUDE_PITCH_OFFSET_DEG = 0.       # extra display pitch; the 90 deg FC mounting is in airframe_status_ui.MESH_TO_BODY
+NUMBER_FONT = 'JetBrains Mono'       # fixed-width digits for live values (bundled, loaded by hardware_ui)
+NUMERIC_KEYS = ('speed', 'attitude', 'position', 'velocity')   # status rows that are numbers only
+ATTITUDE_VIEW_AZIMUTH_DEG = 35.      # chase camera: looking north (heading), rotated right
+ATTITUDE_VIEW_ELEVATION_DEG = 22.    # and looking down from above
+ATTITUDE_REPAINT_MS = 100            # ~10 Hz repaint while tracking/predicting
+
+
+def attitude_matrix(roll_deg, pitch_deg, yaw_deg=0.):
+    """Body FRD -> local NED rotation for ZYX Euler angles (yaw, pitch, roll)."""
+    r, p, y = (math.radians(v) for v in (roll_deg, pitch_deg, yaw_deg))
+    cr, sr, cp, sp, cy, sy = math.cos(r), math.sin(r), math.cos(p), math.sin(p), math.cos(y), math.sin(y)
+    return ((cy*cp, cy*sp*sr-sy*cr, cy*sp*cr+sy*sr),
+            (sy*cp, sy*sp*sr+cy*cr, sy*sp*cr-cy*sr),
+            (-sp, cp*sr, cp*cr))
+
+
 class AttitudeIndicator(QtWidgets.QWidget):
-    """Interpolate the display between observations, never extrapolate flight data."""
-    def __init__(self, parent=None):
+    """Live 3-D airframe attitude from FC roll/pitch (heading-locked chase view) plus numbers.
+
+    A Kalman display filter bridges RF gaps up to the prediction horizon; predicted
+    frames are labelled EST. Display only: nothing here feeds flight or path logic.
+    """
+    STATE_LABELS = {'tracking': 'LIVE', 'predicted': 'EST', 'held': 'HOLD', 'unavailable': 'NO DATA'}
+
+    def __init__(self, parent=None, mesh_dir=None):
         super().__init__(parent)
-        from .station_display_filter import LinearDisplayValue
-        self._filters = (LinearDisplayValue(angular=True), LinearDisplayValue())
+        from .station_display_filter import KalmanDisplayValue
+        tuning = dict(accel_sigma=ATTITUDE_FILTER[0], meas_sigma=ATTITUDE_FILTER[1], max_rate=ATTITUDE_FILTER[2])
+        self._filters = (KalmanDisplayValue(angular=True, **tuning), KalmanDisplayValue(**tuning),
+                         KalmanDisplayValue(angular=True, **tuning))
         self._sample_key = None
         self.display_angles = None
+        self.display_yaw = None
         self.display_state = 'unavailable'
-        self.setFixedSize(132, 92)
-        self.setAccessibleName('FC 수평계')
+        self.setMinimumSize(200, 150)
+        self.setMaximumSize(420, 320)
+        self.setAccessibleName('FC 자세 3D')
         self.angles = None
+        self.yaw = None
         self.observed_at = None
         self.live = False
         self._status_window = StatusWindow()
         self.display_live = False
         self.age_sec = None
+        self.mesh = None
+        try:
+            from .airframe_status_ui import _mesh_directory, attitude_mesh
+            self.mesh = attitude_mesh(str(mesh_dir or _mesh_directory()))
+        except (OSError, ValueError):
+            self.mesh = None
+        # Repaint between RF packets so the Kalman prediction moves smoothly.
+        self._repaint_timer = QtCore.QTimer(self)
+        self._repaint_timer.setInterval(ATTITUDE_REPAINT_MS)
+        self._repaint_timer.timeout.connect(self._tick)
 
     def clear(self):
-        self.angles = self.observed_at = self.age_sec = None
-        self.display_angles = self._sample_key = None
+        self.angles = self.yaw = self.observed_at = self.age_sec = None
+        self.display_angles = self.display_yaw = self._sample_key = None
         self.display_state = 'unavailable'
         for axis in self._filters:
             axis.reset()
         self.live = False
         self._status_window.clear()
         self.display_live = False
+        self._repaint_timer.stop()
+        self.update()
+
+    def _sample_display(self, now):
+        samples = [axis.sample(now) for axis in self._filters]
+        self.display_angles = (tuple(item['value'] for item in samples[:2])
+                               if all(item['value'] is not None for item in samples[:2]) else None)
+        self.display_yaw = samples[2]['value']
+        self.display_state = samples[0]['state']
+
+    def _tick(self):
+        self._sample_display(time.monotonic())
+        if self.display_state not in ('tracking', 'predicted'):
+            self._repaint_timer.stop()
         self.update()
 
     def update_observation(self, packet, received_at, live, *, now=None):
@@ -193,6 +252,8 @@ class AttitudeIndicator(QtWidgets.QWidget):
                     and age >= 0 and 0 <= now-received_at and age+now-received_at <= 1.):
                 # MAVLink float32 radians can round a valid ±pi/2 slightly past 90°.
                 self.angles = (max(-180., min(180., roll)), max(-90., min(90., pitch)))
+                yaw = item.get('yaw_deg')
+                self.yaw = max(-180., min(180., yaw)) if _number(yaw) and abs(yaw) <= 180.00001 else None
                 self.observed_at = received_at-age
                 self.live = True
                 source_stamp = item.get('source_time_boot_ms')
@@ -203,68 +264,103 @@ class AttitudeIndicator(QtWidgets.QWidget):
                             and key[1] < self._sample_key[1]):
                         for axis in self._filters:
                             axis.reset()
-                    for axis, angle in zip(self._filters, self.angles):
-                        axis.observe(angle, self.observed_at, now=now)
+                    for axis, angle in zip(self._filters, (*self.angles, self.yaw)):
+                        if angle is not None:
+                            axis.observe(angle, self.observed_at, now=now)
                     self._sample_key = key
-        samples = [axis.sample(now) for axis in self._filters]
-        self.display_angles = (tuple(item['value'] for item in samples)
-                               if all(item['value'] is not None for item in samples) else None)
-        self.display_state = samples[0]['state']
+        self._sample_display(now)
         self.age_sec = (max(0., now-self.observed_at) if self.observed_at is not None else None)
         state = dict(state='ok' if self.live else 'unknown', text='자세 수신')
         self.display_live = self._status_window.update(
             {'attitude': state}, now=now,
             observation_ids={'attitude': self._sample_key})['attitude']['state'] == 'ok'
         self.setAccessibleDescription(('FC 자세 수신 중' if self.live else '자세 미수신 / 이전 값')
-                                      + ' · 표시 전용 선형 보간 · 외삽 없음')
+                                      + f' · 표시 전용 칼만 예측 최대 {PREDICTION_HORIZON_TEXT}')
+        if self.display_state in ('tracking', 'predicted') and not self._repaint_timer.isActive():
+            self._repaint_timer.start()
         self.update()
 
-    def horizon_transform(self):
-        """Positive FRD roll tilts the world left; nose-up moves it down."""
+    def body_to_ned(self):
+        """Rotation used for the drawing: displayed roll/pitch, heading locked to the view."""
         roll, pitch = self.display_angles or self.angles or (0., 0.)
-        transform = QtGui.QTransform()
-        transform.translate(self.width()/2., self.height()/2.)
-        transform.rotate(-roll)
-        transform.translate(0., pitch*self.height()/70.)
-        return transform
+        return attitude_matrix(roll, pitch+ATTITUDE_PITCH_OFFSET_DEG, 0.)
+
+    def _project(self, points):
+        """NED points -> (screen x, screen y, depth) for a chase camera behind and above."""
+        import numpy as np
+        az, el = math.radians(ATTITUDE_VIEW_AZIMUTH_DEG), math.radians(ATTITUDE_VIEW_ELEVATION_DEG)
+        forward = np.array([math.cos(el)*math.cos(az), math.cos(el)*math.sin(az), math.sin(el)])
+        right = np.cross(forward, (0., 0., -1.)); right /= np.linalg.norm(right)
+        up = np.cross(right, forward)
+        return points @ right, -(points @ up), points @ forward
 
     def paintEvent(self, event):
+        import numpy as np
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
-        scale = max(1., min(2.5, self.height()/92., self.width()/132.))
-        font = painter.font();font.setPixelSize(round(12*min(scale,1.7)));painter.setFont(font)
         bounds = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        painter.fillRect(bounds, QtGui.QColor('#253442'))
-        if self.angles is not None:
-            painter.save()
-            painter.setClipRect(bounds)
-            painter.setTransform(self.horizon_transform())
-            extent = 4.*max(self.width(), self.height())
-            painter.fillRect(QtCore.QRectF(-extent, -extent, 2*extent, extent), QtGui.QColor('#346e90'))
-            painter.fillRect(QtCore.QRectF(-extent, 0., 2*extent, extent), QtGui.QColor('#85613d'))
-            painter.setPen(QtGui.QPen(QtGui.QColor('#e3ecf1'), 1.))
-            painter.drawLine(QtCore.QPointF(-extent, 0.), QtCore.QPointF(extent, 0.))
-            for degrees in (-30, -20, -10, 10, 20, 30):
-                y = -degrees*self.height()/70.
-                half = (15. if degrees % 20 == 0 else 9.)*scale
-                painter.drawLine(QtCore.QPointF(-half, y), QtCore.QPointF(half, y))
-            painter.restore()
-            painter.setPen(QtGui.QPen(QtGui.QColor('#ffd276'), 2.))
-            cx, cy = self.width()/2., self.height()/2.
-            for x1, x2 in ((cx-28.*scale, cx-8.*scale), (cx+8.*scale, cx+28.*scale)):
-                painter.drawLine(QtCore.QPointF(x1, cy), QtCore.QPointF(x2, cy))
-            painter.drawEllipse(QtCore.QPointF(cx, cy), 2., 2.)
+        painter.fillRect(bounds, QtGui.QColor('#1e2124'))
+        painter.setPen(QtGui.QPen(QtGui.QColor('#45484d'), 1.))
+        painter.drawRect(bounds)
+        cx, cy = bounds.center().x(), bounds.center().y()+bounds.height()*.04
+        scale = min(bounds.width(), bounds.height())*.62
+        # Ground grid 0.9 model-lengths below the centre gives the attitude reference.
+        grid = np.linspace(-1.6, 1.6, 9)
+        painter.setPen(QtGui.QPen(QtGui.QColor('#34373b'), 1.))
+        for value in grid:
+            for line in (np.array([[value, grid[0], .9], [value, grid[-1], .9]]),
+                         np.array([[grid[0], value, .9], [grid[-1], value, .9]])):
+                x, y, _ = self._project(line)
+                painter.drawLine(QtCore.QPointF(cx+x[0]*scale, cy+y[0]*scale), QtCore.QPointF(cx+x[1]*scale, cy+y[1]*scale))
+        rotation = np.asarray(self.body_to_ned())
+        if self.mesh is not None and (self.display_angles or self.angles) is not None:
+            vertices, triangles = self.mesh
+            world = vertices @ rotation.T
+            x, y, depth = self._project(world)
+            corners = world[triangles]
+            normals = np.cross(corners[:, 1]-corners[:, 0], corners[:, 2]-corners[:, 0])
+            normals /= np.maximum(np.linalg.norm(normals, axis=1), 1e-12)[:, None]
+            light = np.abs(normals @ np.array([-.35, .25, -.9]))
+            order = np.argsort(-depth[triangles].mean(axis=1))
+            sx, sy = cx+x*scale, cy+y*scale
+            painter.setPen(QtCore.Qt.NoPen)
+            for index in order:
+                a, b, c = triangles[index]
+                shade = int(70+120*light[index])
+                painter.setBrush(QtGui.QColor(shade, shade+2, shade+5))
+                painter.drawPolygon(QtGui.QPolygonF((QtCore.QPointF(sx[a], sy[a]), QtCore.QPointF(sx[b], sy[b]),
+                                                     QtCore.QPointF(sx[c], sy[c]))))
+            # Fuselage nose (STL +Y) marker.
+            from .airframe_status_ui import MESH_NOSE, MESH_TO_BODY
+            nose_body = np.asarray(MESH_TO_BODY, float) @ np.asarray(MESH_NOSE, float)
+            nose = np.array([[0., 0., 0.], .72*nose_body]) @ rotation.T
+            x, y, _ = self._project(nose)
+            painter.setPen(QtGui.QPen(QtGui.QColor('#f5f5f5'), 2.))
+            painter.drawLine(QtCore.QPointF(cx+x[0]*scale, cy+y[0]*scale), QtCore.QPointF(cx+x[1]*scale, cy+y[1]*scale))
+        elif self.mesh is None:
+            painter.setPen(QtGui.QColor('#aaaaaa'))
+            painter.drawText(bounds, QtCore.Qt.AlignCenter, '기체 STL 없음')
         if not self.display_live:
-            painter.fillRect(bounds, QtGui.QColor(20, 29, 37, 155))
-        painter.setPen(QtGui.QColor('#f3f5f7'))
-        painter.drawText(bounds.adjusted(5, 2, -5, -2), QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft, 'FC 수평계')
+            painter.fillRect(bounds, QtGui.QColor(30, 33, 36, 170))
+        font = QtGui.QFont(NUMBER_FONT); font.setPixelSize(max(11, min(15, round(bounds.height()/14)))); painter.setFont(font)
+        painter.setPen(QtGui.QColor('#aaaaaa'))
+        text_box = bounds.adjusted(8, 6, -8, -6)
+        painter.drawText(text_box, QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft, 'ATTITUDE')
+        # Same rule as the dimmed overlay: only a confirmed live window shows LIVE/EST/HOLD.
+        state = (self.STATE_LABELS.get(self.display_state, 'NO DATA') if self.display_live else
+                 'NO DATA' if self.angles is None else 'WAIT')
+        painter.setPen(QtGui.QColor({'LIVE': '#f5f5f5', 'EST': '#c9a75a', 'HOLD': '#ff4136'}.get(state, '#767676')))
+        painter.drawText(text_box, QtCore.Qt.AlignTop | QtCore.Qt.AlignRight, state)
+        painter.setPen(QtGui.QColor('#f5f5f5'))
         if self.angles is None:
             label = '자세 미수신'
         elif not self.display_live:
             label = '수신 대기 · 표시 유지'
         else:
-            label = f'R {self.angles[0]:+.0f}°  P {self.angles[1]:+.0f}°'
-        painter.drawText(bounds.adjusted(3, 2, -3, -3), QtCore.Qt.AlignBottom | QtCore.Qt.AlignHCenter, label)
+            roll, pitch = self.display_angles or self.angles
+            yaw = self.display_yaw if self.display_yaw is not None else self.yaw
+            label = f'R {roll:+6.1f}°   P {pitch:+6.1f}°' + (f'   Y {yaw % 360.:5.1f}°' if yaw is not None else '')
+        painter.drawText(text_box, QtCore.Qt.AlignBottom | QtCore.Qt.AlignHCenter, label)
 
 
 class StationStatusPanel(QtWidgets.QFrame):
@@ -278,7 +374,7 @@ class StationStatusPanel(QtWidgets.QFrame):
         header=QtWidgets.QHBoxLayout()
         self.title=QtWidgets.QLabel('기체 · MAVLink');self.title.setObjectName('stationStatusTitle')
         header.addWidget(self.title,1)
-        self.rtl_button=QtWidgets.QPushButton('RTL · 복귀')
+        self.rtl_button=QtWidgets.QPushButton('RTL · 복귀');self.rtl_button.setObjectName('rtlButton')
         self.rtl_button.setAccessibleName('RTL 복귀 요청')
         self.rtl_button.clicked.connect(self.rtl_requested.emit)
         header.addWidget(self.rtl_button);layout.addLayout(header)
@@ -291,11 +387,11 @@ class StationStatusPanel(QtWidgets.QFrame):
         instruments=QtWidgets.QHBoxLayout(self.instruments)
         instruments.setContentsMargins(0,0,0,0);instruments.setSpacing(12)
         self.horizon=AttitudeIndicator()
-        self.horizon.setMinimumSize(132,92);self.horizon.setMaximumSize(250,180)
+        self.horizon.setMinimumSize(200,150);self.horizon.setMaximumSize(420,320)
         self.horizon.setSizePolicy(QtWidgets.QSizePolicy.Expanding,QtWidgets.QSizePolicy.Expanding)
-        instruments.addWidget(self.horizon,1)
+        instruments.addWidget(self.horizon,2)
         self.airframe=AirframeStatusWidget(self)
-        instruments.addWidget(self.airframe,4)
+        instruments.addWidget(self.airframe,3)
         self.instruments.setMinimumHeight(160)
         self.instruments.setMaximumHeight(500)
         layout.addWidget(self.instruments,4)
@@ -324,6 +420,7 @@ class StationStatusPanel(QtWidgets.QFrame):
                 name.setProperty('statusName',True)
                 value=QtWidgets.QLabel('—');value.setTextFormat(QtCore.Qt.PlainText)
                 value.setProperty('role','statusValue')
+                value.setProperty('numeric',key in NUMERIC_KEYS)
                 value.setWordWrap(True);value.setSizePolicy(QtWidgets.QSizePolicy.Ignored,QtWidgets.QSizePolicy.Preferred)
                 value.setAccessibleName(label);self.values[key]=value
                 for widget in (name,value):
@@ -363,18 +460,23 @@ class StationStatusPanel(QtWidgets.QFrame):
             self._display_font_size=size
             padding=3 if size>=18 else 2
             self.setStyleSheet(
-                'QWidget#stationStatusBody { background:#24313d; } '
-                f'QLabel#stationStatusTitle {{ background:#344858; color:#f3f6f8; padding:6px 8px; font-size:{size}px; font-weight:600; }} '
-                f'QLabel[statusName="true"] {{ color:#c8d5df; font-size:{max(13,round(size*.9))}px; font-weight:600; }} '
-                f'QLabel[role="statusValue"] {{ color:#f3f6f8; font-size:{size}px; font-weight:500; }} '
+                'QWidget#stationStatusBody { background:#26292d; } '
+                f'QLabel#stationStatusTitle {{ background:transparent; color:#aaaaaa; padding:6px 2px; font-size:{size}px; '
+                'font-weight:600; border-bottom:1px solid #45484d; } '
+                f'QLabel[statusName="true"] {{ color:#aaaaaa; font-size:{max(13,round(size*.9))}px; font-weight:600; }} '
+                f'QLabel[role="statusValue"] {{ color:#f5f5f5; font-size:{size}px; font-weight:500; }} '
+                f'QLabel[role="statusValue"][numeric="true"] {{ font-family:"{NUMBER_FONT}"; }} '
                 f'QLabel[statusBand] {{ padding:{padding}px 8px; }} '
-                'QLabel[statusBand="even"] { background:#2c3b48; } '
-                'QLabel[statusBand="odd"] { background:#24313d; } '
-                'QLabel[secondColumn="true"] { border-left:6px solid #1b2732; } '
-                'QLabel[homeColumn="distance"] { background:#2c3b48; padding:4px 10px; } '
-                'QLabel[homeColumn="altitude"] { background:#344858; padding:4px 10px; } '
-                f'QLabel[role="homeValue"] {{ color:#f3f6f8; font-size:{size*2+4}px; font-weight:600; }} '
-                'QLabel[observationHeld="true"] { color:#aeb9c3; }')
+                'QLabel[statusBand="even"] { background:#2a2d31; } '
+                'QLabel[statusBand="odd"] { background:#26292d; } '
+                'QLabel[secondColumn="true"] { border-left:6px solid #1e2124; } '
+                'QLabel[homeColumn="distance"] { background:#2a2d31; padding:4px 10px; } '
+                'QLabel[homeColumn="altitude"] { background:#2f3236; padding:4px 10px; } '
+                f'QLabel[role="homeValue"] {{ color:#f5f5f5; font-family:"{NUMBER_FONT}"; font-size:{size*2+4}px; font-weight:400; }} '
+                'QLabel[observationHeld="true"] { color:#8d8d8d; } '
+                'QPushButton#rtlButton { color:#ff4136; border:1px solid #ff4136; } '
+                'QPushButton#rtlButton:hover { background:rgba(255,65,54,0.12); } '
+                'QPushButton#rtlButton:disabled { color:#767676; border-color:#34373b; background:transparent; }')
         super().resizeEvent(event)
 
     def set_rtl_state(self, enabled, detail):
@@ -453,19 +555,23 @@ class StationStatusPanel(QtWidgets.QFrame):
         return self._connection_window.update(states, now=now, observation_ids=observation_ids)
 
     def _interpolate_values(self, values, raw, packet, received_at):
-        """Only presentation values; no predictions go back into FC/path state."""
-        from .station_display_filter import LinearDisplayValue
+        """Only presentation values; predictions never go back into FC/path state.
+
+        A Kalman display filter bridges RF gaps up to PREDICTION_HORIZON_SEC; such values
+        are prefixed 'EST' and shown dimmed. Longer gaps fall back to the held '이전' value.
+        """
+        from .station_display_filter import KalmanDisplayValue
         p = packet if isinstance(packet, dict) else {}
         now = time.monotonic()
-        specs = {
-            'attitude': ('attitude', ('roll_deg','pitch_deg','yaw_deg'), '.1f', '°'),
-            'position': ('position', ('xyz_m',), '.2f', 'm'),
-            'velocity': ('position', ('velocity_m_s',), '.2f', 'm/s'),
-            'home_distance': ('home_relative', ('horizontal_distance_m',), '.1f', 'm'),
-            'home_altitude': ('home_relative', ('altitude_m',), '+.1f', 'm'),
-            'speed': ('global_position', ('ground_speed_m_s',), '.1f', 'm/s'),
+        specs = {   # key: (source, fields, format, unit, (accel_sigma, meas_sigma, max_rate))
+            'attitude': ('attitude', ('roll_deg','pitch_deg','yaw_deg'), '.1f', '°', ATTITUDE_FILTER),
+            'position': ('position', ('xyz_m',), '.2f', 'm', POSITION_FILTER),
+            'velocity': ('position', ('velocity_m_s',), '.2f', 'm/s', VELOCITY_FILTER),
+            'home_distance': ('home_relative', ('horizontal_distance_m',), '.1f', 'm', POSITION_FILTER),
+            'home_altitude': ('home_relative', ('altitude_m',), '+.1f', 'm', POSITION_FILTER),
+            'speed': ('global_position', ('ground_speed_m_s',), '.1f', 'm/s', VELOCITY_FILTER),
         }
-        for key, (source, fields, fmt, unit) in specs.items():
+        for key, (source, fields, fmt, unit, tuning) in specs.items():
             item = p.get(source)
             item = item if isinstance(item, dict) else {}
             sample = [item.get(field) for field in fields]
@@ -475,18 +581,21 @@ class StationStatusPanel(QtWidgets.QFrame):
             fresh = raw[key] != '—' and all(_number(v) for v in sample)
             if fresh and _number(age) and _number(received_at) and 0 <= age <= 5.:
                 axes = self._numeric_display.setdefault(key, [
-                    LinearDisplayValue(angular=key == 'attitude' and index != 1)
+                    KalmanDisplayValue(angular=key == 'attitude' and index != 1, accel_sigma=tuning[0],
+                                       meas_sigma=tuning[1], max_rate=tuning[2])
                     for index in range(len(sample))])
                 for axis, value in zip(axes, sample):
                     axis.observe(value, received_at-age, now=now)
             axes = self._numeric_display.get(key)
             if not axes:
                 continue
-            shown = [axis.sample(now)['value'] for axis in axes]
+            samples = [axis.sample(now) for axis in axes]
+            shown = [item['value'] for item in samples]
             if any(value is None for value in shown):
                 continue
             text = ' / '.join(format(value, fmt) for value in shown)+' '+unit
-            values[key] = text if fresh else '이전 · '+text
+            estimated = any(item['state'] in ('tracking', 'predicted') for item in samples)
+            values[key] = text if fresh else ('EST · ' if estimated else '이전 · ')+text
 
     def _show_observations(self, values, packet, received_at):
         """Keep display-only history; never put it back into monitor/flight data."""

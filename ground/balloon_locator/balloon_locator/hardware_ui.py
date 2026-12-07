@@ -31,6 +31,54 @@ from .station_video_recorder import StationVideoRecorder
 
 USB_ACTIONS = {'static_start_acquisition': 'patrol', 'static_abort': 'stop',
                'static_lock': 'lock', 'static_unlock': 'unlock', 'static_preview': 'prepare'}
+APP_NAME = 'Hummingbird'   # window / header title
+UI_FONT = 'Pretendard'          # bundled in ../fonts (Hangul + Latin UI text)
+NUMBER_FONT = 'JetBrains Mono'  # bundled in ../fonts (fixed-width live numbers)
+PLOT_FONTS = [UI_FONT, 'Noto Sans CJK KR', 'Noto Sans CJK JP', 'DejaVu Sans']
+XYZ_TICKS = 4       # tick labels per axis before a path is set
+XYZ_GRID_CELLS = 5  # 3-D path space is a cube of N x N x N grid cells
+XYZ_MARGIN = 1.2    # cube side = largest path extent x margin
+XYZ_MIN_SIDE_M = 5. # smallest cube side [m]
+XYZ_VIEW = (24, -60)  # default 3-D view (elevation, azimuth); double-click restores it
+XYZ_ZOOM = 1.0       # 3-D path box zoom inside its canvas (higher clips markers/labels)
+XYZ_OVERSCAN = (.12, 0., .0)   # 3-D axes extend past the canvas edge: left, bottom, right (fraction)
+
+
+def _font_directory():
+    relative = Path('share/balloon_locator/fonts')
+    candidates = [Path(__file__).resolve().parent.parent/'fonts']
+    candidates.extend(Path(prefix)/relative for prefix in os.environ.get('AMENT_PREFIX_PATH', '').split(os.pathsep)
+                      if prefix)
+    candidates.append(Path(sys.prefix)/relative)
+    return next((path for path in candidates if path.is_dir()), None)
+
+
+def load_fonts():
+    """Register the bundled UI fonts with Qt and matplotlib; missing files fall back to system fonts."""
+    directory = _font_directory()
+    if directory is None:
+        return []
+    files = sorted(list(directory.glob('*.otf')) + list(directory.glob('*.ttf')))
+    for path in files:
+        QtGui.QFontDatabase.addApplicationFont(str(path))
+    try:
+        import matplotlib
+        from matplotlib import font_manager
+        for path in files:
+            font_manager.fontManager.addfont(str(path))
+        matplotlib.rcParams['font.family'] = PLOT_FONTS
+    except ImportError:
+        pass
+    return files
+
+
+def _tracking(widget, pixels):
+    """Letter spacing (Qt style sheets cannot set it): tight for display, open for captions."""
+    font = widget.font()
+    font.setLetterSpacing(QtGui.QFont.AbsoluteSpacing, pixels)
+    widget.setFont(font)
+
+
 CONNECTION_CHECKS = {'video': '영상', 'wifi': '네트워크', 'ssh': 'SSH', 'clock': '시간차',
                      'telemetry': '텔레메트리', 'fc': 'FC 준비'}
 MISSION_INPUT_GUIDANCE = {
@@ -144,65 +192,71 @@ class PathOverview(QtWidgets.QWidget):
         from matplotlib.figure import Figure
         from matplotlib.font_manager import FontProperties
         from matplotlib.ticker import MaxNLocator
-        korean_font = FontProperties(family='Noto Sans CJK JP', size=8)
+        from matplotlib import font_manager
+        installed = {entry.name for entry in font_manager.fontManager.ttflist}
+        korean_font = FontProperties(family=[name for name in PLOT_FONTS if name in installed] or 'sans-serif', size=9)
         self._axis_font = korean_font
-        self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 6), facecolor='#28292c'))
+        self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 6), facecolor='#26292d'))
         self.canvas.setMinimumSize(360, 300)
         self.canvas.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
-        grid = self.canvas.figure.add_gridspec(2, 2, height_ratios=[1, 2])
-        self.xy = self.canvas.figure.add_subplot(grid[0, 0])
-        self.altitude = self.canvas.figure.add_subplot(grid[0, 1])
-        self.xyz = self.canvas.figure.add_subplot(grid[1, :], projection='3d')
+        # The 3-D path fills the canvas. The XY and distance-altitude views are kept
+        # (their data stays updated) but hidden, so the 3-D view gets all the space.
+        self.xy = self.canvas.figure.add_axes([0., 0., 1e-3, 1e-3])
+        self.altitude = self.canvas.figure.add_axes([0., 0., 1e-3, 1e-3])
+        self.xy.set_visible(False)
+        self.altitude.set_visible(False)
+        self.xyz = self.canvas.figure.add_subplot(1, 1, 1, projection='3d')
         self.xy.set(xlabel='X [m]', ylabel='Y [m]')
-        self.xy.set_title('위에서 본 경로 · XY', fontproperties=korean_font)
+        self.xy.set_title('위에서 본 경로 · XY', fontproperties=korean_font, loc='left', pad=4, color='#aaaaaa')
         self.xy.set_aspect('equal', adjustable='datalim')
         self.altitude.set_xlabel('경로 거리 [m]', fontproperties=korean_font)
         self.altitude.set_ylabel('Z [m]')
-        self.altitude.set_title('이동거리–고도', fontproperties=korean_font)
+        self.altitude.set_title('이동거리–고도', fontproperties=korean_font, loc='left', pad=4, color='#aaaaaa')
         self.xyz.set(xlabel='X [m]', ylabel='Y [m]', zlabel='Z [m]')
-        self.xyz.set_title('입체 경로 · XYZ', fontproperties=korean_font)
+        self.xyz.set_title('입체 경로 · XYZ', fontproperties=korean_font, loc='left', pad=2, color='#aaaaaa')
         self.xyz.set_proj_type('ortho')
-        self.xyz.view_init(elev=24, azim=-60)
-        self.xyz.disable_mouse_rotation()
+        self.xyz.view_init(elev=XYZ_VIEW[0], azim=XYZ_VIEW[1])
+        # Left-drag rotates the view; pan/zoom stay off so the grid cube keeps its size.
+        self.xyz.mouse_init(rotate_btn=1, pan_btn=[], zoom_btn=[])
+        self.canvas.mpl_connect('button_press_event', self._reset_view_on_double_click)
         self._xyz_ranges = None
         for axes in (self.xy, self.altitude, self.xyz):
-            axes.set_facecolor('#28292c')
-            axes.tick_params(colors='#c5c8cd', labelsize=8, pad=2)
-            axes.title.set_color('#f0f1f2')
-            axes.title.set_fontsize(10)
+            axes.set_facecolor('#26292d')
+            axes.tick_params(colors='#aaaaaa', labelsize=7, pad=2, length=2)
             for spine in axes.spines.values():
-                spine.set_color('#686a70')
-            axes.grid(alpha=.2)
+                spine.set_color('#45484d')
+            axes.grid(color='#45484d', linewidth=.6, alpha=.6)
             for axis in (axes.xaxis, axes.yaxis):
-                axis.label.set_color('#c5c8cd')
-                axis.label.set_fontsize(9)
+                axis.label.set_color('#aaaaaa')
+                axis.label.set_fontsize(8)
                 axis.set_major_locator(MaxNLocator(nbins=4))
-                axis.get_offset_text().set_color('#c5c8cd')
-        self.xyz.zaxis.label.set_color('#c5c8cd')
-        self.xyz.zaxis.label.set_fontsize(9)
+                axis.get_offset_text().set_color('#aaaaaa')
+        self.xyz.zaxis.label.set_color('#aaaaaa')
+        self.xyz.zaxis.label.set_fontsize(8)
+        self.xyz.tick_params(labelsize=8)
         for axis in (self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis):
-            axis.set_major_locator(MaxNLocator(nbins=2, steps=[1, 2, 5, 10]))
-            axis.pane.set_facecolor('#28292c')
-            axis.pane.set_edgecolor('#686a70')
+            axis.set_major_locator(MaxNLocator(nbins=XYZ_TICKS, steps=[1, 2, 5, 10]))
+            axis.pane.set_facecolor('#26292d')
+            axis.pane.set_edgecolor('#45484d')
         self.xyz.yaxis.set_tick_params(pad=8)  # Separate X/Y values on nearly vertical paths.
-        self.xy_line, = self.xy.plot([], [], color='#edbd63', linewidth=2)
-        self.altitude_line, = self.altitude.plot([], [], color='#edbd63', linewidth=2)
-        self.xyz_line, = self.xyz.plot([], [], [], color='#edbd63', linewidth=2)
+        self.xy_line, = self.xy.plot([], [], color='#f5f5f5', linewidth=1.6)
+        self.altitude_line, = self.altitude.plot([], [], color='#f5f5f5', linewidth=1.6)
+        self.xyz_line, = self.xyz.plot([], [], [], color='#f5f5f5', linewidth=1.6)
         self.markers, self.altitude_markers = [], []
         for marker, color, label in (('o', '#69b1ff', '드론 출발점'), ('x', '#ff8c91', '풍선 목표'),
                                      ('D', '#72d6aa', '경로 끝')):
-            style = dict(color=color, markersize=8, markeredgewidth=1.5,
+            style = dict(color=color, markersize=6, markeredgewidth=1.2,
                          markerfacecolor='none' if marker == 'D' else color,
                          zorder=5 if marker == 'x' else 4)
             self.markers.append((self.xy.plot([], [], marker, label=label, **style)[0],
                                  self.xyz.plot([], [], [], marker, **style)[0]))
             self.altitude_markers.append(self.altitude.plot([], [], marker, **style)[0])
-        camera_style = dict(marker='s', color='#c6a0f6', markersize=8,
-                            markeredgewidth=1.5, linestyle='None', zorder=6)
+        camera_style = dict(marker='s', color='#c6a0f6', markersize=6,
+                            markeredgewidth=1.2, linestyle='None', zorder=6)
         self.camera_markers = (self.xy.plot([], [], label='카메라 원점', **camera_style)[0],
                                self.xyz.plot([], [], [], **camera_style)[0])
-        observation_style = dict(marker='o', color='#68d5df', markersize=9,
-                                  markerfacecolor='none', markeredgewidth=1.5, linestyle='None', zorder=7)
+        observation_style = dict(marker='o', color='#68d5df', markersize=7,
+                                  markerfacecolor='none', markeredgewidth=1.2, linestyle='None', zorder=7)
         self.observation_markers = (self.xy.plot([], [], **observation_style)[0],
                                      self.xyz.plot([], [], [], **observation_style)[0])
         self.canvas.mpl_connect('resize_event', self._fit_axes)
@@ -213,7 +267,7 @@ class PathOverview(QtWidgets.QWidget):
         self.summary.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         self._path_legend = ('<span style="color:#69b1ff">● 드론 출발점</span>　'
             '<span style="color:#ff8c91">× 경로 목표</span>　'
-            '<span style="color:#72d6aa">◇ 경로 끝</span>　· 3D 고정 시점')
+            '<span style="color:#72d6aa">◇ 경로 끝</span>　· 드래그 회전 · 더블클릭 초기화')
         self.legend = QtWidgets.QLabel(self._path_legend)
         self.legend.setWordWrap(True)
         self.legend.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
@@ -229,8 +283,10 @@ class PathOverview(QtWidgets.QWidget):
     def _fit_axes(self, event=None):
         # Keep text-sized margins when opening details reduces the plot height.
         height = max(self.canvas.height(), 240)
-        self.canvas.figure.subplots_adjust(left=.13, right=.89, bottom=(72 if height < 300 else 65)/height,
-            top=1-30/height, hspace=110/max(height-150, 1), wspace=.55)
+        # Let the 3-D box use matplotlib's large built-in padding: overscan left/right/bottom,
+        # keep the title row at the top.
+        left, bottom, right = XYZ_OVERSCAN
+        self.xyz.set_position([-left, -bottom, 1+left+right, 1+bottom-22/height])
         self._fit_3d_ticks()
 
     def _fit_3d_ticks(self):
@@ -245,8 +301,10 @@ class PathOverview(QtWidgets.QWidget):
         center = [sum(bounds)/2 for bounds in self._xyz_ranges]
         for index, axis in enumerate((self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis)):
             low, high = axis.get_view_interval()
-            values = [value for value in MaxNLocator(nbins=2, steps=[1, 2, 5, 10]).tick_values(low, high)
-                      if low <= value <= high]
+            step = getattr(self, '_xyz_step', None)
+            values = ([low + i*step for i in range(XYZ_GRID_CELLS+1)] if step else
+                      [value for value in MaxNLocator(nbins=XYZ_TICKS, steps=[1, 2, 5, 10]).tick_values(low, high)
+                       if low <= value <= high])
             if self._xyz_ranges[index][0] == self._xyz_ranges[index][1]:
                 values = [center[index]]
             labels = axis.get_major_formatter().format_ticks(values)
@@ -262,6 +320,11 @@ class PathOverview(QtWidgets.QWidget):
                     selected.append(value)
                     previous = (x, y, width, height)
             axis.set_major_locator(FixedLocator(selected or [center[index]]))
+
+    def _reset_view_on_double_click(self, event):
+        if event.dblclick and event.inaxes is self.xyz:
+            self.xyz.view_init(elev=XYZ_VIEW[0], azim=XYZ_VIEW[1])
+            self.canvas.draw_idle()
 
     def set_path(self, plan, target=None, state='', *, show_camera=False, camera_axes=False, observation=None):
         points = [row['position'] for row in plan.get('samples', [])]
@@ -326,15 +389,24 @@ class PathOverview(QtWidgets.QWidget):
             self.altitude.relim()
             self.altitude.autoscale_view()
             self.altitude.margins(.12)
-            spans, self._xyz_ranges = [], []
+            # One grid cube for all axes: XYZ_GRID_CELLS cells of a round step (1, 2, 2.5, 5 x 10^n m).
+            self._xyz_ranges = [(min(p[axis] for p in visible), max(p[axis] for p in visible)) for axis in range(3)]
+            span = max(max(high-low for low, high in self._xyz_ranges)*XYZ_MARGIN, XYZ_MIN_SIDE_M)
+            raw = span/XYZ_GRID_CELLS
+            magnitude = 10.**math.floor(math.log10(raw))
+            step = next(m*magnitude for m in (1., 2., 2.5, 5., 10.) if m*magnitude >= raw-1e-9)
+            self._xyz_step = step
             for axis, setter in enumerate((self.xyz.set_xlim, self.xyz.set_ylim, self.xyz.set_zlim)):
-                low, high = min(p[axis] for p in visible), max(p[axis] for p in visible)
-                self._xyz_ranges.append((low, high))
-                span = max(high-low, 1.) * 1.2
-                center = (high+low)/2
-                setter(center-span/2, center+span/2)
-                spans.append(span)
-            self.xyz.set_box_aspect(spans, zoom=.92)
+                low, high = self._xyz_ranges[axis]
+                # X/Y centred on the path; Z starts at the lowest point (no empty space underground).
+                start = (math.floor(low/step)*step if axis == 2 else
+                         math.floor(((low+high)/2-step*XYZ_GRID_CELLS/2)/step)*step)
+                if start > low:
+                    start -= step
+                if start+step*XYZ_GRID_CELLS < high:
+                    start += step
+                setter(start, start+step*XYZ_GRID_CELLS)
+            self.xyz.set_box_aspect((1., 1., 1.), zoom=XYZ_ZOOM)
             self._fit_3d_ticks()
             z = [point[2] for point in points]
             summary = f'경로 길이 {distances[-1]:.1f} m · 고도 {min(z):.1f}–{max(z):.1f} m'
@@ -1255,8 +1327,8 @@ class StationDashboard(camera_dashboard(Dashboard)):
         if node.station_mode == 'usb':
             self.refresh_timer.setInterval(33)
         label = {'usb': 'USB 실물', 'ethernet': 'Ethernet 실물', 'sensor-sim': '센서 시뮬레이션'}[node.station_mode]
-        self.setWindowTitle('풍선 관측 · ' + label)
-        self.findChild(QtWidgets.QLabel, 'titleLabel').setText('풍선 관측 / ' + label)
+        self.setWindowTitle(APP_NAME + ' · ' + label)
+        self.findChild(QtWidgets.QLabel, 'titleLabel').setText(APP_NAME + ' / ' + label)
         self.static_buttons['static_lock'].setText('좌표 송신 승인')
         self.static_buttons['static_unlock'].setText('좌표 송신 취소')
         self.static_buttons['static_lock'].setToolTip('현재 유효 NED 좌표를 고정하여 전송하도록 요청합니다. 기체 이륙 명령이 아닙니다.')
@@ -1284,34 +1356,52 @@ class StationDashboard(camera_dashboard(Dashboard)):
 
     def _build_field_layout(self, preflight_command, rehearsal_command, prepare_command,
                             execution_config=None, execution_command=None, monitor_command=None):
-        self.setWindowTitle('실기체 관제')
+        self.setWindowTitle(APP_NAME)
         self.setMinimumSize(960, 700)
         self.resize(1440, 900)
+        # Dark operational theme: near-black canvas, gray ladder, hairline rules, small radii.
+        # Green only marks a passed check; red only marks failures and stop/return actions.
         self.setStyleSheet(self.styleSheet() + '''
-            QWidget { background:#18212a; color:#f3f6f8; font-family:"Noto Sans CJK KR",sans-serif; font-size:14px; }
-            QFrame[role="panel"] { background:#24313d; border:1px solid #526574; border-radius:2px; }
+            QWidget { background:#1e2124; color:#f5f5f5; font-family:"Pretendard"; font-size:14px; }
+            QFrame[role="panel"] { background:#26292d; border:1px solid #45484d; border-radius:2px; }
             QLabel { background:transparent; }
-            QLabel[role="muted"] { color:#c8d5df; }
-            QLabel[role="sectionTitle"] { background:#344858; color:#f3f6f8; padding:5px 8px; font-size:16px; font-weight:600; }
-            QLabel[role="linkBadge"] { background:#2c3b48; border:1px solid #526574; padding:5px 6px; font-weight:600; }
-            QLabel#titleLabel { font-size:22px; font-weight:700; }
-            QLabel[checkState="pass"] { color:#f0f1f2; }
-            QLabel[checkState="fail"] { color:#ffada8; }
-            QLabel[checkState="stale"], QLabel[checkState="skip"] { color:#d5c7a2; }
-            QLabel[checkState="running"] { color:#9bc1ff; }
-            QPushButton { background:#344858; border:1px solid #718697; border-radius:3px; padding:7px 10px; font-weight:600; }
-            QPushButton:hover { background:#425d71; border-color:#b2c9d9; }
-            QPushButton:focus { border:2px solid #9bc1ff; }
-            QPushButton:disabled { background:#222d37; color:#a7b4bf; border-color:#465564; }
-            QPushButton#resumeAutoButton { background:#2b64ad; color:white; border-color:#5689cf; }
-            QPushButton#resumeAutoButton:disabled { background:#222d37; color:#a7b4bf; border-color:#465564; }
-            QPushButton#staticLockButton { background:#344858; border-color:#718697; }
-            QPushButton#staticLockButton:hover { background:#425d71; }
-            QAbstractSpinBox { background:#2c3b48; border:1px solid #718697; padding:4px; }
-            QTabWidget::pane { background:#24313d; border:1px solid #526574; }
-            QTabBar::tab { background:#2c3b48; color:#c8d5df; border-color:#526574; padding:7px 10px; font-weight:600; }
-            QTabBar::tab:selected { background:#344858; color:#f3f6f8; border-top:2px solid #9bc1ff; }
-            QSplitter::handle { background:#526574; }
+            QLabel[role="muted"] { color:#aaaaaa; }
+            QLabel[role="sectionTitle"] { background:transparent; color:#aaaaaa; padding:6px 2px; font-size:13px; font-weight:600;
+                                          border-bottom:1px solid #45484d; }
+            QLabel[role="linkBadge"] { background:transparent; color:#aaaaaa; border:1px solid #45484d; border-radius:4px;
+                                       padding:5px 8px; font-size:12px; font-weight:600; }
+            QLabel#titleLabel { font-size:28px; font-weight:400; color:#f5f5f5; }
+            QLabel[role="caption"] { color:#aaaaaa; font-size:11px; font-weight:600; padding-bottom:5px; }
+            QLabel[checkState="pass"] { color:#f5f5f5; }
+            QLabel[checkState="fail"] { color:#ff4136; }
+            QLabel[checkState="stale"], QLabel[checkState="skip"] { color:#c9a75a; }
+            QLabel[checkState="running"] { color:#aaaaaa; }
+            QLabel[role="linkBadge"][checkState="pass"] { border-left:4px solid #2b5945; }
+            QLabel[role="linkBadge"][checkState="fail"] { border-color:#ff4136; }
+            QPushButton { background:transparent; color:#f5f5f5; border:1px solid #5c5f64; border-radius:4px;
+                          padding:8px 14px; font-weight:600; }
+            QPushButton:hover { background:#2f3236; border-color:#aaaaaa; }
+            QPushButton:pressed { background:#383b40; }
+            QPushButton:focus { border:2px solid #f5f5f5; }
+            QPushButton:checked { background:#2f3236; border-color:#f5f5f5; }
+            QPushButton:disabled { background:transparent; color:#767676; border-color:#34373b; }
+            QPushButton#staticLaunchButton, QPushButton#resumeAutoButton { background:#f5f5f5; color:#1e2124; border-color:#f5f5f5; }
+            QPushButton#staticLaunchButton:hover, QPushButton#resumeAutoButton:hover { background:#ffffff; }
+            QPushButton#staticLaunchButton:disabled, QPushButton#resumeAutoButton:disabled {
+                background:transparent; color:#767676; border-color:#34373b; }
+            QPushButton#staticAbortButton { color:#ff4136; border-color:#ff4136; }
+            QPushButton#staticAbortButton:hover { background:rgba(255,65,54,0.12); }
+            QPushButton#staticAbortButton:disabled { color:#767676; border-color:#34373b; background:transparent; }
+            QAbstractSpinBox, QPlainTextEdit { background:#2f3236; color:#f5f5f5; border:1px solid #45484d; border-radius:4px; padding:4px 6px; }
+            QAbstractSpinBox:focus, QPlainTextEdit:focus { border:1px solid #f5f5f5; }
+            QScrollArea { background:transparent; border:none; }
+            QTabWidget::pane { background:#26292d; border:1px solid #45484d; border-radius:2px; }
+            QTabBar::tab { background:transparent; color:#aaaaaa; border:none; border-bottom:2px solid transparent;
+                           padding:8px 12px; font-weight:600; }
+            QTabBar::tab:selected { color:#f5f5f5; border-bottom:2px solid #f5f5f5; }
+            QTabBar::tab:hover { color:#f5f5f5; }
+            QSplitter::handle { background:#45484d; }
+            QToolTip { background:#2f3236; color:#f5f5f5; border:1px solid #45484d; padding:4px 6px; }
         ''')
         # Reuse the existing feed widgets and command buttons. The old dashboard
         # remains hidden so its diagnostics/recording and safety gates stay intact.
@@ -1325,8 +1415,15 @@ class StationDashboard(camera_dashboard(Dashboard)):
         layout.setSpacing(10)
         header = QtWidgets.QHBoxLayout()
         title = self.findChild(QtWidgets.QLabel, 'titleLabel')
-        title.setText('실기체 관제')
+        title.setText(APP_NAME)
+        _tracking(title, -0.6)
         header.addWidget(title)
+        subtitle = QtWidgets.QLabel('<span style="color:#2b5945">●</span>&nbsp;GROUND CONTROL STATION')
+        subtitle.setTextFormat(QtCore.Qt.RichText)
+        subtitle.setProperty('role', 'caption')
+        _tracking(subtitle, 1.5)
+        header.addSpacing(10)
+        header.addWidget(subtitle, 0, QtCore.Qt.AlignBottom)
         header.addStretch()
         self.connection_labels = {}
         for key, label in CONNECTION_CHECKS.items():
@@ -1347,6 +1444,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         video_title = box.itemAt(0).widget()
         video_title.setText('짐벌 카메라')
         video_title.setProperty('role', 'sectionTitle')
+        _tracking(video_title, .4)
         self.field_video_meta = box.itemAt(1).widget()
         self.field_video_meta.setText('미연결')
         self.field_video_meta.setWordWrap(False)
@@ -1395,8 +1493,9 @@ class StationDashboard(camera_dashboard(Dashboard)):
         # Leave room for all three plot axes and FC instruments on 768px screens.
         path_layout.setContentsMargins(8, 2, 8, 2)
         path_layout.setSpacing(3)
-        path_title = QtWidgets.QLabel('경로 · 2D / 3D')
+        path_title = QtWidgets.QLabel('경로 · 3D')
         path_title.setProperty('role', 'sectionTitle')
+        _tracking(path_title, .4)
         path_layout.addWidget(path_title)
         self.field_path = PathOverview()
         self.field_path.canvas.setMinimumHeight(200)
@@ -1409,9 +1508,9 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.field_media_splitter.setHandleWidth(6)
         self.field_media_splitter.addWidget(gimbal_panel)
         self.field_media_splitter.addWidget(path_panel)
-        self.field_media_splitter.setStretchFactor(0, 40)
-        self.field_media_splitter.setStretchFactor(1, 60)
-        self.field_media_splitter.setSizes([280, 420])
+        self.field_media_splitter.setStretchFactor(0, 32)
+        self.field_media_splitter.setStretchFactor(1, 68)
+        self.field_media_splitter.setSizes([240, 520])
         self.field_splitter.addWidget(self.field_media_splitter)
         status_column = QtWidgets.QWidget()
         status_layout = QtWidgets.QVBoxLayout(status_column)
@@ -2641,6 +2740,7 @@ def main(argv=None):
     clear_opencv_qt_environment()
     rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([sys.argv[0]])
+    load_fonts()
     node = StationNode(args.mode, args.image_topic, args.mirror_view, args.aiming_topic, args.preview_topic)
     command = [sys.executable, '-m', 'balloon_locator.station_preflight',
                '--pi-host', args.pi_host, '--telemetry-device', args.telemetry_device,

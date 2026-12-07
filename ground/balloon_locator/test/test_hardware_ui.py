@@ -94,7 +94,7 @@ def test_field_layout_uses_only_gimbal_video_with_collapsed_details(screen, mode
     topics = {subscription.topic_name for subscription in node.subscriptions}
     assert '/jol/onboard_camera/image_raw' not in topics
     assert '/jol/onboard_camera/annotated' not in topics
-    assert window.windowTitle() == '실기체 관제'
+    assert window.windowTitle() == 'Hummingbird'
     assert not window.field_details.isVisible()
     assert not window.turret_feedback.isVisible()
     assert not window.target_card.isVisible()
@@ -125,8 +125,8 @@ def test_top_view_names_drone_and_balloon_without_hiding_coincident_goal(screen)
     plot = PathOverview()
     points = [[3., 0., -1.], [6.75, -13.46, 3.71]]
     plot.set_path({'samples': [{'position': p} for p in points]}, points[-1])
-    assert '위에서 본 경로' in plot.xy.get_title()
-    assert '입체 경로' in plot.xyz.get_title()
+    assert '위에서 본 경로' in plot.xy.get_title(loc='left')
+    assert '입체 경로' in plot.xyz.get_title(loc='left')
     assert plot.xy.get_aspect() == 1.
     assert list(plot.xy_line.get_xdata()) == [p[0] for p in points]
     labels = plot.xy.get_legend_handles_labels()[1]
@@ -147,7 +147,7 @@ def test_three_path_views_share_samples_and_profile_uses_distance_not_time(scree
     assert list(plot.altitude_line.get_xdata()) == [0., 5., 17.]
     assert list(plot.altitude_line.get_ydata()) == [0., 0., 12.]
     assert plot.altitude.get_ylabel() == 'Z [m]'
-    assert '거리' in plot.altitude.get_xlabel() and '고도' in plot.altitude.get_title()
+    assert '거리' in plot.altitude.get_xlabel() and '고도' in plot.altitude.get_title(loc='left')
     assert list(plot.altitude_markers[1].get_xdata()) == [11.]
     assert list(plot.altitude_markers[1].get_ydata()) == [6.]
     assert '예상 이동 20.0 s' in plot.summary.text()
@@ -191,8 +191,9 @@ def test_camera_origin_only_changes_xy_and_xyz_extent_not_path_or_altitude(scree
     plot.close()
 
 
-def test_three_dimensional_view_stays_fixed_during_mouse_input_resize_and_updates(screen):
+def test_three_dimensional_view_rotates_with_left_drag_and_keeps_grid_cube(screen):
     from matplotlib.backend_bases import MouseEvent
+    from balloon_locator.hardware_ui import XYZ_GRID_CELLS, XYZ_VIEW
     screen()
     plot = PathOverview()
     plot.resize(700, 600)
@@ -200,21 +201,32 @@ def test_three_dimensional_view_stays_fixed_during_mouse_input_resize_and_update
     plot.set_path(dict(samples=[dict(position=p) for p in ([0., 0., 0.], [10., 20., 5.])]))
     QtWidgets.QApplication.processEvents()
     plot.canvas.draw()
-    view = (plot.xyz.elev, plot.xyz.azim)
+    assert (plot.xyz.elev, plot.xyz.azim) == XYZ_VIEW
     limits = plot.xyz.get_w_lims()
+    sides = [high-low for low, high in (plot.xyz.get_xlim(), plot.xyz.get_ylim(), plot.xyz.get_zlim())]
+    assert sides[0] == pytest.approx(sides[1]) == pytest.approx(sides[2])  # one grid cube
+    assert plot.xyz.get_zlim()[0] <= 0. and plot.xyz.get_ylim()[1] >= 20.
+    assert len(plot.xyz.zaxis.get_majorticklocs()) <= XYZ_GRID_CELLS+1
     x, y = plot.xyz.bbox.get_points().mean(axis=0)
-    for button in (1, 3):
+
+    def drag(button):
         for name, dx, dy in (('button_press_event', 0, 0), ('motion_notify_event', 40, 30),
                              ('button_release_event', 40, 30)):
             plot.canvas.callbacks.process(name, MouseEvent(name, plot.canvas, x+dx, y+dy, button=button))
-    assert (plot.xyz.elev, plot.xyz.azim) == view
-    assert plot.xyz.get_w_lims() == limits
+    drag(3)  # right button: no zoom, grid unchanged
+    assert (plot.xyz.elev, plot.xyz.azim) == XYZ_VIEW and plot.xyz.get_w_lims() == limits
+    drag(1)  # left button: rotates the view only
+    rotated = (plot.xyz.elev, plot.xyz.azim)
+    assert rotated != XYZ_VIEW and plot.xyz.get_w_lims() == limits
     plot.resize(800, 700)
     plot.set_path(dict(samples=[dict(position=p) for p in ([0., 0., 0.], [-30., 10., 20.])]))
     QtWidgets.QApplication.processEvents()
-    assert (plot.xyz.elev, plot.xyz.azim) == view
+    assert (plot.xyz.elev, plot.xyz.azim) == rotated  # path updates keep the operator's view
+    plot.canvas.callbacks.process('button_press_event', MouseEvent(
+        'button_press_event', plot.canvas, x, y, button=1, dblclick=True))
+    assert (plot.xyz.elev, plot.xyz.azim) == XYZ_VIEW
     assert not plot.findChildren(QtWidgets.QPushButton)
-    assert any('고정' in label.text() for label in plot.findChildren(QtWidgets.QLabel))
+    assert any('드래그 회전' in label.text() for label in plot.findChildren(QtWidgets.QLabel))
     plot.close()
 
 
@@ -717,14 +729,16 @@ def test_projected_3d_ticks_return_when_more_space_is_available(screen):
     axes = (plot.xyz.xaxis, plot.xyz.yaxis, plot.xyz.zaxis)
     small_counts = [len(axis.get_majorticklocs()) for axis in axes]
     limits = (plot.xyz.get_xlim(), plot.xyz.get_ylim(), plot.xyz.get_zlim())
-    # The media column is now 40%; use the actual full-screen viewport for expansion.
+    # Use the actual full-screen viewport for expansion.
     window.resize(2528, 1525)
     window.details_button.setChecked(False)
     QtWidgets.QApplication.processEvents()
     plot.canvas.draw()
     large_counts = [len(axis.get_majorticklocs()) for axis in axes]
-    assert all(count >= 2 for count in large_counts)
-    assert sum(large_counts) > sum(small_counts)
+    from balloon_locator.hardware_ui import XYZ_GRID_CELLS
+    # Labels sit on the grid lines; a larger view only removes thinning, never adds off-grid labels.
+    assert all(2 <= count <= XYZ_GRID_CELLS+1 for count in large_counts)
+    assert sum(large_counts) >= sum(small_counts)
     assert (plot.xyz.get_xlim(), plot.xyz.get_ylim(), plot.xyz.get_zlim()) == limits
     assert (plot.xyz.elev, plot.xyz.azim) == (24, -60)
 

@@ -1,7 +1,9 @@
-"""Display-only linear interpolation; never use this for flight or freshness.
+"""Display-only smoothing; never use this for flight, path or freshness decisions.
 
-New measurements move the rendered value towards their measured target over a
-short fixed interval. There is no prediction, velocity estimate or extrapolation.
+LinearDisplayValue moves the rendered value towards each new measurement over a
+short fixed interval (no prediction). KalmanDisplayValue tracks value and rate
+and may predict for at most PREDICTION_HORIZON_SEC after the last source sample,
+reporting state='predicted' so the UI can mark the value as an estimate.
 """
 import math
 import time
@@ -136,3 +138,88 @@ class LinearDisplayValue:
         moving = self._start != self._target and now-self._started < self.duration
         return dict(value=self._value_at(now), age_sec=now-self._stamp,
                     state='interpolating' if moving else 'held')
+
+
+# ── Kalman display filter parameters ────────────────────────────────────
+PREDICTION_HORIZON_SEC = 1.5   # longest gap bridged by prediction; afterwards the value is held
+TRACKING_AGE_SEC = .7          # source age up to which the value counts as tracking (not predicted)
+RESET_GAP_SEC = 3.             # a gap longer than this restarts the filter at the next sample
+
+
+class KalmanDisplayValue:
+    """Constant-rate Kalman filter for one display value (optionally a wrapped angle in degrees).
+
+    States reported by sample(): 'unavailable', 'tracking' (fresh source sample),
+    'predicted' (gap <= PREDICTION_HORIZON_SEC, value extrapolated) and 'held'
+    (gap longer than the horizon: last filtered value, no further extrapolation).
+    """
+
+    def __init__(self, *, angular=False, accel_sigma=50., meas_sigma=.5, max_rate=360.):
+        if (type(angular) is not bool or not all(_finite(v) and v > 0. for v in (accel_sigma, meas_sigma, max_rate))):
+            raise ValueError('angular must be bool and sigmas/max_rate must be positive and finite')
+        self.angular = angular
+        self.q, self.r, self.max_rate = float(accel_sigma)**2, float(meas_sigma)**2, float(max_rate)
+        self.reset()
+
+    def reset(self):
+        self._stamp = self._last_now = None
+        self._x = self._v = None
+        self._p = None
+
+    def _clock_ok(self, now):
+        if not _finite(now) or now < 0.:
+            return False
+        if self._last_now is not None and now < self._last_now:
+            self.reset()
+            return False
+        self._last_now = now
+        return True
+
+    def _predict(self, dt):
+        """Return (x, v, P) propagated by dt seconds without changing the filter."""
+        x = self._x + self._v*dt
+        if self.angular:
+            x = _wrap(x)
+        (p00, p01), (p10, p11) = self._p
+        q = self.q
+        p00, p01, p10, p11 = (p00 + dt*(p10+p01) + dt*dt*p11 + q*dt**4/4., p01 + dt*p11 + q*dt**3/2.,
+                              p10 + dt*p11 + q*dt**3/2., p11 + q*dt*dt)
+        return x, self._v, ((p00, p01), (p10, p11))
+
+    def observe(self, value, observed_at, *, now=None):
+        """Accept one new source sample; duplicates and replayed timestamps do nothing."""
+        now = time.monotonic() if now is None else now
+        if not (_finite(now) and _finite(observed_at) and _finite(value)):
+            return False
+        if not 0. <= observed_at <= now or self.angular and abs(value) > 180.:
+            return False
+        if not self._clock_ok(now):
+            return False
+        if self._stamp is not None and observed_at <= self._stamp:
+            return False
+        z = _wrap(value) if self.angular else float(value)
+        if self._stamp is None or observed_at-self._stamp > RESET_GAP_SEC:
+            self._x, self._v = z, 0.
+            self._p = ((self.r, 0.), (0., (self.max_rate/2.)**2))
+        else:
+            x, v, ((p00, p01), (p10, p11)) = self._predict(observed_at-self._stamp)
+            innovation = _wrap(z-x) if self.angular else z-x
+            s = p00 + self.r
+            k0, k1 = p00/s, p10/s
+            x, v = x + k0*innovation, v + k1*innovation
+            self._x = _wrap(x) if self.angular else x
+            self._v = max(-self.max_rate, min(self.max_rate, v))
+            self._p = ((p00 - k0*p00, p01 - k0*p01), (p10 - k1*p00, p11 - k1*p01))
+        self._stamp = float(observed_at)
+        return True
+
+    def sample(self, now=None):
+        """Return value/age_sec/state for display; never feed this back into flight data."""
+        now = time.monotonic() if now is None else now
+        if not self._clock_ok(now) or self._stamp is None:
+            return dict(value=None, age_sec=None, state='unavailable')
+        age = now-self._stamp
+        if age > PREDICTION_HORIZON_SEC:
+            return dict(value=self._x, age_sec=age, state='held')
+        value = self._predict(age)[0]
+        return dict(value=value, age_sec=age, state='tracking' if age <= TRACKING_AGE_SEC else 'predicted')
