@@ -1333,6 +1333,88 @@ def test_color_success_retains_periodic_full_overview_without_perframe_overview(
     assert shapes.count((96, 96)) == 4
 
 
+@pytest.mark.parametrize('distractor', [False, True])
+@pytest.mark.parametrize('weak', [False, True])
+@pytest.mark.parametrize('measure', [False, True])
+def test_unrelated_strong_color_candidate_does_not_starve_confirmed_target_roi(local_weights, distractor, weak, measure):
+    class ConfidenceByMarker(Model):
+        weakened = False
+
+        def predict(self, **kwargs):
+            pixels = kwargs['source']
+            mask = ((pixels[:, :, 2] == 255) & (pixels[:, :, 1] == 0)).astype(np.uint8) * 255
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            boxes, scores = [], []
+            for contour in contours:
+                x, y, w, h = cv2.boundingRect(contour)
+                marked = np.any(pixels[y:y+h, x:x+w, 0] == 1)
+                score = .25 if marked and self.weakened else .9
+                if score >= kwargs['conf']:
+                    boxes.append([x, y, x+w, y+h])
+                    scores.append(score)
+            self.boxes = Model(boxes, scores=scores).boxes
+            return super().predict(**kwargs)
+
+    pixels = np.zeros((720, 1280, 3), np.uint8)
+    cv2.circle(pixels, (300, 250), 10, (1, 0, 255), -1)
+    model = ConfidenceByMarker([])
+    detector = color_pipeline(local_weights, model, temporal_tracking=True,
+                              acquisition_tiles=True, visual_color_min_fraction=.1)
+    for stamp in (1., 1.1, 1.2):
+        detector.detect(pixels, RANGES, stamp=stamp, measure=False)
+    assert detector.visual_tracker.confirmed and detector.visual_tracker.count == 3
+    expected = detector.visual_tracker.last_observed_bbox
+    model.weakened = weak
+    if distractor:
+        cv2.circle(pixels, (1000, 250), 10, (0, 0, 255), -1)
+    before = len(model.calls)
+    measured = detector.detect(pixels, RANGES, stamp=1.3, measure=measure, scale=1., min_diameter_px=6.)
+    assert len(measured) == int(measure and not weak)
+    if measured:
+        assert measured[0].cx == pytest.approx(300., abs=.1)
+        assert measured[0].cy == pytest.approx(250., abs=.1)
+    assert detector.last_visual_target.source == 'detected'
+    assert detector.last_visual_target.confidence == (.25 if weak else .9)
+    assert detector.visual_tracker.count == 4 and detector.last_observation_age_sec == 0.
+    assert detector.visual_tracker.last_observed_bbox == expected
+    assert detector.visual_tracker.last_strong == (1.2 if weak else 1.3)
+    calls = model.calls[before:]
+    assert len(calls) == 1 + int(distractor) + int(weak)
+    assert sum(call['conf'] == .15 for call in calls) == int(weak)
+    assert all(call['source'] is not pixels for call in calls)  # No extra full-frame pass.
+    assert detector.last_acquisition_tile_count == 0
+    assert all(p.confidence >= .5 for p in detector.last_aiming_proposals)
+    assert [p.bbox for p in detector.last_aiming_proposals] == ([] if weak else [expected])
+    assert len(detector.last_proposals) == 1 + int(distractor)
+
+
+@pytest.mark.parametrize('measure', [False, True])
+def test_missing_confirmed_identity_blocks_distractor_until_track_expires(local_weights, measure):
+    pixels = np.zeros((720, 1280, 3), np.uint8)
+    cv2.circle(pixels, (300, 250), 10, (0, 0, 255), -1)
+    detector = color_pipeline(local_weights, temporal_tracking=True)
+    for stamp in (1., 1.1, 1.2):
+        detector.detect(pixels, RANGES, stamp=stamp, measure=False)
+    expected = detector.visual_tracker.last_observed_bbox
+    pixels[:] = 0
+    cv2.circle(pixels, (1000, 250), 10, (0, 0, 255), -1)
+    for stamp in (1.3, 1.6, 1.9):
+        assert detector.detect(pixels, RANGES, stamp=stamp, measure=measure,
+                               scale=1., min_diameter_px=6.) == []
+        assert detector.last_visual_target.source == 'predicted'
+        assert detector.visual_tracker.last_observed_bbox == expected
+        assert detector.last_aiming_proposals == []
+        assert detector.last_proposals  # Keep current diagnostic evidence.
+    for index, stamp in enumerate((2.1, 2.2, 2.3)):
+        measured = detector.detect(pixels, RANGES, stamp=stamp, measure=measure,
+                                   scale=1., min_diameter_px=6.)
+        assert len(measured) == int(measure)
+        assert len(detector.last_aiming_proposals) == 1  # Normal fresh acquisition resumes.
+        assert detector.last_aiming_proposals[0].bbox == (990., 240., 21., 21.)
+        assert detector.visual_tracker.count == index + 1
+        assert detector.visual_tracker.confirmed is (index == 2)
+
+
 @pytest.mark.parametrize('has_candidate', [False, True])
 def test_color_misses_keep_overview_and_bounded_tile_fallback(local_weights, has_candidate):
     pixels = np.zeros((720, 1280, 3), np.uint8)

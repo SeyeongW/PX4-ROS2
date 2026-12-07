@@ -1,5 +1,6 @@
 """In-memory checks only: no camera, GUI, network, or synthetic demo process."""
 import json
+import math
 from concurrent.futures import Future, ThreadPoolExecutor
 import threading
 import time
@@ -797,7 +798,7 @@ def test_yolo_aiming_uses_current_box_without_metric_or_predicted_target(calibra
         assert command.header.stamp == rclpy.time.Time(nanoseconds=frame.received_ns).to_msg()
 
 
-@pytest.mark.parametrize('case', ['strong', 'miss', 'new', 'ambiguous', 'gmc_unknown',
+@pytest.mark.parametrize('case', ['strong', 'miss', 'longer_miss', 'slower_frame', 'associated_weak', 'new', 'ambiguous', 'gmc_unknown',
     'gmc_disabled', 'reacquired', 'temporal_disabled', 'stale', 'future', 'replayed',
     'sequence_replayed', 'frame_gap', 'different_raw_box', 'multiple', 'weak',
     'old_prediction', 'prediction_with_proposal', 'missing_snapshot'])
@@ -812,13 +813,16 @@ def test_gimbal_continuity_requires_current_existing_visual_identity(calibrated_
     status = dict(visual_control_continuity=True, visual_observed_bbox=box,
         visual_observation_age_sec=0., aiming_proposals=[dict(bbox=box, confidence=.9)],
         camera_motion=dict(enabled=True, valid=True), tracking_ambiguous=False, visual_reacquired=False)
-    if case in ('miss', 'old_prediction'):
-        visual.source, visual.age_sec = 'predicted', .1 if case == 'miss' else .31
+    if case in ('miss', 'longer_miss', 'old_prediction'):
+        visual.source, visual.age_sec = 'predicted', {'miss': .1, 'longer_miss': .6, 'old_prediction': .81}[case]
         status['aiming_proposals'] = []
         status['visual_observation_age_sec'] = visual.age_sec
     if case == 'prediction_with_proposal': visual.source, visual.age_sec = 'predicted', .1
+    if case == 'associated_weak':
+        visual.confidence, status['aiming_proposals'] = .2, []
     if case == 'sequence_replayed': node._result_frame.sequence = 5
-    if case == 'frame_gap': node._result_frame.received_monotonic = now-.31
+    if case == 'frame_gap': node._result_frame.received_monotonic = now-.51
+    if case == 'slower_frame': node._result_frame.received_monotonic = now-.35
     if case == 'new': status['visual_control_continuity'] = False
     if case == 'missing_snapshot': status.pop('visual_control_continuity')
     if case == 'ambiguous': status['tracking_ambiguous'] = True
@@ -835,8 +839,8 @@ def test_gimbal_continuity_requires_current_existing_visual_identity(calibrated_
     node.control.submit = lambda message, *, continuity_ok=False: sent.append((message, continuity_ok))
     node.apply_detection(frame, scene(), ([], visual, [], status))
     assert len(sent) == 1
-    assert sent[0][1] is (case in ('strong', 'miss'))
-    if case in ('miss', 'old_prediction', 'ambiguous', 'multiple', 'weak', 'stale', 'future'):
+    assert sent[0][1] is (case in ('strong', 'miss', 'longer_miss', 'slower_frame', 'associated_weak'))
+    if case in ('miss', 'longer_miss', 'associated_weak', 'old_prediction', 'ambiguous', 'multiple', 'weak', 'stale', 'future'):
         assert not sent[0][0].detections  # Predictions never become aiming observations.
     assert not positions and not node.position.valid
 
@@ -929,7 +933,9 @@ def test_confirmed_yolo_metrics_do_not_depend_on_failing_csrt(calibrated_app, mo
     clock[0] += .51  # Make the real periodic overview due; keep association alive.
     jumped = scene(center=(270,120))
     result = node.infer(jumped, clock[0])
-    assert len(result[0]) == 1 and result[1].source == 'predicted'
+    assert len(node.detector.last_proposals) == 1  # Unrelated object remains diagnostic only.
+    assert not node.detector.last_aiming_proposals
+    assert not result[0] and result[1].source == 'predicted'
     frame = SimpleNamespace(sequence=16,received_monotonic=clock[0],received_ns=time.time_ns())
     node.apply_detection(frame,jumped,result)
     assert len(positions) == 13
@@ -1140,6 +1146,7 @@ def test_rough_preview_uses_raw_box_and_fresh_pose_without_metric_or_mission(cal
     clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
     original_mission = dict(node.mission)
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     result = node.rough_preview_status()
     assert result['geometry_ready'] and result['fresh'] and not result['frozen']
     assert result['bbox_diameter_px'] == 40.
@@ -1156,32 +1163,151 @@ def test_rough_preview_uses_raw_box_and_fresh_pose_without_metric_or_mission(cal
     assert packets[-1]['mission'] == original_mission
 
 
-def test_rough_preview_throttles_and_freezes_only_fresh_locked_55x(calibrated_app, monkeypatch):
+def test_rough_preview_throttles_but_locked_path_updates_after_five_metre_drift(calibrated_app, monkeypatch):
     node = calibrated_app[0]
     clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     original = node.rough_preview['target_world'][:]
     state['yaw'] = 20.
     clock[0] += .2
     frame.received_monotonic = state['monotonic'] = clock[0]
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     assert node.rough_preview['target_world'] == original
     clock[0] += 1.
     frame.received_monotonic = state['monotonic'] = clock[0]
     details.update(phase='locked', lock_requested=True, zoom=5.5)
     state['zoom'] = 5.5
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     frozen = node.rough_preview['target_world'][:]
+    raw_frozen = node.rough_preview['raw_target_world'][:]
     assert frozen != original and node.rough_preview_status()['frozen']
     clock[0] += 1.
     frame.received_monotonic = state['monotonic'] = clock[0]
     state['yaw'] = -20.
     node.update_rough_preview(frame, visual)
-    assert node.rough_preview['target_world'] == frozen
+    node.process_rough_preview()
+    assert math.dist(node.rough_preview['raw_target_world'], raw_frozen) > 5.
+    assert node.rough_preview['target_world'] != frozen
+    assert node.rough_preview_status()['frozen']
     assert node.rough_preview_status()['fresh']
     clock[0] += .6
     assert not node.rough_preview_status()['fresh']
     assert node.rough_preview_status()['stale']
+
+
+def test_current_rough_observation_moves_while_five_metre_path_anchor_holds(calibrated_app, monkeypatch):
+    node = calibrated_app[0]
+    clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
+    node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
+    anchor = json.dumps(node.rough_preview, sort_keys=True)
+    first = node.rough_observation_status()
+    clock[0] += .1
+    frame.sequence += 1
+    frame.received_ns += 100_000_000
+    frame.received_monotonic = state['monotonic'] = clock[0]
+    state['yaw'] = 5.
+    node.update_rough_preview(frame, visual)
+    # report() runs before the 100 Hz consumer: keep the previous still-fresh
+    # observation during that small handoff, with its original age/sequence.
+    pending = node.rough_observation_status()
+    assert pending['source_sequence'] == first['source_sequence']
+    assert pending['age_sec'] == pytest.approx(.1)
+    node.process_rough_preview()
+    latest = node.rough_observation_status()
+    assert json.dumps(node.rough_preview, sort_keys=True) == anchor
+    assert latest['target_world'] != first['target_world']
+    assert 0 < math.dist(latest['target_world'], first['target_world']) <= 5.
+    assert latest['frame'] == 'camera_base_z_up' and latest['display_only'] is True
+    assert latest['source_sequence'] == 2 and latest['age_sec'] == 0.
+    assert latest['stamp'] > first['stamp'] and latest['range_m'] > 0
+    assert latest['stamp'] == frame.received_ns*1e-9
+    assert latest['timestamp_basis'] == 'host_receive_unix'
+    assert not {'path', 'uncertainty', 'command', 'assumptions'} & latest.keys()
+    packets = []
+    node.status_pub = SimpleNamespace(publish=lambda message: packets.append(json.loads(message.data)))
+    node.last_status_time = 0.
+    node.report('live')
+    assert packets[-1]['rough_observation'] == latest
+    clock[0] += .51
+    assert node.rough_observation_status() is None
+    assert node.rough_preview is not None
+
+
+@pytest.mark.parametrize('failure', ['predicted', 'missing_box', 'zoom', 'session',
+    'usb_session', 'stop', 'diameter', 'visual_reset'])
+def test_current_rough_observation_clears_without_reusing_old_geometry(calibrated_app, monkeypatch, failure):
+    from std_msgs.msg import String
+    node = calibrated_app[0]
+    clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
+    node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
+    assert node.rough_observation_status() is not None
+    clock[0] += .05
+    frame.sequence += 1
+    frame.received_monotonic = state['monotonic'] = clock[0]
+    if failure in ('predicted', 'missing_box'):
+        if failure == 'predicted': visual.source = 'predicted'
+        else: node._detector_status['visual_observed_bbox'] = None
+        node.update_rough_preview(frame, visual)
+        node.process_rough_preview()
+    elif failure == 'zoom':
+        details['zoom_confirmed'] = False
+    elif failure == 'session':
+        details['zoom_generation'] = 1
+        assert node.sync_zoom_generation()
+    elif failure == 'usb_session':
+        node.usb_session_id = 'new-offline-session'
+    elif failure == 'visual_reset':
+        node.update_rough_preview(frame, visual)
+        node.clear_visual_tracking(frame.received_ns)
+        node.process_rough_preview()
+    elif failure == 'stop':
+        monkeypatch.setattr(node.control, 'request', lambda _: True, raising=False)
+        node.on_usb_command(String(data=json.dumps(dict(action='stop', sequence=1,
+            session_id=node.usb_session_id, stamp=node.get_clock().now().nanoseconds*1e-9))))
+    else:
+        assert node.set_balloon_diameter(.2)[0]
+    assert node.rough_observation_status() is None
+
+
+def test_duplicate_and_expired_pending_frames_do_not_refresh_rough_observation(calibrated_app, monkeypatch):
+    node = calibrated_app[0]
+    clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
+    node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
+    clock[0] += .3
+    node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
+    assert node.rough_observation_status()['age_sec'] == pytest.approx(.3)
+    clock[0] += .21
+    assert node.rough_observation_status() is None
+    frame.sequence += 1
+    frame.received_monotonic = state['monotonic'] = clock[0]
+    node.update_rough_preview(frame, visual)
+    clock[0] += .51
+    node.process_rough_preview()
+    assert node.rough_observation_status() is None
+
+
+def test_rough_observation_age_preserves_older_pose_expiry_at_ui(calibrated_app, monkeypatch):
+    node = calibrated_app[0]
+    clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
+    state['monotonic'] -= .25  # Largest permitted pose/frame gap.
+    node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
+    clock[0] += .24
+    packet = node.rough_observation_status()
+    assert packet is not None
+    assert packet['age_sec'] == pytest.approx(.49)
+    # The UI adds its packet-receipt elapsed time; a newer frame must not
+    # extend the older pose's 0.5 s lifetime.
+    ui_elapsed = .1
+    assert clock[0] - frame.received_monotonic + ui_elapsed < .5
+    assert packet['age_sec'] + ui_elapsed > .5
 
 
 def test_first_fresh_55x_lock_freezes_without_waiting_for_preview_throttle(calibrated_app, monkeypatch):
@@ -1190,22 +1316,25 @@ def test_first_fresh_55x_lock_freezes_without_waiting_for_preview_throttle(calib
     state['zoom'] = 5.5
     details.update(phase='centering', zoom=5.5, lock_requested=True)
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     assert node.rough_preview['geometry_ready'] and not node.rough_preview['frozen']
-    before = node.rough_preview['target_world'][:]
+    before = node.rough_preview['raw_target_world'][:]
     clock[0] += .1
     frame.sequence += 1
     frame.received_monotonic = state['monotonic'] = clock[0]
     state['yaw'] = 5.
     details['phase'] = 'locked'
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     assert node.rough_preview_status()['frozen']
     assert node.rough_preview['source_sequence'] == frame.sequence
-    assert node.rough_preview['target_world'] != before
+    assert node.rough_preview['raw_target_world'] != before
     frozen = node.rough_preview['target_world'][:]
     clock[0] += .1
     frame.received_monotonic = state['monotonic'] = clock[0]
     state['yaw'] = 10.
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     assert node.rough_preview['target_world'] == frozen
     assert not node.rough_preview['command_ready'] and node.rough_preview['command'] is None
 
@@ -1214,26 +1343,29 @@ def test_rejected_first_lock_sample_does_not_disable_preview_rate_limit(calibrat
     from balloon_locator import rough_path
     node = calibrated_app[0]
     clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
-    original = rough_path.estimate_rough_path
+    original = rough_path.build_rough_path
     calls = []
     def compute(*args, **kwargs):
         calls.append(clock[0])
         return original(*args, **kwargs)
-    monkeypatch.setattr(rough_path, 'estimate_rough_path', compute)
+    monkeypatch.setattr(rough_path, 'build_rough_path', compute)
     state.update(zoom=5.5, pitch=-20.)
     details.update(zoom=5.5, lock_requested=True)
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     assert not node.rough_preview['geometry_ready']
     details['phase'] = 'locked'
     for _ in range(5):
         clock[0] += .1
         frame.received_monotonic = state['monotonic'] = clock[0]
         node.update_rough_preview(frame, visual)
+        node.process_rough_preview()
     assert len(calls) == 2  # Periodic preview plus one immediate lock attempt.
     assert not node.rough_preview['frozen'] and not node.rough_preview['command_ready']
     clock[0] += 1.
     frame.received_monotonic = state['monotonic'] = clock[0]
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     assert len(calls) == 3
     node.clear_rough_preview()
     assert not node._rough_lock_computed
@@ -1243,6 +1375,7 @@ def test_real_gimbal_workflow_tracking_phase_restores_3x_preview_after_zoom(cali
     node = calibrated_app[0]
     clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     details.update(phase='zooming', zoom_generation=1, zoom_confirmed=False)
     assert node.sync_zoom_generation() and node.rough_preview is None
     # Exercise the production workflow's normal confirmed-3x branch with no
@@ -1269,6 +1402,7 @@ def test_real_gimbal_workflow_tracking_phase_restores_3x_preview_after_zoom(cali
     clock[0] += .1
     frame.received_monotonic = state['monotonic'] = clock[0]
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     result = node.rough_preview_status()
     assert result is not None and result['geometry_ready'] and result['fresh']
     assert result['frozen'] is False and result['command_ready'] is False
@@ -1276,13 +1410,17 @@ def test_real_gimbal_workflow_tracking_phase_restores_3x_preview_after_zoom(cali
 
 def test_rough_frozen_path_is_stale_when_current_raw_box_is_clipped(calibrated_app, monkeypatch):
     node = calibrated_app[0]
-    _, state, details, visual, frame = rough_preview_app(node, monkeypatch)
+    clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
     state['zoom'] = 5.5
     details.update(phase='locked', zoom=5.5, lock_requested=True)
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     assert node.rough_preview_status()['frozen']
+    clock[0] += .05
+    frame.received_monotonic = state['monotonic'] = clock[0]
     node._detector_status['visual_observed_bbox'] = (0., 100., 40., 40.)
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     assert node.rough_preview_status()['stale']
 
 
@@ -1302,6 +1440,7 @@ def test_rough_preview_rejects_unmeasured_or_unsynchronized_input(calibrated_app
     if failure == 'missing_roll': del state['roll']
     if failure == 'zoom_changed_snapshot': state['zoom'] = 5.5
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     assert node.rough_preview is None
     assert node.rough_preview_status() is None
 
@@ -1312,6 +1451,7 @@ def test_observation_command_clears_rough_preview_without_touching_flight(calibr
     node = calibrated_app[0]
     _, _, _, visual, frame = rough_preview_app(node, monkeypatch)
     node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
     assert node.rough_preview is not None
     monkeypatch.setattr(node.control, 'request', lambda _: True, raising=False)
     node.on_usb_command(String(data=json.dumps(dict(action=action, sequence=1,
@@ -1328,6 +1468,297 @@ def test_rough_preview_cli_is_explicit_and_serial_yolo_only():
     for extra in ([], ['--gimbal-serial', '/offline'], ['--rough-hfov-deg', 'nan'],
                   ['--rough-home', '3', '0', 'inf']):
         with pytest.raises(SystemExit): arguments(['--rough-path-preview', *extra])
+
+
+@pytest.fixture
+def rough_reference_cli(tmp_path):
+    path = tmp_path/'reference.json'
+    path.write_text(json.dumps(dict(schema_version=1, image_size=[1920, 1080],
+        device='/offline/video', reference_distance_m=3.15, reference_diameter_m=.20,
+        focal_px_by_zoom={'3.0': 2102.7973879186175, '5.5': 5442.602439920427},
+        basis='single_distance_reference')))
+    return path, ['--rough-path-preview', '--gimbal-serial', '/offline/gimbal',
+        '--device', '/offline/video', '--width', '1920', '--height', '1080',
+        '--detector-backend', 'yolo_opencv', '--balloon-diameter-m', '.2',
+        '--rough-zoom-reference', str(path)]
+
+
+@pytest.mark.parametrize('option', ['--field-profile', '--mission-context', '--calibration-file', '--photo-test'])
+def test_rough_reference_cannot_mix_calibration_mission_or_photo(rough_reference_cli, option, capsys):
+    _, cli = rough_reference_cli
+    with pytest.raises(SystemExit):
+        arguments([*cli, option, *([] if option == '--photo-test' else ['/does/not/exist'])])
+    assert '--rough-zoom-reference' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('extra', [
+    ['--no-rough-path-preview'], ['--device', '/different/video'], ['--width', '1280'],
+])
+def test_rough_reference_requires_matching_preview_source(rough_reference_cli, extra):
+    _, cli = rough_reference_cli
+    with pytest.raises(SystemExit):
+        arguments([*cli, *extra])
+
+
+def test_rough_reference_loads_once_and_explicit_disable_overrides_default(rough_reference_cli):
+    path, cli = rough_reference_cli
+    args = arguments(cli)
+    path.unlink()
+    assert args.loaded_rough_zoom_reference['focal_px_by_zoom'][3.] == 2102.7973879186175
+    disabled = arguments([*cli, '--no-rough-zoom-reference'])
+    assert disabled.rough_zoom_reference is disabled.loaded_rough_zoom_reference is None
+    assert arguments([]).loaded_rough_zoom_reference is None
+
+
+@pytest.mark.parametrize('zoom,applied', [(3., True), (3.005, True), (5.5, True), (1., False), (4., False), (3.011, False)])
+def test_cached_rough_reference_applies_only_matching_zoom_without_metric_output(
+        calibrated_app, monkeypatch, rough_reference_cli, zoom, applied):
+    from balloon_locator.rough_path import estimate_rough_target
+    node, _, _, _, positions, _, _ = calibrated_app
+    clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
+    path, cli = rough_reference_cli
+    options = arguments(cli)
+    node.args.loaded_rough_zoom_reference = options.loaded_rough_zoom_reference
+    node.args.width, node.args.height, node.args.device = options.width, options.height, options.device
+    node.args.balloon_diameter_m = .2
+    node.calibration = node.intrinsics = None
+    state['zoom'] = details['zoom'] = zoom
+    state['zoom_requested'] = details['zoom_requested'] = zoom
+    box = (892.7438355, 472.7438355, 133.512329, 133.512329)
+    node._detector_status['visual_observed_bbox'] = box
+    nominal = estimate_rough_target(box, (1920, 1080), .2, 81., zoom, state)
+    path.unlink()  # Updating frames must use the cached data, never reopen the file.
+    original_mission = dict(node.mission)
+    node.update_rough_preview(frame, visual)
+    result = node._rough_pending[0]
+    assumptions = result['assumptions']
+    assert assumptions['zoom_reference_applied'] is applied
+    assert assumptions['range_reference_basis'] == ('single_distance_reference' if applied else 'nominal_fov')
+    assert assumptions['range_reference_distance_m'] == (3.15 if applied else None)
+    assert assumptions['reference_zoom'] == (5.5 if zoom == 5.5 else 3. if applied else None)
+    assert (result['range_m'] != pytest.approx(nominal['range_m'])) is applied
+    assert not result['calibration_valid'] and not result['flight_ready'] and result['command'] is None
+    assert node.mission == original_mission and not positions
+    node.process_rough_preview()
+    assert node.rough_preview['assumptions']['zoom_reference_applied'] is applied
+    if applied:
+        old_range = result['range_m']
+        assert node.set_balloon_diameter(.3)[0]
+        assert node.rough_preview is None and node._rough_pending is None
+        clock[0] += .1
+        state['monotonic'] = frame.received_monotonic = clock[0]
+        frame.sequence += 1
+        node.update_rough_preview(frame, visual)
+        assert node._rough_pending[0]['range_m'] == pytest.approx(old_range*1.5)
+        assert node.args.loaded_rough_zoom_reference['reference_diameter_m'] == .2
+
+
+def test_reference_uses_confirmed_request_without_jumping_on_sdk_decimal_readback(
+        calibrated_app, monkeypatch, rough_reference_cli):
+    node = calibrated_app[0]
+    clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
+    _, cli = rough_reference_cli
+    options = arguments(cli)
+    node.args.loaded_rough_zoom_reference = options.loaded_rough_zoom_reference
+    node.args.width, node.args.height, node.args.device = options.width, options.height, options.device
+    node.args.balloon_diameter_m = .2
+    node.calibration = node.intrinsics = None
+    state['zoom_requested'] = details['zoom_requested'] = 3.
+    node._detector_status['visual_observed_bbox'] = (892.7438355, 472.7438355, 133.512329, 133.512329)
+    ranges = []
+    for readback in (3., 2.9, 3.):
+        clock[0] += .1
+        state['monotonic'] = frame.received_monotonic = clock[0]
+        frame.sequence += 1
+        state['zoom'] = details['zoom'] = readback
+        node.update_rough_preview(frame, visual)
+        result = node._rough_pending[0]
+        ranges.append(result['range_m'])
+        assert result['assumptions']['zoom_reference_applied'] is True
+        assert result['assumptions']['reference_zoom'] == 3.
+        assert result['assumptions']['zoom'] == readback
+    assert ranges == pytest.approx([ranges[0]]*3)
+    # A real request for 2.9x must not be rounded to the 3x reference anchor.
+    state['zoom_requested'] = details['zoom_requested'] = 2.9
+    clock[0] += .1
+    state['monotonic'] = frame.received_monotonic = clock[0]
+    frame.sequence += 1
+    node.update_rough_preview(frame, visual)
+    assert node._rough_pending[0]['assumptions']['zoom_reference_applied'] is False
+
+
+@pytest.mark.parametrize('drift,changed', [(4.99, False), (5., False), (5.01, True)])
+def test_rough_path_deadband_uses_raw_committed_target_before_integer_rounding(
+        calibrated_app, monkeypatch, drift, changed):
+    from balloon_locator import rough_path
+    node = calibrated_app[0]
+    clock, state, _, visual, frame = rough_preview_app(node, monkeypatch)
+    original = rough_path.estimate_rough_target
+    offset = [0.]
+    def project(*args, **kwargs):
+        result = original(*args, **kwargs)
+        result['target_world'] = [10.2 + offset[0], 0., 2.]
+        return result
+    monkeypatch.setattr(rough_path, 'estimate_rough_target', project)
+    node.update_rough_preview(frame, visual)
+    assert node.rough_preview is None  # The 100 Hz consumer owns path acceptance.
+    node.process_rough_preview()
+    accepted = node.rough_preview
+    assert accepted['target_world'] == [10, 0, 2]
+    assert accepted['raw_target_world'] == [10.2, 0., 2.]
+    clock[0] += 1.1
+    frame.sequence += 1
+    frame.received_monotonic = state['monotonic'] = clock[0]
+    offset[0] = drift
+    node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
+    assert (node.rough_preview is not accepted) is changed
+    assert node.rough_preview['target_world'] == ([15, 0, 2] if changed else [10, 0, 2])
+    assert not node.rough_preview['command_ready']
+
+
+def test_rough_pending_candidate_expires_without_becoming_a_path(calibrated_app, monkeypatch):
+    node = calibrated_app[0]
+    clock, _, _, visual, frame = rough_preview_app(node, monkeypatch)
+    node.update_rough_preview(frame, visual)
+    clock[0] += .51
+    node.process_rough_preview()
+    assert node.rough_preview is None and node._rough_pending is None
+
+
+def test_rough_consumer_timer_is_100hz_without_changing_camera_or_control_rates(calibrated_app):
+    args = SimpleNamespace(**vars(calibrated_app[0].args))
+    args.rough_path_preview = True
+    node = UsbBalloonTracker(args)
+    try:
+        assert sorted(timer.timer_period_ns for timer in node.timers) == [10000000, 20000000, 33333333]
+        assert args.process_fps == args.input_fps == 30
+    finally:
+        node.close()
+
+
+def test_rough_consumer_preserves_existing_zoom_snapshot_tolerance(calibrated_app, monkeypatch):
+    node = calibrated_app[0]
+    _, state, _, visual, frame = rough_preview_app(node, monkeypatch)
+    state['zoom'] = 3.005
+    node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
+    assert node.rough_preview['geometry_ready']
+    assert node.rough_preview['assumptions']['zoom'] == 3.005
+
+
+def test_rough_path_accumulates_small_steps_from_accepted_anchor_and_skips_duplicates(
+        calibrated_app, monkeypatch):
+    from balloon_locator import rough_path
+    node = calibrated_app[0]
+    clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
+    state['zoom'] = 5.5
+    details.update(phase='locked', zoom=5.5, lock_requested=True)
+    original_project, original_build = rough_path.estimate_rough_target, rough_path.build_rough_path
+    offset, projections, builds = [0.], [], []
+    def project(*args, **kwargs):
+        projections.append(frame.received_monotonic)
+        result = original_project(*args, **kwargs)
+        result['target_world'] = [10.2 + offset[0], 0., 2.]
+        return result
+    def build(*args, **kwargs):
+        builds.append(clock[0])
+        return original_build(*args, **kwargs)
+    monkeypatch.setattr(rough_path, 'estimate_rough_target', project)
+    monkeypatch.setattr(rough_path, 'build_rough_path', build)
+    node.update_rough_preview(frame, visual)
+    pending = node._rough_pending
+    node.update_rough_preview(frame, visual)
+    assert node._rough_pending is pending and len(projections) == 1
+    node.process_rough_preview()
+    first = node.rough_preview
+    for drift in (1., 2., 3., 4., 5., 5.01):
+        clock[0] += 1.1
+        frame.sequence += 1
+        frame.received_monotonic = state['monotonic'] = clock[0]
+        offset[0] = drift
+        node.update_rough_preview(frame, visual)
+        node.process_rough_preview()
+        assert (node.rough_preview is first) is (drift <= 5.)
+    assert len(builds) == 2 and len(projections) == 7
+    assert node.rough_preview['raw_target_world'] == pytest.approx([15.21, 0., 2.])
+    assert node.rough_preview['target_world'] == [15, 0, 2]
+    assert node.rough_preview['frozen'] and not node.rough_preview['command_ready']
+    for _ in range(100):
+        node.process_rough_preview()
+    assert len(builds) == 2 and len(projections) == 7
+
+
+def test_rough_path_rate_limit_consumes_only_latest_candidate(calibrated_app, monkeypatch):
+    from balloon_locator import rough_path
+    node = calibrated_app[0]
+    clock, state, _, visual, frame = rough_preview_app(node, monkeypatch)
+    original = rough_path.estimate_rough_target
+    target = [10.2, 0., 2.]
+    def project(*args, **kwargs):
+        result = original(*args, **kwargs)
+        result['target_world'] = list(target)
+        return result
+    monkeypatch.setattr(rough_path, 'estimate_rough_target', project)
+    def observe(dt, x):
+        clock[0] += dt
+        frame.sequence += 1
+        frame.received_monotonic = state['monotonic'] = clock[0]
+        target[0] = x
+        node.update_rough_preview(frame, visual)
+        node.process_rough_preview()
+    observe(0., 10.2)
+    first = node.rough_preview
+    observe(.1, 20.2)
+    assert node.rough_preview is first and node._rough_pending is not None
+    observe(.1, 12.2)
+    assert node.rough_preview is first and node._rough_pending is None
+    observe(1., 20.2)
+    assert node.rough_preview['target_world'] == [20, 0, 2]
+    assert node.rough_preview['source_sequence'] == frame.sequence
+
+
+@pytest.mark.parametrize('reset', ['prediction', 'diameter', 'zoom', 'stop'])
+def test_rough_pending_candidate_cannot_survive_observation_or_generation_reset(
+        calibrated_app, monkeypatch, reset):
+    node = calibrated_app[0]
+    clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
+    node.update_rough_preview(frame, visual)
+    assert node._rough_pending is not None
+    clock[0] += .01
+    if reset == 'prediction':
+        frame.received_monotonic = state['monotonic'] = clock[0]
+        visual.source = 'predicted'
+        node.update_rough_preview(frame, visual)
+    elif reset == 'diameter':
+        assert node.set_balloon_diameter(.2)[0]
+    elif reset == 'zoom':
+        details['zoom_generation'] = 1
+        assert node.sync_zoom_generation()
+    else:
+        details['phase'] = 'idle'
+    node.process_rough_preview()
+    assert node._rough_pending is None and node.rough_preview is None
+
+
+def test_rejected_new_rough_path_preserves_last_accepted_anchor(calibrated_app, monkeypatch):
+    from balloon_locator import rough_path
+    node = calibrated_app[0]
+    clock, state, _, visual, frame = rough_preview_app(node, monkeypatch)
+    node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
+    accepted = node.rough_preview
+    original = rough_path.estimate_rough_target
+    def below_home(*args, **kwargs):
+        result = original(*args, **kwargs)
+        result['target_world'] = [20., 0., -2.]
+        return result
+    monkeypatch.setattr(rough_path, 'estimate_rough_target', below_home)
+    clock[0] += 1.1
+    frame.received_monotonic = state['monotonic'] = clock[0]
+    node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
+    assert node.rough_preview is accepted and not node.rough_preview['command_ready']
 
 
 def test_photo_sequence_integrates_roi_reacquisition_and_bounded_loss(calibrated_app, monkeypatch, tmp_path):
@@ -1390,7 +1821,10 @@ def test_dashboard_command_preserves_mirror_choice_and_separates_sensor_mode():
     from balloon_locator.usb_balloon_tracker import viewer_command
     for flag in ('--mirror-view','--no-mirror-view'):
         command=viewer_command(arguments([flag]))
-        assert command[1:]==['-m','balloon_locator.hardware_ui','--mode','usb',flag]
+        assert command[1:]==['-m','balloon_locator.hardware_ui','--mode','usb',flag,
+                            '--status-transport','telemetry']
+    command = viewer_command(arguments(['--status-transport','ssh']))
+    assert command[-2:] == ['--status-transport','ssh']
     assert viewer_command(arguments(['--viewer','rqt']))[-1]=='/balloon/image_annotated'
 
 
@@ -2150,6 +2584,148 @@ def test_usb_command_session_sequence_age_and_prepare_gate(calibrated_app):
     send(sequence=2, action='prepare')
     assert not node.usb_command_ack['accepted']
     assert not node.mission['command_ready']
+
+
+def diameter_command(node, value, sequence=1, **overrides):
+    from std_msgs.msg import String
+    request = dict(action='set_diameter', diameter_m=value, sequence=sequence,
+        session_id=node.usb_session_id, stamp=node.get_clock().now().nanoseconds*1e-9)
+    request.update(overrides)
+    node.on_usb_command(String(data=json.dumps(request)))
+
+
+def test_diameter_command_invalidates_old_size_geometry_without_resetting_track(calibrated_app, monkeypatch):
+    node = calibrated_app[0]
+    old_identity = object()
+    node.last_visual_target = old_identity
+    node.photo_range = {'range_m': 4.}
+    node.rough_preview = {'frozen': True, 'path': {'samples': [1]}}
+    node.mission.update(state='prepared', command_ready=True, command={'action': 'START'}, path={'old': True})
+    node._mission_observation = {'valid': True}
+    node._metric_frame_stamps.append(1.)
+    monkeypatch.setattr(node.control, 'request', lambda *_: pytest.fail('diameter is not a gimbal action'), raising=False)
+    monkeypatch.setattr(node.detector, 'reset_tracking', lambda **_: pytest.fail('identity must survive'))
+    monkeypatch.setattr(node.continuity, 'reset', lambda: pytest.fail('identity must survive'))
+    diameter_command(node, .2)
+    assert node.usb_command_ack['accepted'] and node.args.balloon_diameter_m == .2
+    assert node.last_visual_target is old_identity
+    assert node.photo_range is node.rough_preview is node._mission_observation is None
+    assert not node._metric_frame_stamps and not node.position.valid
+    assert node.mission['state'] == 'waiting' and node.mission['path'] is None
+    assert not node.mission['command_ready'] and node.mission.get('command') is None
+
+
+@pytest.mark.parametrize('value', [None, True, False, '0.2', .009, 5.001, float('nan'), float('inf'), -.2,
+                                 10**400], ids=lambda value: 'huge_integer' if type(value) is int and value > 5 else None)
+def test_diameter_command_rejects_invalid_values(calibrated_app, value):
+    node = calibrated_app[0]
+    diameter_command(node, value)
+    assert node.usb_command_ack['accepted'] is False
+    assert node.args.balloon_diameter_m == .3
+
+
+@pytest.mark.parametrize('value', [.01, 5])
+def test_diameter_command_accepts_range_boundaries(calibrated_app, value):
+    node = calibrated_app[0]
+    diameter_command(node, value)
+    assert node.usb_command_ack['accepted'] and node.args.balloon_diameter_m == value
+
+
+def test_diameter_command_is_profile_guarded_and_same_value_is_noop(calibrated_app):
+    node = calibrated_app[0]
+    old = node.rough_preview = {'frozen': True}
+    diameter_command(node, .3)
+    assert node.usb_command_ack['accepted'] and node.rough_preview is old
+    node.args.loaded_field_profile = SimpleNamespace(locator_parameters={})
+    diameter_command(node, .2, sequence=2)
+    assert not node.usb_command_ack['accepted'] and node.args.balloon_diameter_m == .3
+    assert node.rough_preview is old
+
+
+def test_diameter_command_rejects_legacy_external_locator_context(calibrated_app):
+    node = calibrated_app[0]
+    node.mission_context = {}
+    node.mission.update(state='prepared', path={'old_diameter': .3})
+    diameter_command(node, .2)
+    assert not node.usb_command_ack['accepted'] and node.args.balloon_diameter_m == .3
+    assert node.mission['path'] == {'old_diameter': .3}
+    packets = []
+    node.status_pub = SimpleNamespace(publish=lambda message: packets.append(json.loads(message.data)))
+    node.report('live')
+    assert packets[-1]['diameter_editable'] is False
+
+
+def test_diameter_command_keeps_session_and_replay_guards(calibrated_app):
+    node = calibrated_app[0]
+    diameter_command(node, .2, session_id='other')
+    diameter_command(node, .2, stamp=node.get_clock().now().nanoseconds*1e-9-3.)
+    assert node.args.balloon_diameter_m == .3 and node.usb_command_ack is None
+    diameter_command(node, .2)
+    diameter_command(node, .4)
+    assert node.args.balloon_diameter_m == .2 and node.usb_command_ack['accepted']
+
+
+def test_diameter_change_scales_fresh_optical_range_and_rejects_pending_old_frame(calibrated_app, monkeypatch):
+    from balloon_locator import usb_balloon_tracker as implementation
+    node, _, _, _, positions, _, _ = calibrated_app
+    clock = [100.]
+    monkeypatch.setattr(implementation.time, 'monotonic', lambda: clock[0])
+    node.continuity.clock = node.selector.clock = lambda: clock[0]
+    frame = SimpleNamespace(sequence=1, received_monotonic=100., received_ns=time.time_ns())
+    node.apply_detection(frame, scene(), ([candidate()], None, [], {}))
+    original = node.position
+    assert original.valid
+    clock[0] = 100.1
+    diameter_command(node, .2)
+    node.apply_detection(frame, scene(), ([candidate()], None, [], {}))
+    assert not node.position.valid and len(positions) == 1
+    assert not node._metric_frame_stamps
+    clock[0] = 100.2
+    fresh = SimpleNamespace(sequence=2, received_monotonic=100.2, received_ns=frame.received_ns+200000000)
+    node.apply_detection(fresh, scene(), ([candidate()], None, [], {}))
+    assert node.position.valid and len(positions) == 2
+    assert node.position.range_m == pytest.approx(original.range_m*2/3)
+    assert node.position.optical_xyz_m == pytest.approx(np.asarray(original.optical_xyz_m)*2/3)
+
+
+def test_diameter_change_recomputes_photo_and_frozen_rough_path_only_on_new_frame(calibrated_app, monkeypatch):
+    node = calibrated_app[0]
+    clock, state, details, visual, frame = rough_preview_app(node, monkeypatch)
+    node.args.photo_test = True
+    state['zoom'] = 5.5
+    details.update(phase='locked', zoom=5.5, lock_requested=True)
+    node.emit_visual_target(visual, frame.received_ns)
+    node.update_rough_preview(frame, visual)
+    node.process_rough_preview()
+    old_photo, old_rough = node.photo_range, node.rough_preview
+    assert old_photo and old_rough['frozen']
+    result = ([], visual, [], dict(node._detector_status))
+    clock[0] += .05
+    diameter_command(node, .2)
+    node.apply_detection(frame, scene(), result)
+    assert node.photo_range is None and node.rough_preview is None
+    clock[0] += .05
+    state['monotonic'] = clock[0]
+    fresh = SimpleNamespace(sequence=2, received_monotonic=clock[0], received_ns=frame.received_ns+100000000)
+    node.apply_detection(fresh, scene(), result)
+    node.process_rough_preview()
+    assert node.photo_range['range_m'] == pytest.approx(old_photo['range_m']*2/3)
+    assert node.rough_preview['range_m'] == pytest.approx(old_rough['range_m']*2/3)
+    assert node.rough_preview['frozen']
+    assert node.rough_preview['raw_target_world'] == pytest.approx(np.asarray(old_rough['raw_target_world'])*2/3)
+    assert node.rough_preview['target_world'] == [round(v) for v in node.rough_preview['raw_target_world']]
+
+
+def test_usb_status_reports_current_diameter_and_profile_editability(calibrated_app):
+    node = calibrated_app[0]
+    packets = []
+    node.status_pub = SimpleNamespace(publish=lambda message: packets.append(json.loads(message.data)))
+    node.report('live')
+    assert packets[-1]['balloon_diameter_m'] == .3 and packets[-1]['diameter_editable'] is True
+    node.args.loaded_field_profile = SimpleNamespace(locator_parameters={})
+    node.last_status_time = 0.
+    node.report('live')
+    assert packets[-1]['diameter_editable'] is False
 
 
 def test_zoom_failure_keeps_fresh_visual_detection_available(calibrated_app):

@@ -7,6 +7,7 @@ range, not the distance to that phone. Nothing here creates a command draft.
 """
 import math
 from numbers import Real
+from pathlib import Path
 
 import numpy as np
 
@@ -24,13 +25,52 @@ def _numbers(values, length):
         return None
 
 
-def estimate_rough_path(bbox, image_size, diameter_m, hfov_deg, zoom, attitude, *,
-                       home_world=(3., 0., -1.)):
-    """Return a JSON-safe sketch, independent of calibrated mission readiness.
+def load_rough_zoom_reference(path, *, device, image_size):
+    """Read a source-bound display reference once; this is not lens calibration."""
+    from .station_prepare import parse_json
+    data = parse_json(Path(path).expanduser().read_text(encoding='utf-8'))
+    if (not isinstance(data, dict) or type(data.get('schema_version')) is not int
+            or data['schema_version'] != 1 or data.get('basis') != 'single_distance_reference'):
+        raise ValueError('invalid_rough_zoom_reference_schema')
+    size = data.get('image_size')
+    if (not isinstance(size, list) or len(size) != 2
+            or any(type(v) is not int or v <= 0 for v in size)
+            or tuple(size) != tuple(image_size)):
+        raise ValueError('rough_zoom_reference_resolution_mismatch')
+    if not isinstance(data.get('device'), str) or not data['device'] or data['device'] != device:
+        raise ValueError('rough_zoom_reference_device_mismatch')
+    reference = _numbers((data.get('reference_distance_m'), data.get('reference_diameter_m')), 2)
+    if reference is None or min(reference) <= 0.:
+        raise ValueError('invalid_rough_zoom_reference_dimensions')
+    entries = data.get('focal_px_by_zoom')
+    if not isinstance(entries, dict) or not entries:
+        raise ValueError('invalid_rough_zoom_reference_entries')
+    focals = {}
+    for key, value in entries.items():
+        try:
+            zoom = float(key)
+        except (ValueError, TypeError, OverflowError) as error:
+            raise ValueError('invalid_rough_zoom_reference_zoom') from error
+        focal = _numbers((value,), 1)
+        if (not math.isfinite(zoom) or not 1. <= zoom <= 6.
+                or focal is None or focal[0] <= 0.
+                or any(abs(zoom-other) <= .02 for other in focals)):
+            raise ValueError('invalid_or_overlapping_rough_zoom_reference_entry')
+        focals[zoom] = focal[0]
+    return dict(schema_version=1, image_size=size, device=device,
+        reference_distance_m=reference[0], reference_diameter_m=reference[1],
+        focal_px_by_zoom=focals, basis='single_distance_reference')
+
+
+def estimate_rough_target(bbox, image_size, diameter_m, hfov_deg, zoom, attitude, *,
+                         home_world=(3., 0., -1.), effective_focal_px=None):
+    """Project one observation without building or sampling a flight path.
 
     ``bbox`` must be the current observed (x,y,width,height), before mirroring,
     not a predicted/smoothed box. The caller owns freshness and frame/attitude
     synchronization. ``attitude`` is the corrected SIYI yaw/pitch/roll in deg.
+    An optional single-distance focal reference changes both range and ray;
+    it does not remove the assumed uncertainty or authorize calibrated output.
     """
     result = dict(state='rough_preview', basis='assumed_intrinsics_and_gimbal',
         frame='camera_base_z_up', calibration_valid=False, command=None,
@@ -50,6 +90,14 @@ def estimate_rough_path(bbox, image_size, diameter_m, hfov_deg, zoom, attitude, 
         return result
     diameter, hfov, zoom = optics
     effective_hfov = math.degrees(2.*math.atan(math.tan(math.radians(hfov)/2.) / zoom))
+    focal = size[0] / (2.*math.tan(math.radians(effective_hfov)/2.))
+    referenced = effective_focal_px is not None
+    if referenced:
+        supplied = _numbers((effective_focal_px,), 1)
+        if supplied is None or supplied[0] <= 0.:
+            return result
+        focal = supplied[0]
+        effective_hfov = math.degrees(2.*math.atan(size[0]/(2.*focal)))
     observed = estimate_photo_range(box, size, diameter, effective_hfov)
     if observed is None:
         return result
@@ -59,7 +107,6 @@ def estimate_rough_path(bbox, image_size, diameter_m, hfov_deg, zoom, attitude, 
         return result
     x, y, width, height = box
     image_width, image_height = size
-    focal = image_width / (2.*math.tan(math.radians(effective_hfov)/2.))
     try:
         ray = pixel_ray_ned(x+width/2., y+height/2.,
             (image_width-1.)/2., (image_height-1.)/2., focal, *angles,
@@ -80,9 +127,13 @@ def estimate_rough_path(bbox, image_size, diameter_m, hfov_deg, zoom, attitude, 
     result.update(target_world=target.tolist(), home_world=list(home), range_m=distance,
         bbox_diameter_px=width,
         assumptions=dict(diameter_m=diameter, hfov_deg=hfov,
-            effective_hfov_deg=effective_hfov, zoom=zoom, square_pixels=True,
+            effective_hfov_deg=effective_hfov, effective_focal_px=focal,
+            zoom=zoom, square_pixels=True,
             principal_point='image_center', lens_distortion='unmodeled',
-            zoom_focal_relation='assumed_linear', attitude_rotation_order='zxy',
+            zoom_focal_relation=('per_zoom_single_distance_reference' if referenced else 'assumed_linear'),
+            zoom_reference_applied=referenced,
+            range_reference_basis=('single_distance_reference' if referenced else 'nominal_fov'),
+            range_reference_distance_m=None, attitude_rotation_order='zxy',
             camera_mount_axes='assumed_not_surveyed', home_source='user_approximation',
             size_measurement='current_observed_box_width',
             range_interpretation='real_balloon_equivalent_not_phone_distance',
@@ -91,8 +142,26 @@ def estimate_rough_path(bbox, image_size, diameter_m, hfov_deg, zoom, attitude, 
             focal_rel_sigma=.10, box_width_sigma_px=2., angle_sigma_deg=2.,
             common_covariance_m2=common.tolist(), frame_covariance_m2=frame.tolist(),
             covariance_m2=covariance.tolist()))
+    result['reason'] = 'rough_target_estimated'
+    return result
+
+
+def build_rough_path(estimate, *, integer_target=False):
+    """Build a display path only when its accepted target needs replacing."""
+    result = dict(estimate, assumptions=dict(estimate['assumptions']))
+    if result['target_world'] is None:
+        return result
+    target = np.asarray(result['target_world'], dtype=float)
+    home = np.asarray(result['home_world'], dtype=float)
+    covariance = np.asarray(result['uncertainty']['covariance_m2'], dtype=float)
+    raw_rise = float(target[2]-home[2])
+    if integer_target:
+        result['raw_target_world'] = target.tolist()
+        result['target_world'] = [round(float(value)) for value in target]
+        target = np.asarray(result['target_world'], dtype=float)
+        result['assumptions']['preview_goal_step_m'] = 1.
     rise = float(target[2]-home[2])
-    if rise <= .4:
+    if raw_rise <= .4 or rise <= .4:
         result['reason'] = 'target_too_low_for_preview_ascent'
         return result
     height = min(3., .5*rise)
@@ -111,3 +180,10 @@ def estimate_rough_path(bbox, image_size, diameter_m, hfov_deg, zoom, attitude, 
     except (ImportError, TypeError, ValueError, OverflowError, FloatingPointError):
         result['reason'] = 'rough_preview_planner_rejected'
     return result
+
+
+def estimate_rough_path(bbox, image_size, diameter_m, hfov_deg, zoom, attitude, *,
+                       home_world=(3., 0., -1.)):
+    """Compatibility entry point; retain full-precision geometry by default."""
+    return build_rough_path(estimate_rough_target(bbox, image_size, diameter_m,
+        hfov_deg, zoom, attitude, home_world=home_world))

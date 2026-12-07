@@ -436,6 +436,7 @@ class UsbBalloonTracker(Node):
         self._command_sequence = -1
         self._zoom_generation = 0
         self._zoom_frame_cutoff = -math.inf
+        self._diameter_frame_cutoff = -math.inf
         self.mission = self._empty_mission()
         self.clear_rough_preview()
         self._metric_frame_stamps = deque(maxlen=16)
@@ -488,6 +489,8 @@ class UsbBalloonTracker(Node):
         self.capture.start()
         self.create_timer(.02, self.update_control)
         self.create_timer(1. / args.process_fps, self.process)
+        if args.rough_path_preview:
+            self.create_timer(.01, self.process_rough_preview)
 
     @staticmethod
     def _empty_mission():
@@ -508,10 +511,13 @@ class UsbBalloonTracker(Node):
                 return
             self._command_sequence = sequence
             action = request.get('action')
-            if action == 'prepare':
+            if action == 'set_diameter':
+                accepted, reason = self.set_balloon_diameter(request.get('diameter_m'))
+            elif action == 'prepare':
                 accepted = self.control.details().get('lock_requested', False)
                 if accepted:
                     self.prepare_mission()
+                reason = self.mission['reason']
             else:
                 accepted = self.control.request(action)
                 if accepted and action in ('patrol', 'unlock', 'stop', 'lock'):
@@ -521,11 +527,33 @@ class UsbBalloonTracker(Node):
                     self.continuity.reset()
                     self.clear_visual_tracking(self.get_clock().now().nanoseconds,
                                                preserve_ambiguity=False)
+                reason = self.control.reason
             self.usb_command_ack = dict(sequence=sequence, accepted=bool(accepted),
-                reason=(self.mission['reason'] if action == 'prepare' else self.control.reason))
+                                        reason=reason)
             self.last_status_time = 0.
         except (ValueError, TypeError, KeyError):
             return
+
+    def set_balloon_diameter(self, value):
+        """Change measurement scale without disturbing visual identity or aiming."""
+        if getattr(self.args, 'loaded_field_profile', None) is not None or self.mission_context is not None:
+            return False, '교정 프로필·실측 경로 설정의 풍선 지름은 해당 설정에서 변경하세요'
+        if type(value) not in (int, float) or not .01 <= value <= 5. or not math.isfinite(value):
+            return False, '풍선 지름은 1~500 cm의 유한한 숫자여야 합니다'
+        if value == self.args.balloon_diameter_m:
+            return True, '풍선 지름 유지'
+        self.args.balloon_diameter_m = float(value)
+        # Pending inference carries pixels, not metres. Keep it for tracking,
+        # but only frames captured after this change may restore geometry.
+        self._diameter_frame_cutoff = time.monotonic()
+        self.photo_range = None
+        self.position = CameraPosition(False, 'diameter_changed_waiting_for_fresh_frame')
+        self.clear_rough_preview()
+        self.mission = self._empty_mission()
+        self.mission['reason'] = '풍선 지름 변경 · 새 관측으로 경로 재계산 대기'
+        self._mission_observation = None
+        self._metric_frame_stamps.clear()
+        return True, '풍선 지름 적용 · 새 관측으로 거리·경로 재계산'
 
     def prepare_mission(self):
         # The existing calibrated locator owns NED estimation. Never reinterpret
@@ -663,11 +691,11 @@ class UsbBalloonTracker(Node):
         self.yolo_proposals_pub.publish(yolo_proposal_message(
             self.last_yolo_proposals, stamp_ns, self.frame_id))
 
-    def emit_visual_target(self, target, stamp_ns):
+    def emit_visual_target(self, target, stamp_ns, *, range_allowed=True):
         self.last_visual_target = target
         self.photo_range = None
         observed = self._detector_status.get('visual_observed_bbox')
-        if (self.args.photo_test and target is not None and target.source == 'detected'
+        if (range_allowed and self.args.photo_test and target is not None and target.source == 'detected'
                 and observed is not None and self._detector_status.get('visual_observation_age_sec') == 0.
                 and (not self.args.gimbal_serial or self.control.details().get('zoom_confirmed'))):
             zoom = self.control.details().get('zoom') if self.args.gimbal_serial else 1.
@@ -681,20 +709,27 @@ class UsbBalloonTracker(Node):
 
     def clear_rough_preview(self):
         self.rough_preview = None
+        self._rough_observation = None
         self._rough_computed_at = -math.inf
+        self._rough_plan_attempted_at = -math.inf
         self._rough_observed_at = None
         self._rough_lock_computed = False
+        self._rough_pending = None
+        self._rough_frame_at = -math.inf
 
     def update_rough_preview(self, frame, visual):
-        """Independent display geometry: never updates the mission or locator."""
-        if not self.args.rough_path_preview:
+        """Queue one fresh projection; never update the mission or locator."""
+        if not self.args.rough_path_preview or frame.received_monotonic <= self._diameter_frame_cutoff:
             return
+        if frame.received_monotonic <= self._rough_frame_at:
+            return  # The same camera exposure is not a new coordinate observation.
         now = time.monotonic()
         control = self.control.details()
         if self.rough_preview and self.rough_preview.get('frozen') and not control.get('lock_requested'):
             self.clear_rough_preview()
         state = self.control.driver.snapshot() if self.args.gimbal_serial else {}
         pose_stamp = state.get('monotonic')
+        self._rough_pending = None
         self._rough_observed_at = None
         values = (pose_stamp, frame.received_monotonic, state.get('zoom'), control.get('zoom'),
                   state.get('yaw'), state.get('pitch'), state.get('roll'))
@@ -711,31 +746,106 @@ class UsbBalloonTracker(Node):
                 or self._detector_status.get('tracking_ambiguous')
                 or self._detector_status.get('visual_observation_age_sec') != 0.
                 or self._detector_status.get('visual_observed_bbox') is None):
+            self._rough_observation = None
             return
-        hfov = math.degrees(2*math.atan(math.tan(math.radians(self.args.rough_hfov_deg)/2)/state['zoom']))
-        if estimate_photo_range(self._detector_status['visual_observed_bbox'],
-                (self.args.width, self.args.height), self.args.balloon_diameter_m, hfov) is None:
-            return  # A clipped/malformed current box cannot refresh a frozen preview.
-        self._rough_observed_at = frame.received_monotonic
-        if self.rough_preview and self.rough_preview.get('frozen'):
-            return
-        locked = (control.get('lock_requested') and control.get('phase') == 'locked'
-                  and math.isclose(state['zoom'], 5.5, abs_tol=.11))
-        if 0 <= now-self._rough_computed_at < 1. and not (locked and not self._rough_lock_computed):
-            return  # Periodic previews stay at 1 Hz, independent of detector FPS.
-        # Freeze the first fresh locked sample, not the next periodic preview.
-        # A rejected lock sample gets only this one immediate attempt.
-        self._rough_lock_computed |= bool(locked)
-        from .rough_path import estimate_rough_path
-        result = estimate_rough_path(self._detector_status['visual_observed_bbox'],
+        from .rough_path import estimate_rough_target
+        reference = self.args.loaded_rough_zoom_reference
+        reference_zoom, focal = None, None
+        requested = control.get('zoom_requested')
+        if reference and type(requested) in (int, float) and math.isfinite(requested):
+            from .siyi_serial_gimbal import ZOOM_READBACK_TOLERANCE
+            state_requested = state.get('zoom_requested')
+            if (type(state_requested) in (int, float)
+                    and math.isclose(requested, state_requested, rel_tol=0., abs_tol=.01)
+                    and abs(state['zoom']-requested) <= ZOOM_READBACK_TOLERANCE):
+                reference_zoom, focal = next(((zoom, value)
+                    for zoom, value in reference['focal_px_by_zoom'].items()
+                    if math.isclose(zoom, requested, rel_tol=0., abs_tol=.01)), (None, None))
+        result = estimate_rough_target(self._detector_status['visual_observed_bbox'],
             (self.args.width, self.args.height), self.args.balloon_diameter_m,
-            self.args.rough_hfov_deg, state['zoom'], state, home_world=self.args.rough_home)
-        result.update(stamp=frame.received_ns*1e-9, source_sequence=frame.sequence,
-            frozen=bool(result['geometry_ready'] and locked))
+            self.args.rough_hfov_deg, state['zoom'], state, home_world=self.args.rough_home,
+            effective_focal_px=focal)
+        if result['target_world'] is None:
+            self._rough_observation = None
+            return
+        self._rough_observed_at = frame.received_monotonic
+        self._rough_frame_at = frame.received_monotonic
+        result.update(stamp=frame.received_ns*1e-9, source_sequence=frame.sequence)
         result['assumptions'].update(attitude_time_basis='host_receive_near_frame',
-            attitude_frame_gap_sec=abs(pose_stamp-frame.received_monotonic))
-        self.rough_preview = result
-        self._rough_computed_at = now
+            attitude_frame_gap_sec=abs(pose_stamp-frame.received_monotonic),
+            target_update_deadband_m=5., target_check_hz=100., path_max_hz=1.,
+            reference_zoom=reference_zoom)
+        if focal is not None:
+            result['assumptions'].update(range_reference_distance_m=reference['reference_distance_m'],
+                range_reference_diameter_m=reference['reference_diameter_m'])
+        self._rough_pending = (result, frame.received_monotonic, pose_stamp,
+                               control.get('zoom_generation', 0))
+
+    def process_rough_preview(self):
+        """100 Hz lightweight consumer; only new accepted targets build a path."""
+        if self._rough_pending is None:
+            return
+        estimate, frame_at, pose_at, generation = self._rough_pending
+        now = time.monotonic()
+        control = self.control.details()
+        if (not 0 <= now-frame_at <= .5 or not 0 <= now-pose_at <= .5
+                or frame_at <= max(self._diameter_frame_cutoff, self._zoom_frame_cutoff)
+                or generation != control.get('zoom_generation', 0)
+                or not control.get('zoom_confirmed')
+                or type(control.get('zoom')) not in (int, float)
+                or not math.isclose(control['zoom'], estimate['assumptions']['zoom'], abs_tol=.01)
+                or control.get('phase') not in ('centering', 'tracking', 'reacquiring', 'locked')
+                or estimate['assumptions']['diameter_m'] != self.args.balloon_diameter_m):
+            self._rough_pending = None
+            self._rough_observation = None
+            return
+        # Preserve the current observation separately from the held path anchor.
+        # CapturedFrame.received_ns is host time.time_ns(), not sensor exposure.
+        if self._rough_observation is None or self._rough_observation[1] != frame_at:
+            observation = dict(frame=estimate['frame'], target_world=list(estimate['target_world']),
+                range_m=estimate['range_m'], stamp=estimate['stamp'],
+                source_sequence=estimate['source_sequence'], timestamp_basis='host_receive_unix',
+                display_only=True)
+            self._rough_observation = (observation, frame_at, pose_at, generation,
+                                      estimate['assumptions']['zoom'], self.usb_session_id)
+        locked = (control.get('lock_requested') and control.get('phase') == 'locked'
+                  and math.isclose(control['zoom'], 5.5, abs_tol=.11))
+        first_lock = locked and not self._rough_lock_computed
+        accepted = self.rough_preview
+        if (accepted and accepted.get('geometry_ready') and not first_lock
+                and math.dist(estimate['target_world'], accepted['raw_target_world']) <= 5.):
+            self._rough_pending = None
+            return  # Do not move the reference on small steps: cumulative drift matters.
+        if 0 <= now-self._rough_plan_attempted_at < 1. and not first_lock:
+            return  # Keep only the latest still-fresh candidate until the 1 Hz limit.
+        self._rough_pending = None
+        self._rough_lock_computed |= bool(locked)
+        self._rough_plan_attempted_at = now
+        from .rough_path import build_rough_path
+        result = build_rough_path(estimate, integer_target=True)
+        result['frozen'] = bool(result['geometry_ready'] and locked)
+        if result['geometry_ready'] or not (accepted and accepted.get('geometry_ready')):
+            self.rough_preview = result
+            self._rough_computed_at = now
+
+    def rough_observation_status(self):
+        if self._rough_observation is None:
+            return None
+        observation, frame_at, pose_at, generation, zoom, session = self._rough_observation
+        now, control = time.monotonic(), self.control.details()
+        if (not 0 <= now-frame_at <= .5 or not 0 <= now-pose_at <= .5
+                or frame_at <= max(self._diameter_frame_cutoff, self._zoom_frame_cutoff)
+                or session != self.usb_session_id or generation != control.get('zoom_generation', 0)
+                or not control.get('zoom_confirmed')
+                or type(control.get('zoom')) not in (int, float)
+                or not math.isclose(control['zoom'], zoom, abs_tol=.01)
+                or control.get('phase') not in ('centering', 'tracking', 'reacquiring', 'locked')):
+            self._rough_observation = None
+            return None
+        # UI receipt delay must expire the older of the frame and pose, rather
+        # than extending an older pose's lifetime to the newer frame's age.
+        return dict(observation, target_world=list(observation['target_world']),
+                    age_sec=max(now-frame_at, now-pose_at))
 
     def rough_preview_status(self):
         if self.rough_preview is None:
@@ -748,6 +858,8 @@ class UsbBalloonTracker(Node):
                     fresh=fresh, stale=not fresh)
 
     def clear_visual_tracking(self, stamp_ns, *, preserve_ambiguity=True):
+        self._rough_observation = None
+        self._rough_pending = None
         if self._pending_detection is not None:
             self._discard_detection = True
             self._discard_preserve_ambiguity &= preserve_ambiguity
@@ -843,6 +955,8 @@ class UsbBalloonTracker(Node):
         data = dict(video=video, capture=self.capture.status, device=self.args.device,
                     width=self.args.width, height=self.args.height, frames=self.frames,
                     target_mode=self.args.target, detector_backend=self.detector.backend, candidates=candidates,
+                    balloon_diameter_m=self.args.balloon_diameter_m,
+                    diameter_editable=profile is None and self.mission_context is None,
                     yolo_proposals=len(self.last_yolo_proposals),
                     yolo_confidence_max=max((p.confidence for p in self.last_yolo_proposals), default=None),
                     target_confirmed=target is not None and target.source == 'detected',
@@ -852,6 +966,7 @@ class UsbBalloonTracker(Node):
                     gimbal_control=self.control.details(), usb_session_id=self.usb_session_id,
                     usb_command_ack=self.usb_command_ack, mission=self.mission,
                     rough_preview=self.rough_preview_status(),
+                    rough_observation=self.rough_observation_status() if video == 'live' else None,
                     field_profile_revision=(self.mission_context or {}).get('field_profile_revision'),
                     field_calibration_valid=(profile is not None and
                         profile.locator_parameters.get('calibration_valid') is True),
@@ -952,7 +1067,7 @@ class UsbBalloonTracker(Node):
         status['visual_control_continuity'] = bool(
             previous is not None and visual_tracker is getattr(self.detector, 'visual_tracker', None)
             and visual_tracker.confirmed and visual is not None
-            and 0 < received-previous[1] <= .3
+            and 0 < received-previous[1] <= .5
             and motion.get('enabled') and motion.get('valid')
             and not status['tracking_ambiguous'] and not status['visual_reacquired']
             and (visual.source == 'detected' and visual_tracker.count > previous[0]
@@ -1120,12 +1235,19 @@ class UsbBalloonTracker(Node):
                 or status.get('tracking_ambiguous') or status.get('visual_reacquired')
                 or not motion.get('enabled') or not motion.get('valid')
                 or previous is None or frame.sequence <= previous.sequence
-                or not 0 < frame.received_monotonic-previous.received_monotonic <= .3):
+                or not 0 < frame.received_monotonic-previous.received_monotonic <= .5):
             return False
         if visual.source == 'predicted':
             return (not observations and not aiming.detections
-                    and 0 <= visual.age_sec <= .3)
+                    and 0 <= visual.age_sec <= .8)
         observed_box = status.get('visual_observed_bbox')
+        if (visual.source == 'detected' and visual.age_sec == 0.
+                and status.get('visual_observation_age_sec') == 0.
+                and observed_box is not None and not observations and not aiming.detections
+                and math.isfinite(visual.confidence) and 0 < visual.confidence < self.args.yolo_confidence):
+            # An associated weak observation only retains the existing intent;
+            # the empty command cannot refresh confirmation, position or motion.
+            return True
         return (visual.source == 'detected' and visual.age_sec == 0.
                 and status.get('visual_observation_age_sec') == 0.
                 and len(observations) == len(aiming.detections) == 1
@@ -1154,11 +1276,12 @@ class UsbBalloonTracker(Node):
             target = None
         # Processing delay must not refresh an old target into a current command.
         processing_stale = not 0 <= time.monotonic() - frame.received_monotonic <= .5
+        diameter_current = frame.received_monotonic > self._diameter_frame_cutoff
         if processing_stale:
             self.continuity.reset()
             target = None
         if not processing_stale:
-            self.emit_visual_target(visual,frame.received_ns)
+            self.emit_visual_target(visual,frame.received_ns, range_allowed=diameter_current)
         else:
             self.clear_visual_tracking(frame.received_ns)
         self.emit_yolo_proposals(proposals if not processing_stale else [],
@@ -1194,6 +1317,8 @@ class UsbBalloonTracker(Node):
             image_size=(self.args.width,self.args.height))
         if processing_stale:
             self.position = CameraPosition(False,'processing_stale')
+        elif not diameter_current:
+            self.position = CameraPosition(False,'diameter_changed_waiting_for_fresh_frame')
         elif ambiguous:
             self.position = CameraPosition(False,'tracking_ambiguous')
         elif self.args.photo_test:
@@ -1294,6 +1419,10 @@ def arguments(argv=None):
                         help='명목 광학·짐벌 자세로 표시용 근사 경로 계산; 좌표 송신·비행 승인과 별개')
     parser.add_argument('--rough-hfov-deg', type=float, default=81.,
                         help='근사 경로의 1배 수평 화각 가정; 실측 교정값 아님')
+    parser.add_argument('--rough-zoom-reference',
+                        help='표시용 단일 거리·줌별 참조 JSON; 렌즈 교정·비행 승인과 별개')
+    parser.add_argument('--no-rough-zoom-reference', dest='rough_zoom_reference',
+                        action='store_const', const=None, help='기본 줌 참조를 끄고 명목 화각 사용')
     parser.add_argument('--rough-home', nargs=3, type=float, default=[3., 0., -1.],
                         metavar=('X', 'Y', 'Z'), help='카메라 기준 근사 출발점 XYZ(m), FC/GPS 좌표 아님')
     parser.add_argument('--freeze-sec',type=float,default=2.)
@@ -1321,6 +1450,8 @@ def arguments(argv=None):
     parser.add_argument('--pitch-sign',type=float,choices=(-1.,1.),default=-1.)
     parser.add_argument('--viewer',choices=('dashboard','opencv','rqt'),default='dashboard',
                         help='기본 시뮬 공통 대시보드 / 선택적 OpenCV·RQT 표시')
+    parser.add_argument('--status-transport', choices=('telemetry', 'ssh'), default='telemetry',
+                        help='대시보드 FC 상태 수신 경로(기본 텔레메트리, SSH는 중계 실행 관리)')
     parser.add_argument('--mirror-view',action=argparse.BooleanOptionalAction,default=None,
                         help='표시창 좌우반전(기본 켬, RQT 제외). ROS 영상·검출·좌표·짐벌 제어는 원본 유지')
     parser.add_argument('--no-view',action='store_true',help='영상 표시 창 없이 실행')
@@ -1328,6 +1459,17 @@ def arguments(argv=None):
     tokens = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(tokens)
     args.loaded_field_profile = None
+    args.loaded_rough_zoom_reference = None
+    if args.rough_zoom_reference:
+        if (not args.rough_path_preview or args.field_profile or args.mission_context
+                or args.calibration_file or args.photo_test):
+            parser.error('--rough-zoom-reference는 교정·임무·사진 시험과 분리된 근사 경로 전용입니다.')
+        from .rough_path import load_rough_zoom_reference
+        try:
+            args.loaded_rough_zoom_reference = load_rough_zoom_reference(args.rough_zoom_reference,
+                device=args.device, image_size=(args.width, args.height))
+        except (OSError, ValueError, TypeError) as error:
+            parser.error(str(error))
     if args.check and not args.field_profile:
         parser.error('--check에는 --field-profile이 필요합니다. 미측정 값은 자동으로 채우지 않습니다.')
     if args.field_profile:
@@ -1405,7 +1547,8 @@ def arguments(argv=None):
 def viewer_command(args):
     if args.viewer == 'dashboard':
         command = [sys.executable, '-m', 'balloon_locator.hardware_ui', '--mode', 'usb',
-                   '--mirror-view' if args.mirror_view else '--no-mirror-view']
+                   '--mirror-view' if args.mirror_view else '--no-mirror-view',
+                   '--status-transport', args.status_transport]
         if getattr(args, 'execution_config', None):
             command += ['--execution-config', args.execution_config]
         return command

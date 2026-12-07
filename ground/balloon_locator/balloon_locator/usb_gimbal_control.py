@@ -428,15 +428,16 @@ class GimbalControl:
         return (self._workflow_enabled and not self.lock_requested
                 and not self._lock_lost and state['ready']
                 and (self._observation_fresh() and self.tracker.locked
-                     or self._confirmation_remembered())
+                     or self._confirmation_remembered()
+                     and self._confirmation_memory['confirmed'])
                 and self._zoom_seen == 3. and self._zoom_matches(state, 3.))
 
     def _confirmation_remembered(self):
         memory = self._confirmation_memory
         return (memory is not None and self._zoom_seen == self._zoom_target == 3.
                 and not self._zoom_sent and self._video_fresh()
-                and 0 <= time.monotonic()-memory['stamp'] <= .3
-                and 0 <= self._video_at-memory['stamp'] <= .3)
+                and 0 <= time.monotonic()-memory['stamp'] <= .8
+                and 0 <= self._video_at-memory['stamp'] <= .8)
 
     @staticmethod
     def _zoom_matches(state, target):
@@ -592,7 +593,8 @@ class GimbalControl:
         lost_at = max(t for t in (self._last_seen, self._after_zoom_at, -math.inf) if t is not None)
         # Zoom confirmation intentionally clears old detections. Give the new
         # view its normal freshness window before declaring observation loss.
-        if not self._zoom_sent and not self._observation_fresh() and now-lost_at > .5:
+        if (not self._zoom_sent and not self._observation_fresh()
+                and not self._confirmation_remembered() and now-lost_at > .5):
             self._cancel_pending_lock(observation_loss=True)
         if not self._video_fresh():
             self._clear_confirmation()
@@ -662,7 +664,7 @@ class GimbalControl:
             self._stop()
 
     def submit(self, detections, *, continuity_ok=False):
-        """Empty frames stop motion; trusted identity may retain 3x intent for .3s."""
+        """Empty frames stop motion; trusted identity may retain 3x intent for .8s."""
         if self.tracker is not None and not self._closed:
             if self._serial:
                 self._sync_serial_session(self.driver.snapshot())
@@ -689,8 +691,11 @@ class GimbalControl:
                     if memory is not None:
                         # Only this new accepted observation resumes confirmation;
                         # the retained identity never supplies pixels or motion.
-                        self.tracker.det_streak = max(self.tracker.det_streak, memory['count'])
-                        self.tracker.locked = True
+                        samples = [stamp for stamp in memory['samples']
+                                   if 0 <= self._video_at-stamp <= .8]
+                        confirm = self.tracker.get_parameter('lock_confirm_frames').value
+                        self.tracker.det_streak = max(self.tracker.det_streak, len(samples)+1)
+                        self.tracker.locked = memory['confirmed'] or self.tracker.det_streak >= confirm
                         self._centered_count = memory['centered_count']
                         self._pitch_moving = memory['pitch_moving']
                     self._observation_at = self._video_at
@@ -714,9 +719,12 @@ class GimbalControl:
                     centered = (abs(x-p('image_width').value/2) < .03*p('image_width').value/2
                                 and not self._pitch_moving and self._pitch_error <= .06)
                     self._centered_count = self._centered_count+1 if centered else 0
-                    if continuity_ok is True and self._zoom_seen == 3. and self.tracker.locked:
+                    if continuity_ok is True and self._zoom_seen == 3.:
+                        samples = ([] if memory is None else
+                                   [stamp for stamp in memory['samples'] if 0 <= self._video_at-stamp <= .8])
                         self._confirmation_memory = dict(stamp=self._video_at,
-                            count=self.tracker.det_streak, centered_count=self._centered_count,
+                            samples=samples+[self._video_at], confirmed=self.tracker.locked,
+                            centered_count=self._centered_count,
                             pitch_moving=self._pitch_moving)
                 else:
                     self._observation_at = None

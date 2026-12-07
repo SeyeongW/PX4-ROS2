@@ -37,15 +37,16 @@ def test_field_station_starts_video_and_ui_with_gimbal_paused(tmp_path, through_
         entry = tmp_path / 'balloon-station'
         entry.symlink_to(launcher)
     device = '/offline/gimbal with spaces'
-    result = subprocess.run(['bash', str(entry), '--width', '1280', '--height', '720'],
-        env=dict(os.environ, BALLOON_GIMBAL_DEVICE=device),
+    result = subprocess.run(['bash', str(entry), '--width', '1280', '--height', '720',
+                             '--balloon-diameter-m', '0.45'],
+        env=dict(os.environ, BALLOON_GIMBAL_DEVICE=device, BALLOON_ROUGH_ZOOM_REFERENCE=''),
         text=True, capture_output=True, timeout=5)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == [
         '--width', '1920', '--height', '1080', '--input-fps', '30', '--viewer', 'dashboard',
         '--gimbal-serial', device, '--gimbal-start-paused', '--max-rate', '23',
-        '--rough-path-preview', '--balloon-diameter-m', '0.30',
-        '--width', '1280', '--height', '720']
+        '--rough-path-preview', '--balloon-diameter-m', '0.20',
+        '--width', '1280', '--height', '720', '--balloon-diameter-m', '0.45']
 
 
 @pytest.mark.parametrize('selection', ['argument', 'equals', 'environment'])
@@ -73,6 +74,40 @@ def test_field_profile_owns_capture_size_without_launcher_override(tmp_path, sel
             args[args.index('--field-profile') + 1] == profile)
     assert '--gimbal-start-paused' in args
     assert '--rough-path-preview' not in args and '--balloon-diameter-m' not in args
+
+
+@pytest.mark.parametrize('selection', ['default', 'absent', 'disabled', 'explicit', 'profile'])
+def test_field_station_loads_only_local_preview_reference(tmp_path, selection):
+    tools = tmp_path / 'tools'
+    tools.mkdir()
+    launcher = tools / 'run_field_station.sh'
+    shutil.copyfile(LAUNCHER.with_name(launcher.name), launcher)
+    wrapper = tools / 'run_usb_balloon_yolo.sh'
+    wrapper.write_text(f'#!{sys.executable}\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n')
+    wrapper.chmod(0o700)
+    config = tmp_path / 'config with spaces'
+    reference = config / 'balloon-station/preview_range_reference.json'
+    reference.parent.mkdir(parents=True)
+    if selection != 'absent':
+        reference.write_text('{}')  # Parsing belongs to the tracker, not the shell.
+    options = {'disabled': ['--no-rough-zoom-reference'],
+               'explicit': ['--rough-zoom-reference', '/another/reference.json'],
+               'profile': ['--field-profile', '/field/profile.json']}.get(selection, [])
+    env = dict(os.environ, XDG_CONFIG_HOME=str(config))
+    env.pop('BALLOON_ROUGH_ZOOM_REFERENCE', None)
+    env.pop('BALLOON_FIELD_PROFILE', None)
+    result = subprocess.run(['bash', str(launcher), *options], env=env,
+                            text=True, capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    args = json.loads(result.stdout)
+    if selection == 'default':
+        assert args[args.index('--rough-zoom-reference')+1] == str(reference)
+    elif selection == 'explicit':
+        assert args.count('--rough-zoom-reference') == 1
+        assert args[args.index('--rough-zoom-reference')+1] == '/another/reference.json'
+    else:
+        assert '--rough-zoom-reference' not in args
+    assert '--gimbal-start-paused' in args
 
 
 def test_yolo_launcher_reports_missing_model_without_starting_capture(tmp_path):

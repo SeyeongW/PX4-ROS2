@@ -253,6 +253,11 @@ class DetectionPipeline:
                                            if complete and self._matches_color_candidate(proposal.bbox, candidate))
                 color_proposals = self._supported_proposals(image, ranges, color_proposals, color_mask)
                 color_confirmed = bool(color_proposals)
+                if color_confirmed and self.visual_tracker is not None and self.visual_tracker.confirmed:
+                    # A different strong red object must not suppress the low-
+                    # confidence search around our existing confirmed identity.
+                    color_confirmed = self.visual_tracker._associate(
+                        [proposal for proposal, complete in color_proposals if complete]) is not None
                 proposals = []
                 full_due = (self._color_input_stamp is None or self._last_color_full_stamp is None
                             or stamp-self._last_color_full_stamp >= .5)
@@ -301,6 +306,12 @@ class DetectionPipeline:
             if self.last_tracking_ambiguous:
                 self.last_visual_target = None
                 return []  # No identity: neither metric nor fresh aiming may select a competing object.
+            if tracker.confirmed:
+                # Diagnostics may list other objects, but measurement and aiming
+                # belong only to this frame's accepted, strong observation.
+                measured_proposals = [proposal for proposal in measured_proposals
+                    if self.last_visual_target is not None and self.last_visual_target.source == 'detected'
+                    and proposal.bbox == self.last_observed_bbox and proposal.class_id == tracker.class_id]
             if self.last_visual_target is not None and self.last_visual_target.source == 'detected':
                 x, y, w, h = self.last_observed_bbox
                 fx, fy, fw, fh = self.last_visual_target.bbox

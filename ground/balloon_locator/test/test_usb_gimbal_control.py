@@ -676,7 +676,7 @@ def test_empty_frames_cannot_extend_three_zoom_confirmation_memory(serial_sessio
     monkeypatch.setattr(control.time, 'monotonic', lambda: now[0])
     for _ in range(3):
         continuity_frame(gate, client, now)
-    for _ in range(2):
+    for _ in range(7):
         continuity_frame(gate, client, now, empty=True, dt=.1)
         assert gate.details()['can_lock']
     assert gate.request('lock')
@@ -685,6 +685,42 @@ def test_empty_frames_cannot_extend_three_zoom_confirmation_memory(serial_sessio
     assert client.rates[-1] == (0., 0.) and client.zooms == [3.]
     continuity_frame(gate, client, now)
     assert not gate.tracker.locked and not gate.details()['can_lock']
+
+
+def test_same_confirmed_target_accumulates_real_observations_across_misses(serial_session, monkeypatch):
+    gate, client = serial_session
+    centered_frames(gate)
+    confirm_zoom(gate, client)
+    now = [time.monotonic()]
+    monkeypatch.setattr(control.time, 'monotonic', lambda: now[0])
+    for index in range(3):
+        continuity_frame(gate, client, now, dt=.1)
+        assert gate.details()['can_lock'] is (index == 2)
+        last_seen = gate._last_seen
+        continuity_frame(gate, client, now, empty=True, dt=.1)
+        assert gate.details()['can_lock'] is (index == 2)
+        assert gate._last_seen == last_seen and gate.tracker.last_det is None
+        assert client.rates[-1] == (0., 0.) and client.zooms == [3.]
+    assert gate.request('lock')
+    for _ in range(5):
+        continuity_frame(gate, client, now, empty=True, dt=.1)
+        assert gate.lock_requested and gate.details()['can_lock'] is False
+        assert gate.tracker.last_det is None and client.zooms == [3.]
+        assert client.rates[-1] == (0., 0.)
+
+
+def test_sparse_real_observations_do_not_accumulate_outside_confirmation_window(serial_session, monkeypatch):
+    gate, client = serial_session
+    centered_frames(gate)
+    confirm_zoom(gate, client)
+    now = [time.monotonic()]
+    monkeypatch.setattr(control.time, 'monotonic', lambda: now[0])
+    for _ in range(5):
+        continuity_frame(gate, client, now, dt=.35)
+        assert not gate.details()['can_lock'] and not gate.tracker.locked
+        continuity_frame(gate, client, now, empty=True, dt=.1)
+    assert not gate.request('lock')
+    assert client.rates[-1] == (0., 0.) and client.zooms == [3.]
 
 
 def test_short_confirmation_memory_preserves_pitch_centering_hysteresis(serial_session, monkeypatch):

@@ -132,3 +132,157 @@ def test_invalid_input_never_produces_a_command_or_nonfinite_json(updates):
     assert result['command_ready'] is result['flight_ready'] is False
     assert result['reason']
     json.dumps(result, allow_nan=False)
+
+
+def test_lightweight_projection_does_not_call_planner_and_integer_preview_keeps_raw_geometry(monkeypatch):
+    from balloon_locator.rough_path import estimate_rough_target, build_rough_path
+    from jol_perception import static_flight_core
+    original = static_flight_core.build_static_plan
+    calls = []
+    monkeypatch.setattr(static_flight_core, 'build_static_plan',
+                        lambda *args, **kwargs: (calls.append(args), original(*args, **kwargs))[1])
+    projected = estimate_rough_target((549.5, 149.5, 100., 100.), (1000, 500),
+                                     .30, 90., 1., dict(yaw=0., pitch=0., roll=0.))
+    assert not calls and projected['path'] is None
+    result = build_rough_path(projected, integer_target=True)
+    assert len(calls) == 1
+    assert result['raw_target_world'] == pytest.approx([1.5, -.3, .15])
+    assert result['target_world'] == [2, 0, 0]
+    assert result['path']['samples'][-1]['position'] == pytest.approx([2, 0, 0])
+    assert any(any(v != round(v) for v in p['position']) for p in result['path']['samples'][1:-1])
+    assert projected['target_world'] == pytest.approx([1.5, -.3, .15])
+    assert result['uncertainty'] == projected['uncertainty']
+    assert not result['command_ready'] and result['command'] is None
+
+
+def test_integer_preview_rounding_cannot_raise_target_to_pass_ascent_gate():
+    from balloon_locator.rough_path import estimate_rough_target, build_rough_path
+    projected = estimate_rough_target((449.5, 199.5, 100., 100.), (1000, 500),
+                                     .30, 90., 1., dict(yaw=0., pitch=0., roll=0.),
+                                     home_world=(3., 0., -.2))
+    result = build_rough_path(projected, integer_target=True)
+    assert not result['geometry_ready'] and result['path'] is None
+    assert result['reason'] == 'target_too_low_for_preview_ascent'
+
+
+def test_integer_preview_rounding_too_low_for_ascent_fails_without_planner():
+    from balloon_locator.rough_path import estimate_rough_target, build_rough_path
+    projected = estimate_rough_target((449.5, 199.5, 100., 100.), (1000, 500),
+                                     .30, 90., 1., dict(yaw=0., pitch=-20., roll=0.))
+    assert projected['target_world'][2] - projected['home_world'][2] > .4
+    result = build_rough_path(projected, integer_target=True)
+    assert result['target_world'][2] == result['home_world'][2]
+    assert not result['geometry_ready'] and result['path'] is None
+    assert result['reason'] == 'target_too_low_for_preview_ascent'
+
+
+@pytest.mark.parametrize('zoom,width,dx,dy,focal,nominal_range', [
+    (3., 133.512329, 10.302, 2.954, 2102.7973879186175, 5.05131),
+    (5.5, 345.565613, 20.484, 7.817, 5442.602439920427, 3.57798),
+])
+def test_single_distance_focal_reference_fits_sample_not_lens_calibration(
+        zoom, width, dx, dy, focal, nominal_range):
+    from balloon_locator.rough_path import estimate_rough_target
+    box = (959.5+dx-width/2., 539.5+dy-width/2., width, width)
+    args = (box, (1920, 1080), .20, 81., zoom, dict(yaw=0., pitch=0., roll=0.))
+    nominal = estimate_rough_target(*args)
+    fitted = estimate_rough_target(*args, effective_focal_px=focal)
+    assert nominal['range_m'] == pytest.approx(nominal_range, abs=.00001)
+    assert fitted['range_m'] == pytest.approx(3.15, abs=.00001)
+    assert fitted['assumptions']['effective_focal_px'] == focal
+    assert fitted['assumptions']['zoom_reference_applied'] is True
+    assert fitted['assumptions']['zoom_focal_relation'] == 'per_zoom_single_distance_reference'
+    assert not fitted['calibration_valid'] and not fitted['flight_ready']
+    assert fitted['command'] is None and not fitted['command_ready']
+    # A fitted residual at the reference point is not independent uncertainty.
+    assert fitted['uncertainty']['basis'] == nominal['uncertainty']['basis'] == 'assumed_not_measured'
+    assert fitted['uncertainty']['focal_rel_sigma'] == nominal['uncertainty']['focal_rel_sigma'] == .1
+
+
+def test_reference_uses_same_focal_for_off_axis_range_and_ray():
+    from balloon_locator.rough_path import estimate_rough_target
+    # Independent forward projection of a .2m fronto-parallel disk at FLU (4,-.8,.4).
+    focal, depth, diameter = 1200., 4., .2
+    u, v = 959.5+focal*.8/depth, 539.5-focal*.4/depth
+    width = focal*diameter/depth
+    result = estimate_rough_target((u-width/2., v-width/2., width, width),
+        (1920, 1080), diameter, 81., 3., dict(yaw=0., pitch=0., roll=0.),
+        effective_focal_px=focal)
+    assert result['target_world'] == pytest.approx([4., -.8, .4])
+    assert result['range_m'] == pytest.approx(math.sqrt(16.+.64+.16))
+
+
+@pytest.mark.parametrize('focal', [True, '2100', 0., -1., float('nan'), float('inf')])
+def test_invalid_reference_focal_cannot_silently_fall_back(focal):
+    from balloon_locator.rough_path import estimate_rough_target
+    result = estimate_rough_target((449.5, 199.5, 100., 100.), (1000, 500),
+        .3, 90., 3., dict(yaw=0., pitch=0., roll=0.), effective_focal_px=focal)
+    assert result['target_world'] is None and result['path'] is None
+    assert result['command'] is None and not result['flight_ready']
+
+
+def reference_payload(**updates):
+    payload = dict(schema_version=1, image_size=[1920, 1080], device='/offline/video',
+        reference_distance_m=3.15, reference_diameter_m=.20,
+        focal_px_by_zoom={'3.0': 2102.7973879186175, '5.5': 5442.602439920427},
+        basis='single_distance_reference')
+    payload.update(updates)
+    return payload
+
+
+def test_reference_loader_binds_source_size_and_keeps_reference_diameter(tmp_path):
+    from balloon_locator import rough_path
+    path = tmp_path/'reference.json'
+    path.write_text(json.dumps(reference_payload()))
+    loaded = rough_path.load_rough_zoom_reference(path, device='/offline/video', image_size=(1920, 1080))
+    assert loaded['reference_distance_m'] == 3.15 and loaded['reference_diameter_m'] == .20
+    assert loaded['focal_px_by_zoom'] == {3.: 2102.7973879186175, 5.5: 5442.602439920427}
+    assert loaded['basis'] == 'single_distance_reference'
+
+
+@pytest.mark.parametrize('updates', [
+    dict(schema_version=2), dict(schema_version=True), dict(image_size=[1920., 1080.]),
+    dict(image_size=[True, 1080]), dict(device='/other/video'),
+    dict(reference_distance_m=0), dict(reference_distance_m=float('inf')),
+    dict(reference_diameter_m=-.2), dict(reference_diameter_m=True),
+    dict(basis='calibrated'), dict(focal_px_by_zoom={}),
+    dict(focal_px_by_zoom={'3.0': -1}), dict(focal_px_by_zoom={'3.0': True}),
+    dict(focal_px_by_zoom={'nan': 2100}), dict(focal_px_by_zoom={'6.1': 2100}),
+    dict(focal_px_by_zoom={'3.0': 2100, '3': 2100}),
+    dict(focal_px_by_zoom={'3.0': 2100, '3.01': 2100}),
+])
+def test_invalid_or_wrong_device_reference_is_rejected(tmp_path, updates):
+    from balloon_locator import rough_path
+    path = tmp_path/'reference.json'
+    path.write_text(json.dumps(reference_payload(**updates)))
+    with pytest.raises(ValueError):
+        rough_path.load_rough_zoom_reference(path, device='/offline/video', image_size=(1920, 1080))
+
+
+@pytest.mark.parametrize('contents', ['[]', '{}', 'not json'])
+def test_incomplete_reference_is_rejected(tmp_path, contents):
+    from balloon_locator import rough_path
+    path = tmp_path/'reference.json'
+    path.write_text(contents)
+    with pytest.raises(ValueError):
+        rough_path.load_rough_zoom_reference(path, device='/offline/video', image_size=(1920, 1080))
+
+
+def test_reference_resolution_mismatch_is_not_rescaled(tmp_path):
+    from balloon_locator import rough_path
+    path = tmp_path/'reference.json'
+    path.write_text(json.dumps(reference_payload()))
+    with pytest.raises(ValueError):
+        rough_path.load_rough_zoom_reference(path, device='/offline/video', image_size=(1280, 720))
+
+
+@pytest.mark.parametrize('duplicate', ['schema_version', '3.0'])
+def test_reference_rejects_duplicate_json_keys_before_last_value_wins(tmp_path, duplicate):
+    from balloon_locator import rough_path
+    contents = json.dumps(reference_payload())
+    marker = ('"schema_version": 1' if duplicate == 'schema_version'
+              else '"3.0": 2102.7973879186175')
+    path = tmp_path/'reference.json'
+    path.write_text(contents.replace(marker, marker+', '+marker))
+    with pytest.raises(ValueError, match='duplicate_json_key'):
+        rough_path.load_rough_zoom_reference(path, device='/offline/video', image_size=(1920, 1080))
