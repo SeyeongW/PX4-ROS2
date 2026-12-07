@@ -52,6 +52,60 @@ def test_real_values_and_rf_check_are_distinct(app):
     assert 'SSH' in detail and 'RF' in detail and '비행 승인' in detail
 
 
+def test_explicit_rf_io_failure_overrides_nonzero_old_byte_counter(app):
+    from balloon_locator.station_status_ui import status_values
+    p = dict(packet('telemetry'), remote_bridge_state='fail', radio_session_confirmed=False,
+             ssh_state='disabled', fc_port_state='fail')
+    values, _ = status_values(p, 10., now=10.1)
+    assert values['radio'] == 'RF 중계 실패'
+    assert '연결' not in values['fc'] and values['pi'] == 'RF 중계 응답 대기'
+
+
+def test_battery_display_identifies_report_and_preserves_raw_provenance(app):
+    p = packet('telemetry')
+    p['battery'].update(source_message='SYS_STATUS',
+                        raw_fields=dict(voltage_battery=16200, current_battery=140, battery_remaining=80))
+    p['sensor_health'] = dict(age_sec=.1, components=dict(
+        battery=dict(present=False, enabled=False, healthy=True)))
+    from balloon_locator.station_status_ui import status_values
+    values, detail = status_values(p,10.,now=10.2)
+    assert 'FC 보고' in values['battery'] and '잔량 추정 80%' in values['battery']
+    assert '센서 미확인' in values['battery']
+    assert 'SYS_STATUS' in detail and '16200' in detail and 'current_battery' in detail
+
+
+@pytest.mark.parametrize('age,healthy,label', [(.1,False,'센서 이상'), (6.,True,'센서 미확인')])
+def test_battery_numeric_report_does_not_override_sensor_fault_or_old_health(app, age, healthy, label):
+    from balloon_locator.station_status_ui import status_values
+    p = packet('telemetry')
+    p['sensor_health'] = dict(age_sec=age, components=dict(
+        battery=dict(present=True, enabled=True, healthy=healthy)))
+    values, _ = status_values(p, 10., now=10.2)
+    assert label in values['battery']
+    assert 'FC 보고' in values['battery'] and '16.2 V' in values['battery']
+
+
+def test_linear_display_does_not_replace_raw_angles_or_repeat_same_sample(app):
+    from balloon_locator.station_status_ui import AttitudeIndicator
+    indicator = AttitudeIndicator()
+    p = dict(attitude=dict(roll_deg=0., pitch_deg=0., age_sec=0., source_time_boot_ms=100))
+    indicator.update_observation(p,10.,True,now=10.)
+    p['attitude'].update(roll_deg=10.,source_time_boot_ms=400)
+    indicator.update_observation(p,10.3,True,now=10.3)
+    before = indicator.display_angles
+    assert indicator.angles == (10.,0.) and before[0] == 0.
+    # Same source sample in another JSON poll cannot train the filter twice.
+    indicator.update_observation(p,10.3,True,now=10.3)
+    assert indicator.display_angles == before
+    indicator.update_observation(None,None,False,now=12.)
+    held = indicator.display_angles
+    assert not indicator.live and indicator.display_state == 'held'
+    indicator.update_observation(None,None,False,now=13.)
+    assert indicator.display_angles == held and indicator.angles == (10.,0.)
+    indicator.clear()
+    assert indicator.display_angles is None and indicator.angles is None
+
+
 @pytest.mark.parametrize('transport', ['ssh', 'telemetry'])
 @pytest.mark.parametrize('case', ['empty','stale','future_receipt','invalid_horizontal','old_estimator',
     'old_position','invalid_position','bad_frame','nonfinite','missing_battery','old_battery','old_attitude'])
@@ -90,7 +144,7 @@ def test_telemetry_observation_separates_rf_data_from_ssh_management(app):
     assert 'RF 조회 수신 2345 B' in values['radio']
     assert '마지막 점검 실패' in values['radio']
     assert values['position'] == '1.00 / 2.00 / -3.00 m'
-    assert 'FC → Pi → RF' in detail and 'SSH는 중계 관리' in detail
+    assert 'FC → Pi 중계 → RF' in detail
     assert '/dev/radio' in detail and '57600' in detail
     # Reaching the remote bridge says nothing about receiving FC packets over RF.
     p.update(radio_rx_bytes=0, connected=False, heartbeat_age_sec=None)
@@ -133,18 +187,20 @@ def test_rf_history_is_marked_and_never_promotes_ssh_or_stale_position(app, monk
     assert panel.title.text() == '기체 · MAVLink / RF'
     now[0] = 16.
     panel.update_status(None, None)
-    assert panel.values['radio'].text() == '이전 RF 조회 수신 2345 B · 6.0초 전'
-    assert '이전' in panel.values['position'].text()
+    assert panel.values['radio'].text() == 'RF 수신 대기'
+    assert '6.0초 전' in panel.values['radio'].toolTip()
+    assert '이전' not in panel.values['position'].text()
+    assert panel.values['position'].property('observationHeld') is True
     assert '연결' not in panel.values['pi'].text() and '연결' not in panel.values['fc'].text()
     empty = dict(p, radio_rx_bytes=0, connected=False, heartbeat_age_sec=None,
                  position=None, ssh_state=None)
     panel.update_status(empty, 16.)
     assert panel.values['radio'].text() == 'RF 수신 대기'
-    assert panel.values['pi'].text() == '이전 SSH 응답 · 6.0초 전'
-    assert '6.1초' in panel.values['position'].text()
+    assert panel.values['pi'].text() == '수신 대기'
+    assert '6.1초' in panel.values['position'].toolTip()
     # Switching to another transport must not relabel the old measurements.
     panel.update_status(dict(packet(), connected=False, heartbeat_age_sec=None), 16.)
-    assert panel.values['position'].text() == '—' and panel.values['radio'].text() == '미점검'
+    assert panel.values['position'].text() == '—' and panel.values['radio'].text() == 'RF 수신 대기'
     assert panel.title.text() == '기체 · MAVLink / SSH'
 
 
@@ -221,6 +277,64 @@ def test_monitor_waits_for_process_exit_before_queued_action(app, transport):
     m.shutdown_after_event_loop()
 
 
+@pytest.mark.parametrize('early', [False, True])
+def test_watch_handoff_closes_owner_before_dispatch_even_during_startup(app, tmp_path, early):
+    from balloon_locator.station_status_ui import LiveStatusMonitor
+    marker = tmp_path / 'port-owned'
+    code = '\n'.join([
+        'import signal,time,pathlib',
+        'p=pathlib.Path('+repr(str(marker))+')',
+        'p.write_text("owned")',
+        'def stop(*_): raise SystemExit(0)',
+        'signal.signal(signal.SIGTERM,stop)',
+        'try:',
+        ' time.sleep(.1)',
+        ' print('+repr(json.dumps(packet('telemetry')))+',flush=True)',
+        ' while True: time.sleep(.01)',
+        'finally: p.unlink()'])
+    m = LiveStatusMonitor(command=[sys.executable,'-u','-c',code,'--watch'])
+    calls = []
+    try:
+        assert m.advance(False)
+        if not early: wait(app,lambda:m.packet is not None)
+        assert m.wait_for_idle(lambda:calls.append((m.running,marker.exists())))
+        wait(app,lambda:bool(calls))
+        assert calls == [(False,False)] and not m.pending
+        assert not m._failed
+    finally:
+        m.shutdown_after_event_loop()
+
+
+def test_watch_progress_extends_watchdog_without_restarting_child(app):
+    from balloon_locator.station_status_ui import LiveStatusMonitor
+    code='import time\nwhile True:\n print('+repr(json.dumps(packet('telemetry')))+',flush=True)\n time.sleep(.03)'
+    m=LiveStatusMonitor(command=[sys.executable,'-u','-c',code,'--watch'])
+    try:
+        m.advance(False);wait(app,lambda:m.packet is not None)
+        pid=m.process.processId();stamp=m.received_at
+        m.deadline.start(500)
+        wait(app,lambda:m.received_at!=stamp)
+        assert m.deadline.remainingTime()>9000 and m.process.processId()==pid
+        assert m.running and not m.advance(False) and not m._failed
+    finally:
+        m.shutdown_after_event_loop()
+
+
+def test_watch_forced_close_never_dispatches_command(app):
+    from balloon_locator.station_status_ui import LiveStatusMonitor
+    code='import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); print('+repr(json.dumps(packet('telemetry')))+',flush=True); time.sleep(5)'
+    m=LiveStatusMonitor(command=[sys.executable,'-u','-c',code,'--watch'])
+    calls=[]
+    try:
+        m.advance(False);wait(app,lambda:m.packet is not None)
+        assert m.wait_for_idle(lambda:calls.append(True))
+        m.kill_timer.start(20)
+        wait(app,lambda:not m.running)
+        assert not calls and m.packet is None
+    finally:
+        m.shutdown_after_event_loop()
+
+
 def test_monitor_cancelled_pending_action_never_runs_and_close_reaps(app):
     from balloon_locator.station_status_ui import LiveStatusMonitor
     m=LiveStatusMonitor(command=[sys.executable,'-c','import time; time.sleep(.1)'])
@@ -266,7 +380,7 @@ def station(app):
     window.monitor.shutdown_after_event_loop();window.close();node.destroy_node();rclpy.shutdown()
 
 
-@pytest.mark.parametrize('size',[(1440,900),(1366,768),(1280,800),(1024,768)])
+@pytest.mark.parametrize('size',[(2528,1525),(1440,900),(1366,768),(1280,800),(1024,768)])
 @pytest.mark.parametrize('details',[False,True])
 def test_status_layout_keeps_camera_three_axes_and_buttons_in_window(station,app,size,details):
     node,w=station
@@ -274,12 +388,33 @@ def test_status_layout_keeps_camera_three_axes_and_buttons_in_window(station,app
     w.resize(*size);w.details_button.setChecked(details);app.processEvents()
     assert (w.width(),w.height())==size
     assert w.station_status.isVisible() and w.field_path.isVisible() and w.camera_label.isVisible()
-    assert w.field_right_splitter.count()==2
+    assert w.field_media_splitter.count()==2
+    assert w.field_splitter.widget(0).isAncestorOf(w.camera_label)
+    assert w.field_splitter.widget(0).isAncestorOf(w.field_path)
+    assert w.field_splitter.widget(1).isAncestorOf(w.station_status)
+    assert w.field_splitter.widget(1).isAncestorOf(w.field_details)
+    assert w.field_splitter.sizes()[1]>w.field_splitter.sizes()[0]
+    assert w.camera_label.mapTo(w,QtCore.QPoint(0,w.camera_label.height())).y()<w.field_path.mapTo(w,QtCore.QPoint()).y()
+    assert w.station_status.home_metrics.y()>w.station_status.scroll.y()
+    assert w.station_status.home_metrics.visibleRegion().boundingRect()==w.station_status.home_metrics.rect()
     assert len(w.field_path.canvas.figure.axes)==3
     assert w.field_path.xyz.elev==24 and w.field_path.xyz.azim==-60
     assert not w.static_buttons['static_launch'].isEnabled()
     assert w.field_path.canvas.visibleRegion().boundingRect()==w.field_path.canvas.rect()
     assert w.station_status.visibleRegion().boundingRect()==w.station_status.rect()
+    assert w.station_status.airframe.isVisible()
+    assert w.station_status.airframe.visibleRegion().boundingRect()==w.station_status.airframe.rect()
+    assert w.station_status.horizon.visibleRegion().boundingRect()==w.station_status.horizon.rect()
+    if size[0]>=2500:
+        assert w.station_status.airframe.width()>=800
+        assert 200<=w.station_status.horizon.width()<=250
+        assert 140<=w.station_status.horizon.height()<=180
+        assert w.station_status.airframe.width()>3*w.station_status.horizon.width()
+        names=[label for label in w.station_status.findChildren(QtWidgets.QLabel) if label.property('statusName')]
+        assert len(names)==len(w.station_status.values)
+        assert all(label.font().pixelSize()>=round(w.station_status.values['mode'].font().pixelSize()*.8) for label in names)
+        assert w.station_status._display_font_size>=20
+    assert w.station_status.values['home_distance'].fontMetrics().height()>w.station_status.values['mode'].fontMetrics().height()
     w.field_path.set_path({'samples':[{'position':[3,0,-1]},{'position':[8,12,5]}]},[8,12,5])
     w.field_path.canvas.draw();renderer=w.field_path.canvas.get_renderer()
     bounds=w.field_path.canvas.figure.bbox
@@ -303,7 +438,8 @@ def test_execution_display_discards_ssh_cache_and_never_launches_monitor(station
     _,w=station;m=w.monitor;m.accept(packet());calls=[]
     m.command=[sys.executable,'-c','raise RuntimeError("must not run")']
     execution=SimpleNamespace(running=True,status=dict(phase='prepared',position_valid=True,
-        position_ned=[4.,5.,6.]),received_at=time.monotonic(),detail='실행기 RF 상태')
+        position_ned=[4.,5.,6.]),received_at=time.monotonic(),detail='실행기 RF 상태',
+        rtl_requested=False,can_request_rtl=lambda:False)
     w.execution=execution;w._station_status_at=0.
     monkeypatch.setattr(m,'advance',lambda blocked:calls.append(blocked))
     w._refresh_station_status()
@@ -404,11 +540,13 @@ def test_panel_preserves_last_numbers_as_history_during_next_query(app, monkeypa
     assert '1.0 / 2.0 / 3.0' in panel.values['attitude'].text()
     assert '1.00 / 2.00 / -3.00' in panel.values['position'].text()
     for key in ('battery', 'attitude', 'position', 'armed', 'mode'):
-        assert '이전' in panel.values[key].text() and '1.6초' in panel.values[key].text()
+        assert '이전' not in panel.values[key].text() and '1.6초' in panel.values[key].toolTip()
+        assert panel.values[key].property('observationHeld') is True
+        assert '초 전' not in panel.values[key].text()
     assert '연결' not in panel.values['fc'].text()
     now[0] = 15.5
     panel.update_status(None, None)
-    assert '5.6초' in panel.values['position'].text()
+    assert '5.6초' in panel.values['position'].toolTip()
     # This visual history never changes the current protocol packet.
     assert empty['position'] is None and empty['connected'] is False
 
@@ -420,7 +558,8 @@ def test_history_cannot_mask_invalid_current_position_or_cross_execution(app, mo
     panel.update_status(packet(), 10.)
     invalid = dict(packet(), horizontal_valid=False)
     panel.update_status(invalid, 10.1)
-    assert '이전' in panel.values['position'].text()
+    assert '이전' not in panel.values['position'].text()
+    assert panel.values['position'].property('observationHeld') is True
     assert '무효' in panel.values['estimate'].text()
     panel.update_status(dict(position_valid=False), 10.2, execution=True)
     assert panel.values['position'].text() == '—'
@@ -448,16 +587,18 @@ def test_link_history_survives_poll_gap_without_claiming_current_connection(app,
     panel.update_status(p, 10.)
     now[0] = 16.
     panel.update_status(p, 10.)
-    assert panel.values['pi'].text() == '이전 SSH 응답 · 6.0초 전'
-    assert panel.values['usb'].text() == '이전 USB 확인 · 6.0초 전'
-    assert panel.values['fc'].text() == '최근 HB 6.1초 전 · 재조회 대기'
+    assert panel.values['pi'].text() == '수신 대기'
+    assert panel.values['usb'].text() == '미확인'
+    assert panel.values['fc'].text() == '수신 대기'
+    assert '6.1초' in panel.values['fc'].toolTip()
     for key in ('pi', 'usb', 'fc'):
         assert '연결' not in panel.values[key].text()
     now[0] = 16.1
     empty = dict(p, heartbeat_age_sec=None, connected=False)
     panel.update_status(empty, 16.1)
-    assert '연결' in panel.values['pi'].text()
-    assert panel.values['fc'].text() == '최근 HB 6.2초 전 · 재조회 대기'
+    assert panel.values['pi'].text() == '수신 대기'
+    assert panel.values['fc'].text() == '수신 대기'
+    assert '6.2초' in panel.values['fc'].toolTip()
 
 
 def test_explicit_link_failure_wins_over_success_history(app, monkeypatch):
@@ -470,11 +611,219 @@ def test_explicit_link_failure_wins_over_success_history(app, monkeypatch):
                 heartbeat_age_sec=None, device=None)
     now[0] = 11.
     panel.update_status(fail, 11.)
-    assert panel.values['pi'].text() == 'SSH 조회 실패'
-    assert panel.values['usb'].text() == '미확인'
+    assert panel.values['pi'].text() == '수신 오류'
+    assert panel.values['usb'].text() == '수신 오류'
     assert '재조회 대기' not in panel.values['fc'].text()
     now[0] = 17.
     panel.update_status(fail, 11.)
-    assert panel.values['pi'].text() == '이전 SSH 조회 실패 · 6.0초 전'
-    assert panel.values['usb'].text() == '이전 FC 확인 실패 · 6.0초 전'
+    assert panel.values['pi'].text() == '수신 오류'
+    assert 'SSH 조회 실패' in panel.values['pi'].toolTip()
+    assert panel.values['usb'].text() == '수신 오류'
+    assert 'FC 확인 실패' in panel.values['usb'].toolTip()
     assert '연결' not in panel.values['pi'].text()
+
+
+def home_packet():
+    p = packet()
+    p.update(
+        gps=dict(fix_name='3D_FIX', fix_type=3, satellites=12, hdop=.8, age_sec=.1, valid=True),
+        home=dict(latitude_deg=37., longitude_deg=127., altitude_msl_m=50., age_sec=600., valid=True),
+        global_position=dict(ground_speed_m_s=4.2, age_sec=.1, valid=True),
+        home_relative=dict(horizontal_distance_m=24.6, altitude_m=8.3, age_sec=.1, valid=True, reason=''),
+        motors=None)
+    return p
+
+
+def test_home_instruments_use_fc_home_not_local_or_camera_origin(app):
+    from balloon_locator.station_status_ui import status_values
+    values, _ = status_values(home_packet(), 10., now=10.2)
+    assert values['home_distance'] == '24.6 m'
+    assert values['home_altitude'] == '+8.3 m'
+    assert values['position'] == '1.00 / 2.00 / -3.00 m'
+    assert values['speed'] == '4.2 m/s'
+    assert values['gps'] == '3D_FIX · 위성 12 · HDOP 0.8'
+    assert values['armed'] == 'DISARMED' and values['motors'] == '실측 미수신'
+    p = home_packet();p['armed'] = True
+    values, _ = status_values(p, 10., now=10.2)
+    assert values['armed'] == 'ARMED' and values['motors'] == '실측 미수신'
+
+
+@pytest.mark.parametrize('change', [dict(valid=False),dict(age_sec=3.),dict(altitude_m=math.nan),
+                                   dict(horizontal_distance_m=-1.),dict(horizontal_distance_m=True)])
+def test_invalid_or_stale_home_never_becomes_current_distance(app, change):
+    from balloon_locator.station_status_ui import status_values
+    p = home_packet();p['home_relative'].update(change)
+    values, _ = status_values(p, 10., now=10.2)
+    assert values['home_distance'] == values['home_altitude'] == '—'
+
+
+def test_home_history_ages_without_fabricating_valid_current_measurement(app, monkeypatch):
+    from balloon_locator import station_status_ui as ui
+    now = [10.2];monkeypatch.setattr(ui.time,'monotonic',lambda:now[0])
+    panel = ui.StationStatusPanel();p = home_packet()
+    panel.update_status(p,10.)
+    assert panel.values['home_distance'].text() == '24.6 m'
+    assert panel.horizon.live
+    now[0] = 13.
+    panel.update_status(p,10.)
+    assert panel.values['home_distance'].text() == '24.6 m'
+    assert panel.values['home_distance'].property('observationHeld') is True
+    assert '3.1초' in panel.values['home_distance'].toolTip()
+    assert panel.values['home_altitude'].text() == '+8.3 m'
+    assert panel.values['home_altitude'].property('observationHeld') is True
+    assert not panel.horizon.live and panel.horizon.angles == (1.,2.)
+    assert panel.horizon.age_sec == pytest.approx(3.1)
+    assert p['home_relative']['valid'] is True and p['home_relative']['age_sec'] == .1
+    panel.update_status(dict(position_valid=False),13.,execution=True)
+    assert panel.values['home_distance'].text() == '—' and panel.horizon.angles is None
+
+
+def test_horizon_has_correct_bank_and_pitch_sign_and_marks_stale(app):
+    from balloon_locator.station_status_ui import AttitudeIndicator
+    indicator = AttitudeIndicator()
+    assert indicator.angles is None and not indicator.live
+    p = packet();p['attitude'].update(roll_deg=30.,pitch_deg=10.)
+    indicator.update_observation(p,10.,True,now=10.2)
+    transform = indicator.horizon_transform()
+    origin = transform.map(QtCore.QPointF(0.,0.))
+    right = transform.map(QtCore.QPointF(20.,0.))
+    assert origin.y() > indicator.height()/2.  # Nose up: world horizon below centre.
+    assert right.y() < origin.y()  # Right bank: world tilts left relative to airframe.
+    waiting = indicator.grab().toImage()
+    indicator.update_observation(p,10.,True,now=13.)
+    assert not indicator.live and indicator.angles == (30.,10.)
+    assert '이전' in indicator.accessibleDescription()
+    assert waiting == indicator.grab().toImage()
+    indicator.update_observation(p,10.,True,now=20.2)
+    assert indicator.display_live and not indicator.live
+    checked = indicator.grab().toImage()
+    assert checked != waiting
+    indicator.update_observation(None,None,False,now=30.2)
+    assert not indicator.display_live
+    p['attitude']['pitch_deg'] = math.nan
+    indicator.update_observation(p,30.3,True,now=30.3)
+    assert not indicator.live and indicator.angles == (30.,10.)
+
+
+def test_rtl_button_is_explicit_disabled_until_wired_and_emits_only_request(app):
+    from balloon_locator.station_status_ui import StationStatusPanel
+    panel = StationStatusPanel();requests = []
+    panel.rtl_requested.connect(lambda:requests.append('rtl'))
+    assert not panel.rtl_button.isEnabled() and 'HOME' in panel.rtl_detail.text()
+    panel.rtl_button.click();assert not requests
+    panel.set_rtl_state(True,'FC 연결 · HOME 확인')
+    panel.rtl_button.click();assert requests == ['rtl']
+    panel.set_rtl_state(False,'FC 미수신')
+    panel.rtl_button.click();assert requests == ['rtl']
+    assert panel.rtl_detail.text() == 'FC 미수신'
+    assert '모터 정지 버튼이 아닙니다' in panel.rtl_button.toolTip()
+
+
+def test_airframe_receives_same_current_fc_observation_and_clears_for_execution(app, monkeypatch):
+    from balloon_locator import station_status_ui as ui
+    now = [10.2];monkeypatch.setattr(ui.time,'monotonic',lambda:now[0])
+    panel = ui.StationStatusPanel()
+    p = dict(home_packet(),ssh_state='pass')
+    panel.update_status(p,10.)
+    assert panel.horizon.live and panel.airframe.states['fc']['state']=='unknown'
+    assert panel.airframe.states['P1']['state']=='unknown'
+    now[0] = 16.;panel.update_status(p,10.)
+    assert not panel.horizon.live
+    assert all(item['state']=='unknown' for item in panel.airframe.states.values())
+    now[0] = 20.2
+    panel.update_status(p,20.2)
+    assert panel.airframe.states['fc']['state']=='ok'
+    panel.update_status(dict(position_valid=True,position_ned=[1.,2.,3.]),16.,execution=True)
+    assert panel.horizon.angles is None
+    assert all(item['state']=='unknown' for item in panel.airframe.states.values())
+
+
+@pytest.mark.parametrize('sign', [-1., 1.])
+def test_horizon_accepts_float32_pi_boundary_without_accepting_invalid_angles(app, sign):
+    import struct
+    from balloon_locator.station_status_ui import AttitudeIndicator
+    indicator = AttitudeIndicator()
+    p = packet()
+    p['attitude'].update(roll_deg=math.degrees(struct.unpack('f', struct.pack('f', sign*math.pi))[0]),
+        pitch_deg=math.degrees(struct.unpack('f', struct.pack('f', sign*math.pi/2))[0]))
+    indicator.update_observation(p, 10., True, now=10.2)
+    assert indicator.live and indicator.angles == (sign*180., sign*90.)
+    p['attitude']['pitch_deg'] = 90.1
+    indicator.update_observation(p, 10., True, now=10.2)
+    assert not indicator.live
+
+
+def test_rf_only_panel_does_not_infer_ssh_and_ages_relay_history(app, monkeypatch):
+    from balloon_locator import station_status_ui as ui
+    now = [10.2]
+    monkeypatch.setattr(ui.time, 'monotonic', lambda: now[0])
+    panel = ui.StationStatusPanel()
+    p = dict(home_packet(), transport='telemetry', ssh_state='disabled',
+             radio_rx_bytes=180, radio_session_confirmed=True)
+    panel.update_status(p, 10.)
+    assert panel.values['pi'].text() == '수신 대기' and 'SSH' not in panel.toolTip()
+    assert panel.horizon.live
+    now[0] = 16.
+    panel.update_status(None, None)
+    assert panel.values['pi'].text() == '수신 대기'
+    assert 'RF 중계 응답' in panel.values['pi'].toolTip()
+    assert not panel.horizon.live
+
+
+def test_monitor_shows_pi_rf_reply_even_without_fc_heartbeat(app):
+    from balloon_locator.station_status_ui import LiveStatusMonitor, status_values
+    monitor = LiveStatusMonitor()
+    p = dict(packet('telemetry'), fc_port_state='unknown', ssh_state='disabled',
+             connected=False, heartbeat_age_sec=None)
+    monitor.accept(p)
+    assert monitor.packet is not None
+    values, _ = status_values(monitor.packet, monitor.received_at)
+    assert '중계 응답' in values['pi'] and '연결' not in values['fc']
+
+
+
+@pytest.mark.parametrize('refresh_ping', [False, True])
+def test_panel_checks_every_ten_seconds_and_deduplicates_republished_sources(app, monkeypatch, refresh_ping):
+    from balloon_locator import station_status_ui as ui
+    now = [10.]
+    monkeypatch.setattr(ui.time, 'monotonic', lambda: now[0])
+    panel = ui.StationStatusPanel()
+    panel.update_status(None, None)
+    p = dict(packet('telemetry'), ssh_state='disabled', radio_observation_id=1,
+             observation_ids={'HEARTBEAT': [0, 1]})
+    now[0] = 19.9
+    panel.update_status(p, 19.9)
+    assert panel.values['fc'].text() == '수신 대기'
+    now[0] = 20.1
+    if refresh_ping:
+        p['radio_observation_id'] = 2  # Pi answers again, FC sample remains unchanged.
+    panel.update_status(p, 20.1)  # Newly received JSON, SAME original MAVLink sample.
+    for key in ('pi', 'usb', 'radio', 'fc'):
+        assert panel.values[key].text().startswith('정상')
+    now[0] = 25.
+    panel.update_status(None, None)
+    assert panel.values['fc'].text().startswith('정상')
+    # Rendering a window summary did not relax raw FC freshness or position validity.
+    raw, _ = ui.status_values(p, 20.1, now=25.)
+    assert not raw['fc'].startswith('연결') and raw['position'] == '—'
+    now[0] = 30.1
+    panel.update_status(None, None)
+    for key in ('pi', 'usb', 'radio', 'fc'):
+        assert panel.values[key].text().startswith('정상') == (refresh_ping and key in ('pi', 'radio'))
+
+
+def test_horizon_status_is_windowed_but_angles_keep_updating(app):
+    from balloon_locator.station_status_ui import AttitudeIndicator
+    indicator = AttitudeIndicator()
+    p = dict(attitude=dict(roll_deg=1., pitch_deg=2., age_sec=0., source_time_boot_ms=100))
+    indicator.update_observation(p, 10., True, now=10.)
+    assert indicator.live and not indicator.display_live
+    indicator.update_observation(None, None, False, now=20.)
+    assert indicator.display_live and not indicator.live
+    p['attitude'].update(roll_deg=3., source_time_boot_ms=200)
+    indicator.update_observation(p, 20.1, True, now=20.1)
+    assert indicator.angles == (3., 2.) and indicator.display_live
+    indicator.update_observation(None, None, False, now=31.)
+    assert indicator.display_live
+    indicator.update_observation(None, None, False, now=40.)
+    assert not indicator.display_live and indicator.angles == (3., 2.)

@@ -42,6 +42,7 @@ class ExecutionSession:
         self.feedback = self.link.feedback(self._last_now)
 
     def _expire(self, now):
+        if self.link.native_rtl.active:return
         if now < self._last_now:self.shutdown('session_clock_reversed')
         self._last_now = now
         if self._stop_reason:return
@@ -54,6 +55,9 @@ class ExecutionSession:
             self.shutdown('prepared_execution_expired')
 
     def shutdown(self, reason):
+        # A UI disconnect or expired path lease must never turn native RTL into
+        # the older STOP/LAND sequence. PX4 owns the return after this handover.
+        if self.link.native_rtl.active:return
         if self._stop_reason:return
         if self.execution is not None and self.execution.phase in ('completed', 'cancelled', 'failed'):return
         self._stop_reason, self._stop_at = str(reason), _time(self.clock())
@@ -69,6 +73,8 @@ class ExecutionSession:
 
     @property
     def can_exit(self):
+        if self.link.native_rtl.active:
+            return self.link.native_rtl.status(_time(self.clock()))['terminal']
         if self.feedback.get('armed') is True or self.feedback.get('pending_control_command', False):return False
         if self.execution is not None and self.execution.phase in ('completed', 'cancelled', 'failed'):
             return True
@@ -79,6 +85,10 @@ class ExecutionSession:
                 (self._fresh_state(_time(self.clock())) and self.feedback.get('armed') is False))
 
     def status(self):
+        if self.link.native_rtl.active:
+            rtl = self.link.native_rtl.status(_time(self.clock()))
+            return dict(phase='rtl_'+rtl['state'], reason=rtl['reason'], can_start=False,
+                        can_exit=rtl['terminal'], rtl=rtl)
         result = dict(self.last_result)
         if self.execution is not None:
             result.update(phase=self.execution.phase, reason=self.execution.reason)
@@ -94,6 +104,11 @@ class ExecutionSession:
 
     def _wire_status(self):
         result = self.status()
+        if 'rtl' in result:
+            rtl = result['rtl']
+            return dict(s=result['phase'], r=False, x=result['can_exit'],
+                        e=result['reason'].replace('FC_result_', 'FC_')[:10],
+                        k=rtl['accepted'], t=rtl['mode_observed'])
         reason = str(result.get('reason', ''))[:16]
         if (result['phase'] == 'landing' and not result['can_exit']
                 and self.feedback.get('boot_continuity_valid') is False
@@ -115,13 +130,23 @@ class ExecutionSession:
         self._expire(now)
         if not isinstance(request, dict) or request.get('n') != self.nonce:return None
         seq, operation = request.get('q'), request.get('o')
-        if type(seq) is not int or not -1 <= seq <= 2**31-1:return None
+        if type(seq) is not int or not -2 <= seq <= 2**31-1:return None
+        if request == dict(n=self.nonce, q=-2, o='rtl'):
+            # Out-of-band, idempotent within this nonce; no path, approval hash,
+            # calibration or multicopter gate is needed for native return.
+            if poll_fc(self.link, now):
+                return self._reply(seq, ok=False, e='FC_receive_error')
+            if not self.link.native_rtl.request(now):
+                return self._reply(seq, ok=False, e='FC_not_ready')
+            return self._reply(seq, ok=True, **self._wire_status())
         if request == dict(n=self.nonce, q=-1, o='stop'):
             self.shutdown('user_stop')
             return self._reply(-1, ok=True, **self._wire_status())
         if operation == 'cancel' and request == dict(n=self.nonce, q=999, o='cancel'):
             self.shutdown('cancelled')
             return self._reply(999, ok=True, **self._wire_status())
+        if self.link.native_rtl.active and operation in ('begin', 'part', 'commit'):
+            return self._reply(seq, ok=False, e='native_RTL_active')
         if operation in ('begin', 'part', 'commit'):
             if self._commit_cache is not None:
                 previous, response = self._commit_cache
@@ -149,6 +174,8 @@ class ExecutionSession:
             if operation not in ('approval', 'status', 'pose', 'start', 'keep', 'stop') or set(request) != expected:
                 raise ValueError('invalid_fields')
             if self.envelope is None:raise ValueError('not_committed')
+            if self.link.native_rtl.active and operation in ('approval', 'start'):
+                raise ValueError('native_RTL_active')
             self.feedback = self.link.feedback(now)
             if operation == 'stop':
                 self.shutdown('user_stop')
@@ -156,7 +183,8 @@ class ExecutionSession:
             elif operation in ('status', 'keep'):
                 payload = self._wire_status()
             elif operation == 'pose':
-                valid = self.execution is not None and self.execution._feedback(self.feedback, now)
+                valid = (not self.link.native_rtl.active and self.execution is not None
+                         and self.execution._feedback(self.feedback, now))
                 payload = dict(v=bool(valid))
                 if valid:payload['p'] = [round(value, 3) for value in self.feedback['position_ned']]
             elif operation == 'approval':
@@ -204,6 +232,11 @@ class ExecutionSession:
 
     def tick(self):
         now = _time(self.clock())
+        if self.link.native_rtl.active:
+            poll_fc(self.link, now)
+            self.feedback = self.link.feedback(now)
+            self.last_result = self.status()
+            return self.last_result
         self._expire(now)
         bound_now = False
         if self.execution is None:

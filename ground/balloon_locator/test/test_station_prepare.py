@@ -419,7 +419,7 @@ builtins.__import__ = checked_import
 
 
 @pytest.mark.parametrize('kind', ['success', 'timeout', 'cancel'])
-def test_run_releases_radio_ssh_and_sends_only_cancel_on_failure(monkeypatch, proposal, kind):
+def test_rf_only_run_releases_radio_and_sends_only_cancel_on_failure(monkeypatch, proposal, kind):
     class Port(Buffer):
         closed = False
 
@@ -429,21 +429,11 @@ def test_run_releases_radio_ssh_and_sends_only_cancel_on_failure(monkeypatch, pr
         def __exit__(self, *unused):
             self.closed = True
 
-    class Process:
-        def __init__(self):
-            self.stdin, self.stdout = io.StringIO(), io.StringIO()
-            self.stopped = False
-
-        def wait(self, timeout):
-            assert timeout == 4
-            return 0
-
-    port, process = Port(), Process()
+    port = Port()
     monkeypatch.setattr(prepare.preflight, 'port_readiness', lambda device: ('pass', '', {}))
     monkeypatch.setattr(prepare.preflight, 'open_radio', lambda *args: port)
-    monkeypatch.setattr(prepare.preflight, 'read_remote_ready', lambda proc: None)
-    monkeypatch.setattr(prepare.preflight, 'stop_process', lambda proc: setattr(proc, 'stopped', True))
-    monkeypatch.setattr(prepare.subprocess, 'Popen', lambda *args, **kwargs: process)
+    monkeypatch.setattr(prepare.preflight, 'read_remote_ready', lambda *a: pytest.fail('SSH handshake attempted'))
+    monkeypatch.setattr(prepare.subprocess, 'Popen', lambda *a, **k: pytest.fail('SSH/process started'))
 
     def exchange(client, envelope):
         if kind == 'timeout':
@@ -465,8 +455,7 @@ def test_run_releases_radio_ssh_and_sends_only_cancel_on_failure(monkeypatch, pr
         assert len(messages) == 1 and messages[0].get_type() == 'TUNNEL'
         value = prepare.decode(messages[0], remote=True)
         assert value['o'] == 'cancel' and value['q'] == prepare.CANCEL_SEQUENCE
-    assert port.closed and process.stopped
-    assert process.stdin.closed and process.stdout.closed
+    assert port.closed
 
 
 def test_maximum_transport_payloads_fit_mavlink_and_sequence_bound():
@@ -587,31 +576,23 @@ def test_hold_run_reports_only_rf_confirmed_release(proposal, monkeypatch, capsy
     monkeypatch.setattr(prepare, 'time', clock)
     monkeypatch.setattr(prepare.secrets, 'randbits', lambda bits: int(NONCE, 16))
     port = HeldLoopback(clock)
-    process = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(), stopped=False)
-    argv_seen = []
     monkeypatch.setattr(prepare.preflight, 'port_readiness', lambda device: ('pass', '', {}))
     monkeypatch.setattr(prepare.preflight, 'open_radio', lambda *args: port)
-    monkeypatch.setattr(prepare.preflight, 'read_remote_ready', lambda proc: None)
-    monkeypatch.setattr(prepare.preflight, 'stop_process', lambda proc: setattr(proc, 'stopped', True))
-
-    def popen(argv, **kwargs):
-        argv_seen.extend(argv)
-        return process
+    monkeypatch.setattr(prepare.preflight, 'read_remote_ready', lambda *a: pytest.fail('SSH handshake attempted'))
 
     def wait_held(*args):
         port.drop_all = drop_cancel
         raise failure()
 
-    monkeypatch.setattr(prepare.subprocess, 'Popen', popen)
+    monkeypatch.setattr(prepare.subprocess, 'Popen', lambda *a, **k: pytest.fail('SSH/process started'))
     monkeypatch.setattr(prepare, 'wait_held', wait_held)
     args = SimpleNamespace(pi_host='balloon-pi', telemetry_device=prepare.preflight.DEFAULT_DEVICE,
                            telemetry_baud=57600, hold=True)
     result = prepare.run(args, proposal)
-    assert argv_seen[-1].endswith(' --hold')
     assert result['state'] == 'released' and result['held'] is False and result['reason'] == reason
     assert result['remote_cleared'] is (not drop_cancel)
     assert result['plan_sha256'] == prepare.digest(prepare.normalize(proposal))
-    assert port.closed and process.stopped and process.stdin.closed and process.stdout.closed
+    assert port.closed
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert rows[-1] == dict(result, event='released')
     assert port.operations[-1] == 'cancel'

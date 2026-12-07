@@ -1450,8 +1450,8 @@ def arguments(argv=None):
     parser.add_argument('--pitch-sign',type=float,choices=(-1.,1.),default=-1.)
     parser.add_argument('--viewer',choices=('dashboard','opencv','rqt'),default='dashboard',
                         help='기본 시뮬 공통 대시보드 / 선택적 OpenCV·RQT 표시')
-    parser.add_argument('--status-transport', choices=('telemetry', 'ssh'), default='telemetry',
-                        help='대시보드 FC 상태 수신 경로(기본 텔레메트리, SSH는 중계 실행 관리)')
+    parser.add_argument('--status-transport', choices=('telemetry',), default='telemetry',
+                        help='대시보드 FC 상태: 상시 Pi 중계기의 텔레메트리 수신')
     parser.add_argument('--mirror-view',action=argparse.BooleanOptionalAction,default=None,
                         help='표시창 좌우반전(기본 켬, RQT 제외). ROS 영상·검출·좌표·짐벌 제어는 원본 유지')
     parser.add_argument('--no-view',action='store_true',help='영상 표시 창 없이 실행')

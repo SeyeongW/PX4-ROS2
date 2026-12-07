@@ -1,11 +1,10 @@
-"""Detached local Pi emulator + private PTYs; no hardware, network or physics."""
+"""Persistent local Pi relay + private PTYs; no hardware, network or physics."""
 import base64
 from copy import deepcopy
 import json
 import os
 from pathlib import Path
 import select
-import signal
 import subprocess
 import sys
 import threading
@@ -94,95 +93,10 @@ def test_duplicate_buffered_start_is_rejected():
         os.close(write)
 
 
-@pytest.mark.parametrize('safe, expected', [(True, 0), (False, 2)])
-def test_embedded_service_uses_actual_safe_exit_for_exit_code(inputs, safe, expected):
-    config = config_for(inputs)
-    tail = '\n'.join(line.lstrip() for line in ground.service_source(config, NONCE).splitlines()
-                     if line.lstrip().startswith(('result = helper.serve(',
-                                                  'raise SystemExit(0 if result.get(')))
-    calls = []
-
-    def serve(value, nonce):
-        calls.append((value, nonce))
-        return dict(can_exit=safe)
-
-    with pytest.raises(SystemExit) as ended:
-        exec(tail, dict(helper=SimpleNamespace(serve=serve), json=json))
-    assert ended.value.code == expected
-    assert calls == [(ground.execution.validate_config(config), NONCE)]
-
-
-@pytest.mark.parametrize('failure', ['dependency', 'fc_port', None])
-def test_detached_startup_reports_initial_errors_or_ready_only(inputs, tmp_path, monkeypatch, failure):
-    # Exercise the generated source and launcher locally. No actual SSH or port
-    # is used; the real detached lifecycle is covered by ground_rig below.
-    source, pidfile = tmp_path/'startup_module.py', tmp_path/'startup.pid'
-    body = ('import json, os, pathlib, time\n'
-            f'pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))\n')
-    if failure == 'dependency':
-        body += 'raise ModuleNotFoundError("missing startup dependency")\n'
-    else:
-        body += ('def _report(value):\n'
-                 ' print(json.dumps(value), flush=True)\n'
-                 ' return True\n'
-                 'def serve(config, nonce):\n')
-        if failure == 'fc_port':
-            body += ' raise OSError("mock FC port is busy")\n'
-        else:
-            body += (' _report(dict(event="ready", state="ready", nonce=nonce, execution_enabled=True, flight_ready=False))\n'
-                     ' time.sleep(.3)\n'
-                     ' _report(dict(event="finished", can_exit=True))\n'
-                     ' return dict(can_exit=True)\n')
-    source.write_text(body)
-    monkeypatch.setattr(ground, '_MODULES', ('balloon_locator.station_execution',))
-    monkeypatch.setattr(ground, 'import_module', lambda name: SimpleNamespace(__file__=str(source)))
-    popen = subprocess.Popen
-    monkeypatch.setattr(ground.subprocess, 'Popen', lambda argv, **kw: popen([sys.executable, '-u', '-'], **kw))
-    options = SimpleNamespace(pi_host='private-test', telemetry_device='/dev/ttyUSB987654', telemetry_baud=57600)
-    try:
-        if failure:
-            with pytest.raises(RuntimeError, match='missing startup dependency|mock FC port is busy') as error:
-                ground.launch(options, config_for(inputs), NONCE)
-            assert str(error.value).count('Pi_execution_startup_failed') == 1
-            cause = 'missing startup dependency' if failure == 'dependency' else 'mock FC port is busy'
-            assert cause in ('RuntimeError: '+str(error.value))[:128]
-        else:
-            reply = ground.launch(options, config_for(inputs), NONCE)
-            assert reply == dict(event='spawned', nonce=NONCE, pid=int(pidfile.read_text()),
-                                 startup_ready=True, flight_ready=False)
-            assert process_alive(reply['pid']), 'SSH launcher completion must not wait for service exit'
-        until(lambda: pidfile.exists() and not process_alive(int(pidfile.read_text())), timeout=4.)
-    finally:
-        if pidfile.exists() and process_alive(int(pidfile.read_text())):
-            os.kill(int(pidfile.read_text()), signal.SIGKILL)
-
-
-@pytest.mark.parametrize('failure', ['malformed', 'nonce', 'oversized', 'timeout'])
-def test_startup_handshake_is_bounded_and_never_kills_detached_child(inputs, tmp_path, monkeypatch, failure):
-    pidfile = tmp_path/'handshake.pid'
-    source = ('import json, os, pathlib, time\n'
-              f'pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))\n')
-    if failure == 'malformed':
-        source += 'print("not-json", flush=True)\n'
-    elif failure == 'nonce':
-        source += 'print(json.dumps(dict(event="ready", state="ready", nonce="0"*16, execution_enabled=True, flight_ready=False)), flush=True)\n'
-    elif failure == 'oversized':
-        source += 'print("x"*4097, flush=True)\n'
-    source += 'time.sleep(5)\n'
-    monkeypatch.setattr(ground, 'service_source', lambda *a: source)
-    monkeypatch.setattr(ground, 'STARTUP_TIMEOUT_SECONDS', .1, raising=False)
-    popen = subprocess.Popen
-    monkeypatch.setattr(ground.subprocess, 'Popen', lambda argv, **kw: popen([sys.executable, '-u', '-'], **kw))
-    options = SimpleNamespace(pi_host='private-test', telemetry_device='/dev/ttyUSB987654', telemetry_baud=57600)
-    started = time.monotonic()
-    try:
-        with pytest.raises((RuntimeError, ValueError), match='startup'):
-            ground.launch(options, config_for(inputs), NONCE)
-        assert time.monotonic()-started < 2.
-        assert process_alive(int(pidfile.read_text())), 'startup failure must not kill the detached process'
-    finally:
-        if pidfile.exists() and process_alive(int(pidfile.read_text())):
-            os.kill(int(pidfile.read_text()), signal.SIGKILL)
+def test_rf_execution_module_has_no_network_launcher():
+    assert not hasattr(ground, 'launch')
+    assert not hasattr(ground, 'bootstrap')
+    assert not hasattr(ground, 'subprocess')
 
 
 def test_pre_stage_startup_failure_reports_cause_before_finished(inputs, monkeypatch, capsys):
@@ -191,6 +105,7 @@ def test_pre_stage_startup_failure_reports_cause_before_finished(inputs, monkeyp
         def __exit__(self, *args): pass
     class Client:
         def __init__(self, *args, **kwargs): pass
+        def open(self, config_hash): raise RuntimeError('mock FC port is busy')
         def stop(self): return dict(s='cancelled', x=True)
         def stage(self, *args): pytest.fail('startup failure must not stage or START')
     commands = SimpleNamespace(check=lambda: None, stop_reason='')
@@ -198,7 +113,6 @@ def test_pre_stage_startup_failure_reports_cause_before_finished(inputs, monkeyp
     monkeypatch.setattr(ground.prepare.preflight, 'port_readiness', lambda *a: ('pass', 'mock', {}))
     monkeypatch.setattr(ground.prepare.preflight, 'open_radio', lambda *a: Port())
     monkeypatch.setattr(ground.execution, 'ExecutionClient', Client)
-    monkeypatch.setattr(ground, 'launch', lambda *a: (_ for _ in ()).throw(RuntimeError('mock FC port is busy')))
     options = SimpleNamespace(pi_host='private-test', telemetry_device='/dev/ttyUSB987654', telemetry_baud=57600)
     ground.run(options, inputs[0], config_for(inputs), commands)
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
@@ -287,18 +201,8 @@ def ground_rig(inputs, tmp_path):
         fc_path, local_path, remote_path = [os.ttyname(slave) for _, slave in pairs]
         source = tmp_path/'execution.json'
         source.write_text(json.dumps(config_for(inputs, fc_path, remote_path)))
-        # This local executable consumes the actual production SSH bootstrap.
-        # Its spawned service runs the embedded source, outside the checkout.
-        mockbin = tmp_path/'bin'
-        mockbin.mkdir()
-        pidfile = tmp_path/'detached.pid'
-        ssh = mockbin/'ssh'
-        ssh.write_text('#!'+sys.executable+'\nimport os, pathlib, sys\n'
-            'assert sys.argv[-1] == "python3 -"\n'
-            'os.environ.pop("PYTHONPATH", None)\n'
-            'exec(compile(sys.stdin.read(), "<mockSSH>", "exec"))\n'
-            f'pathlib.Path({str(pidfile)!r}).write_text(str(child.pid))\n')
-        ssh.chmod(0o700)
+        pidfile = tmp_path/'relay.pid'
+        relay = None
 
         def bridge_loop():
             fds = [pairs[1][0], pairs[2][0]]
@@ -313,27 +217,38 @@ def ground_rig(inputs, tmp_path):
         peer = SerialFC(pairs[0][0])
         peer.thread.start()
         # The only substituted checks map an explicitly fake local USB path to
-        # the PTY. The source sent to the detached Pi is not monkeypatched.
+        # the PTY. The persistent relay source is not monkeypatched.
         wrapper = ('import sys\nfrom balloon_locator import station_ground as g\n'
             'original = g.prepare.preflight.open_radio\n'
             'g.prepare.preflight.port_readiness = lambda device: ("pass", "test PTY", {})\n'
             f'g.prepare.preflight.open_radio = lambda device, baud: original({local_path!r}, baud)\n'
             'raise SystemExit(g.main())\n')
-        environment = dict(os.environ, PATH=str(mockbin)+os.pathsep+os.environ['PATH'],
+        environment = dict(os.environ,
             PYTHONPATH=os.pathsep.join(str(Path(value).resolve())
                 for value in os.environ.get('PYTHONPATH', '').split(os.pathsep) if value))
         command = [sys.executable, '-u', '-c', wrapper, '--config', str(source),
             '--execute', '--pi-host', 'private-test', '--telemetry-device', '/dev/ttyUSB987654']
+        relay = subprocess.Popen([sys.executable, '-u', '-m', 'balloon_locator.station_relay',
+            '--fc-device', fc_path, '--radio-device', remote_path, '--execution-config', str(source)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment, start_new_session=True,
+            cwd=tmp_path)
+        pidfile.write_text(str(relay.pid))
+        if not select.select([relay.stdout], [], [], 5.)[0]:
+            raise AssertionError('local persistent relay startup timed out')
+        ready = json.loads(relay.stdout.readline())
+        assert ready.get('event') == 'relay' and ready.get('state') == 'ready', ready
         request = deepcopy(inputs[0])
         request['target_stamp_sec'] = time.time()
         yield dict(command=command, environment=environment, peer=peer, config_path=str(source),
-                   pidfile=pidfile, request=request, directory=tmp_path)
+                   pidfile=pidfile, request=request, directory=tmp_path,
+                   local_radio=local_path)
     finally:
-        # Test-local cleanup only: no PID or path comes from any real host.
-        if 'pidfile' in locals() and pidfile.exists():
-            service_pid = int(pidfile.read_text())
-            if process_alive(service_pid):
-                os.kill(service_pid, signal.SIGKILL)
+        # Test-local cleanup only; the persistent service outlives each session.
+        if 'relay' in locals() and relay is not None:
+            if relay.poll() is None: relay.kill()
+            relay.wait(timeout=3.)
+            relay.stdout.close()
+            relay.stderr.close()
         if peer is not None:
             peer.stopped.set()
             peer.thread.join(timeout=2.)
@@ -348,7 +263,7 @@ def ground_rig(inputs, tmp_path):
 
 
 @pytest.mark.parametrize('ending', ['stdin', 'process_loss', 'wrong_hash', 'prequeued_start', 'unconfirmed'])
-def test_actual_ground_bootstrap_start_and_independent_landing(ground_rig, ending):
+def test_persistent_rf_start_and_independent_landing(ground_rig, ending):
     rig, child = ground_rig, None
     peer, command = rig['peer'], list(rig['command'])
     if ending == 'unconfirmed':
@@ -377,7 +292,7 @@ def test_actual_ground_bootstrap_start_and_independent_landing(ground_rig, endin
             assert finished['can_exit'] and 'stale_or_unready_start' in finished['reason']
             assert not peer.armed
             assert child.wait(timeout=4.) == 0
-            until(lambda: not process_alive(service_pid), timeout=6.)
+            assert process_alive(service_pid), 'persistent relay must survive session completion'
             return
         ready = lines.next(lambda value: value.get('event') == 'execution_status' and value['can_start'])
         assert ready['position_valid'] and ready['position_ned'] == [0., 0., 0.]
@@ -415,7 +330,21 @@ def test_actual_ground_bootstrap_start_and_independent_landing(ground_rig, endin
                 assert finished['nonce'] == ready['nonce'] and finished['reason'] == 'stdin_closed'
         if ending not in ('process_loss', 'unconfirmed'):
             assert child.wait(timeout=4.) == 0, child.stderr.read().decode()
-        until(lambda: not process_alive(service_pid), timeout=6.)
+        assert process_alive(service_pid), 'persistent relay must survive session completion'
+        if ending == 'stdin':
+            # A service that merely stays alive but keeps the expired nonce
+            # forever would block the next explicit experiment.
+            from balloon_locator.station_execution import ExecutionClient
+            with prepare.preflight.open_radio(rig['local_radio'], 57600) as radio:
+                client = ExecutionClient(radio, '1123456789abcdef', timeout=.4)
+                def session_released():
+                    try:
+                        return client.open(staged['config_sha256'])['ok']
+                    except prepare.RemoteRejection as error:
+                        if 'busy' not in str(error): raise
+                        return False
+                until(session_released, timeout=5.)
+            assert not peer.armed
         assert not peer.errors
         sequences = [v['event_seq'] for v in lines.events if 'event_seq' in v]
         assert sequences == sorted(set(sequences))
@@ -428,3 +357,52 @@ def test_actual_ground_bootstrap_start_and_independent_landing(ground_rig, endin
             for stream in (child.stdin, child.stdout, child.stderr):
                 if stream is not None and not stream.closed:
                     stream.close()
+
+
+@pytest.mark.parametrize('close_after_rtl', [False, True])
+def test_active_rf_rtl_handover_survives_ui_close_without_land(ground_rig, close_after_rtl):
+    from pymavlink.dialects.v20 import common as M
+    rig, child = ground_rig, None
+    peer = rig['peer']
+    counts = {}
+    previous = peer.handle
+    def handle(message):
+        previous(message)
+        if message.get_type() == 'COMMAND_LONG' and message.command == M.MAV_CMD_NAV_RETURN_TO_LAUNCH:
+            peer.main, peer.sub = 4, 5
+            counts.update(points=len(peer.points), commands=len(peer.commands))
+    peer.handle = handle
+    try:
+        child = subprocess.Popen(rig['command'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=rig['environment'], start_new_session=True, cwd=rig['directory'])
+        request = dict(rig['request'], target_stamp_sec=time.time())
+        child.stdin.write((json.dumps(request)+'\n').encode())
+        child.stdin.flush()
+        lines = Lines(child)
+        ready = lines.next(lambda value: value.get('event') == 'execution_status' and value['can_start'])
+        child.stdin.write((json.dumps(dict(action='start', nonce=ready['nonce'],
+            approval_sha256=ready['approval_sha256']))+'\n').encode())
+        child.stdin.flush()
+        until(lambda: peer.armed and not peer.landed)
+        child.stdin.write((json.dumps(dict(action='rtl', nonce=ready['nonce']))+'\n').encode())
+        child.stdin.flush()
+        if close_after_rtl:
+            child.stdin.close()
+        finished = lines.next(lambda value: value.get('event') == 'finished')
+        until(lambda: bool(counts))
+        assert finished['rtl_requested'] and finished['landing_verified'] is False
+        if not close_after_rtl:
+            assert finished['rtl_mode_observed'] and finished['rtl_ack_accepted']
+        child.wait(timeout=3.)
+        time.sleep(.3)
+        assert peer.armed and not peer.land_requested.is_set()
+        assert len(peer.points) == counts['points']
+        assert len(peer.commands) == counts['commands']
+        assert process_alive(int(rig['pidfile'].read_text()))
+        assert not peer.errors
+    finally:
+        if child is not None:
+            if child.poll() is None: child.kill()
+            child.wait(timeout=3.)
+            for stream in (child.stdin, child.stdout, child.stderr):
+                if stream is not None and not stream.closed: stream.close()

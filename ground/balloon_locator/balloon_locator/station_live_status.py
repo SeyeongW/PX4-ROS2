@@ -1,7 +1,7 @@
-"""Bounded FC receive-only status over SSH or an explicitly selected RF relay.
+"""Bounded or continuous FC status over the already-running Pi RF relay.
 
-SSH starts the temporary relay; telemetry observations come only from RF bytes.
-Neither mode writes to the FC or grants flight approval.
+The normal command and UI use RF only. Explicit legacy SSH helpers remain for
+diagnostics; status queries do not send FC flight commands or grant approval.
 """
 import argparse
 import json
@@ -20,7 +20,7 @@ from . import station_preflight as preflight
 
 RF_RATES = dict(HEARTBEAT=2., SYS_STATUS=1., BATTERY_STATUS=1., ATTITUDE=3.,
     ODOMETRY=5., LOCAL_POSITION_NED=5., ESTIMATOR_STATUS=2., GPS_RAW_INT=1.,
-    GLOBAL_POSITION_INT=1.)
+    GLOBAL_POSITION_INT=1., HOME_POSITION=1.)
 
 
 def emit(packet):
@@ -33,6 +33,28 @@ def number(value):
 
 def vector(values):
     return list(values) if all(number(value) is not None for value in values) else None
+
+
+def geographic_position(latitude, longitude, altitude):
+    """MAVLink degE7 and millimetres MSL; never a camera/local origin."""
+    return dict(latitude_deg=latitude/1e7 if -900000000 <= latitude <= 900000000 else None,
+        longitude_deg=longitude/1e7 if -1800000000 <= longitude <= 1800000000 else None,
+        altitude_msl_m=altitude/1000. if altitude not in (-2147483648, 2147483647) else None)
+
+
+def horizontal_distance(home, position):
+    """Great-circle separation, not accumulated travel or 3-D slant range."""
+    lat1, lat2 = map(math.radians, (home['latitude_deg'], position['latitude_deg']))
+    dlon = math.radians(position['longitude_deg']-home['longitude_deg'])
+    a = math.sin((lat2-lat1)/2.)**2 + math.cos(lat1)*math.cos(lat2)*math.sin(dlon/2.)**2
+    return 12742000. * math.asin(math.sqrt(max(0., min(1., a))))
+
+
+def home_reference(message):
+    # NaN surface orientation is permitted; normalize it for repeat detection.
+    return tuple(number(value) for value in (message.latitude, message.longitude,
+        message.altitude, message.x, message.y, message.z, *message.q,
+        message.approach_x, message.approach_y, message.approach_z))
 
 
 def usable_odometry(message):
@@ -51,7 +73,11 @@ def empty_status(device=None, *, state='pass', detail='FC 수신 관측 · 비�
         detail=detail, rx_bytes=0, tx_bytes=0, heartbeat_age_sec=None, connected=False,
         firmware=None, mavtype=None, armed=None, mode=None, system_status=None,
         battery=None, attitude=None, position=None, horizontal_valid=None,
-        estimator_age_sec=None, reset_changed=False)
+        estimator_age_sec=None, reset_changed=False, observation_ids={},
+        gps=None, home=None, global_position=None, sensor_health=None,
+        # Installed common dialect has no ESC feedback. ARM/PWM is not measured RPM.
+        motors=None, home_relative=dict(horizontal_distance_m=None, altitude_m=None,
+            age_sec=None, valid=False, reason='home_unavailable'))
 
 
 class FCStatus:
@@ -65,6 +91,57 @@ class FCStatus:
         self.last, self.received, self.stamps, self.advances = {}, {}, {}, {}
         self.rx_bytes = 0
         self.reset_changed = False
+        self.epoch = 0
+        self._last_source_at = self._gap_at = self._restart_candidate = None
+
+    @property
+    def restart_pending(self):
+        return self._restart_candidate is not None
+
+    def _boot_restart(self, message, now):
+        """Require a receive gap plus progressing boot clock, never one old packet.
+
+        Optional time_usec fields may be UNIX time; only explicit time_boot_ms
+        establishes this evidence. Until confirmed, no old HOME is made current.
+        """
+        if self._last_source_at is not None and now-self._last_source_at > 2.:
+            self._gap_at = now
+        self._last_source_at = now
+        kind = message.get_type()
+        stamp = getattr(message, 'time_boot_ms', None)
+        previous = self.stamps.get(kind)
+        if stamp is None or previous is None:
+            return False
+        candidate = self._restart_candidate
+        if candidate is not None:
+            if kind != candidate['kind']:
+                return False
+            if stamp >= previous:
+                # The original clock resumed: the lower packet was out of order.
+                if stamp > previous:
+                    self._restart_candidate = self._gap_at = None
+            elif stamp > candidate['last']:
+                candidate['last'], candidate['count'] = stamp, candidate['count']+1
+                if (candidate['count'] >= 3 and now-candidate['at'] >= .2
+                        and stamp-candidate['first'] >= 200):
+                    self.last.clear()
+                    self.received.clear()
+                    self.stamps.clear()
+                    self.advances.clear()
+                    self._restart_candidate = self._gap_at = None
+                    self.reset_changed = True
+                    self.epoch += 1
+                    return True
+            elif stamp < candidate['last']:
+                candidate.update(first=stamp, last=stamp, count=1, at=now)
+        elif (stamp < previous and self._gap_at is not None
+                and 0. <= now-self._gap_at <= 3.):
+            self._restart_candidate = dict(kind=kind, first=stamp, last=stamp, count=1, at=now)
+            # Continuity is uncertain even if the next sample overtakes the old
+            # clock. Require a newly received HOME; never resurrect its cache.
+            for cache in (self.last, self.received, self.stamps, self.advances):
+                cache.pop('HOME_POSITION', None)
+        return False
 
     def feed(self, payload, now):
         self.rx_bytes += len(payload)
@@ -77,9 +154,25 @@ class FCStatus:
                 continue
             if kind == 'BATTERY_STATUS' and message.id != 0:
                 continue  # The display describes the primary battery, not a sum of packs.
+            if self._boot_restart(message, now):
+                accepted.clear()  # Do not forward pre-reset samples from this batch.
+            if self.restart_pending and kind != 'HEARTBEAT':
+                continue
             if kind == 'ODOMETRY' and kind in self.last:
                 self.reset_changed |= message.reset_counter != self.last[kind].reset_counter
             stamp = getattr(message, 'time_usec', getattr(message, 'time_boot_ms', None))
+            if (kind == 'HOME_POSITION' and kind in self.last
+                    and stamp == self.last[kind].time_usec
+                    and home_reference(message) == home_reference(self.last[kind])):
+                # Retry static HOME over lossy RF, without pretending it is a new observation.
+                accepted.append(message)
+                continue
+            # HOME is a static reference; older senders omit its optional timestamp.
+            # A changed home must still replace the previous reference in that case.
+            if kind == 'HOME_POSITION' and stamp == 0:
+                if kind in self.stamps:
+                    continue  # Do not replace a timestamped reference with an unorderable replay.
+                stamp = None
             if stamp is not None:
                 previous = self.stamps.get(kind)
                 if previous is not None:
@@ -91,7 +184,8 @@ class FCStatus:
                 self.advances[kind] = self.advances.get(kind, 0) + 1
             self.last[kind], self.received[kind] = message, now
             accepted.append(message)
-        return accepted
+        return ([message for message in accepted if message.get_type() == 'HEARTBEAT']
+                if self.restart_pending else accepted)
 
     def age(self, kind, now):
         return max(0., now-self.received[kind]) if kind in self.received else None
@@ -106,7 +200,10 @@ class FCStatus:
         if mode == 'UNKNOWN' or isinstance(mode, str) and mode.startswith('Mode('):
             mode = None
         packet = empty_status(device, state=state, detail=detail, ssh_state='pass')
+        # Opaque equality tokens for UI deduplication, not cross-host timestamps
+        # or alternate freshness evidence. Repacking a snapshot cannot renew them.
         packet.update(rx_bytes=self.rx_bytes,
+            observation_ids={kind: [self.epoch, received] for kind, received in self.received.items()},
             heartbeat_age_sec=hb_age, connected=hb_age is not None and hb_age <= 2.,
             firmware=name('MAV_AUTOPILOT', hb.autopilot) if hb else None,
             mavtype=name('MAV_TYPE', hb.type) if hb else None,
@@ -114,26 +211,55 @@ class FCStatus:
             mode=mode,
             system_status=name('MAV_STATE', hb.system_status) if hb else None,
             estimator_age_sec=self.age('ESTIMATOR_STATUS', now), reset_changed=self.reset_changed)
+        sys_status = self.last.get('SYS_STATUS')
+        if sys_status is not None:
+            bits = dict(gyro=M.MAV_SYS_STATUS_SENSOR_3D_GYRO,
+                accel=M.MAV_SYS_STATUS_SENSOR_3D_ACCEL, mag=M.MAV_SYS_STATUS_SENSOR_3D_MAG,
+                baro=M.MAV_SYS_STATUS_SENSOR_ABSOLUTE_PRESSURE,
+                gps=M.MAV_SYS_STATUS_SENSOR_GPS, rc=M.MAV_SYS_STATUS_SENSOR_RC_RECEIVER,
+                battery=M.MAV_SYS_STATUS_SENSOR_BATTERY, motor_outputs=M.MAV_SYS_STATUS_SENSOR_MOTOR_OUTPUTS)
+            # Raw flags: absent/disabled is not an OK verdict; output status is not RPM.
+            packet['sensor_health'] = dict(age_sec=self.age('SYS_STATUS', now), components={
+                key: dict(present=bool(sys_status.onboard_control_sensors_present & bit),
+                    enabled=bool(sys_status.onboard_control_sensors_enabled & bit),
+                    healthy=bool(sys_status.onboard_control_sensors_health & bit))
+                for key, bit in bits.items()})
         battery_kind = max((kind for kind in ('SYS_STATUS', 'BATTERY_STATUS') if kind in self.last),
                            key=lambda kind: self.received[kind], default=None)
         if battery_kind:
             battery = self.last[battery_kind]
+            raw = dict(current_battery=battery.current_battery,
+                       battery_remaining=battery.battery_remaining)
             if battery_kind == 'SYS_STATUS':
+                raw['voltage_battery'] = battery.voltage_battery
                 voltage = battery.voltage_battery / 1000. if battery.voltage_battery != 65535 else None
             else:
+                raw.update(voltages=list(battery.voltages), voltages_ext=list(battery.voltages_ext))
                 cells = [value for value in battery.voltages if value != 65535]
-                cells += [value for value in battery.voltages_ext if value not in (0, 65535)]
+                # Extension cells exist only after ten valid base cells. A pack
+                # total in voltages[0] must not acquire stray extension voltages.
+                if len(cells) == 10:
+                    cells += [value for value in battery.voltages_ext if value not in (0, 65535)]
                 voltage = sum(cells)/1000. if cells else None
+            # Keep all values and evidence from one actual message. Never fill
+            # missing fields from the other, older battery message. Signed current
+            # other than the -1 sentinel remains an FC report, not a charging claim.
             packet['battery'] = dict(voltage_v=voltage,
                 current_a=battery.current_battery/100. if battery.current_battery != -1 else None,
                 remaining_pct=battery.battery_remaining if 0 <= battery.battery_remaining <= 100 else None,
-                age_sec=self.age(battery_kind, now))
+                age_sec=self.age(battery_kind, now), source_message=battery_kind,
+                source_message_id=M.MAVLINK_MSG_ID_SYS_STATUS if battery_kind == 'SYS_STATUS'
+                    else M.MAVLINK_MSG_ID_BATTERY_STATUS,
+                source_system_id=battery.get_srcSystem(), source_component_id=battery.get_srcComponent(),
+                battery_id=battery.id if battery_kind == 'BATTERY_STATUS' else None,
+                raw_fields=raw)
         attitude = self.last.get('ATTITUDE')
         if attitude:
             packet['attitude'] = {axis+'_deg': math.degrees(value) if number(value) is not None else None
                                   for axis, value in ((axis, getattr(attitude, axis))
                                                       for axis in ('roll', 'pitch', 'yaw'))}
             packet['attitude']['age_sec'] = self.age('ATTITUDE', now)
+            packet['attitude']['source_time_boot_ms'] = attitude.time_boot_ms
         estimator = self.last.get('ESTIMATOR_STATUS')
         if estimator:
             flags = estimator.flags
@@ -159,7 +285,87 @@ class FCStatus:
                 valid = valid and usable_odometry(position)
             packet['position'] = dict(frame='LOCAL_NED', xyz_m=xyz, velocity_m_s=velocity,
                                       age_sec=age, valid=bool(valid), reset_counter=reset)
+        self.add_geographic_status(packet, now)
         return packet
+
+    def add_geographic_status(self, packet, now):
+        """Read-only display estimates, never flight permission or a new home."""
+        if self.restart_pending:
+            packet['home_relative']['reason'] = 'fc_restart_unconfirmed'
+            return
+        M = self.M
+        gps = self.last.get('GPS_RAW_INT')
+        if gps:
+            fix_name = M.enums['GPS_FIX_TYPE'].get(gps.fix_type) if 0 <= gps.fix_type <= 8 else None
+            age = self.age('GPS_RAW_INT', now)
+            geo = geographic_position(gps.lat, gps.lon, gps.alt)
+            packet['gps'] = dict(fix_type=gps.fix_type if fix_name else None,
+                fix_name=fix_name.name if fix_name else None,
+                satellites=gps.satellites_visible if gps.satellites_visible != 255 else None,
+                hdop=gps.eph/100. if gps.eph != 65535 else None,
+                vdop=gps.epv/100. if gps.epv != 65535 else None,
+                # Zero-filled MAVLink 1/absent extensions do not mean perfect accuracy.
+                horizontal_accuracy_m=gps.h_acc/1000. if 0 < gps.h_acc < 4294967295 else None,
+                vertical_accuracy_m=gps.v_acc/1000. if 0 < gps.v_acc < 4294967295 else None,
+                age_sec=age, valid=bool(3 <= gps.fix_type <= 8 and age <= 2.
+                    and gps.time_usec > 0 and all(value is not None for value in geo.values())))
+        home = self.last.get('HOME_POSITION')
+        if home:
+            geo = geographic_position(home.latitude, home.longitude, home.altitude)
+            packet['home'] = dict(geo, age_sec=self.age('HOME_POSITION', now),
+                valid=all(value is not None for value in geo.values()))
+        position = self.last.get('GLOBAL_POSITION_INT')
+        if position:
+            geo = geographic_position(position.lat, position.lon, position.alt)
+            age = self.age('GLOBAL_POSITION_INT', now)
+            estimator = self.last.get('ESTIMATOR_STATUS')
+            if estimator is not None:
+                # A raw GPS fix must not override a fused estimator's invalid status.
+                flags = estimator.flags
+                absolute_valid = bool(packet['estimator_age_sec'] <= 2.
+                    and flags & M.ESTIMATOR_POS_HORIZ_ABS and flags & M.ESTIMATOR_POS_VERT_ABS
+                    and not flags & (M.ESTIMATOR_CONST_POS_MODE | M.ESTIMATOR_GPS_GLITCH))
+                evidence_age = packet['estimator_age_sec']
+            else:
+                absolute_valid = bool(packet['gps'] and packet['gps']['valid'])
+                evidence_age = packet['gps']['age_sec'] if packet['gps'] else age
+            if not all(value is not None for value in geo.values()) or position.time_boot_ms == 0:
+                reason = 'global_position_invalid'
+            elif age > 2.:
+                reason = 'global_position_stale'
+            elif not absolute_valid:
+                reason = 'global_position_unconfirmed'
+            else:
+                reason = 'ok'
+            packet['global_position'] = dict(geo,
+                relative_altitude_m=position.relative_alt/1000.
+                    if position.relative_alt not in (-2147483648, 2147483647) else None,
+                ground_speed_m_s=math.hypot(position.vx, position.vy)/100.,
+                vertical_speed_m_s=-position.vz/100.,  # Display positive-up; MAVLink vz is down.
+                heading_deg=position.hdg/100. if 0 <= position.hdg < 36000 else None,
+                age_sec=max(age, evidence_age), source_age_sec=age,
+                valid=reason == 'ok', reason=reason)
+        home, position = packet['home'], packet['global_position']
+        relative = packet['home_relative']
+        if home is None:
+            return
+        if not home['valid']:
+            relative['reason'] = 'home_invalid'
+        elif position is None:
+            relative['reason'] = 'global_position_unavailable'
+        else:
+            # A later UI repaint must age the validity evidence as well as position.
+            evidence = (packet['estimator_age_sec'] if 'ESTIMATOR_STATUS' in self.last
+                else packet['gps']['age_sec'] if packet['gps'] else position['age_sec'])
+            relative['age_sec'] = max(position['age_sec'], evidence)
+            if not packet['connected']:
+                relative['reason'] = 'fc_stale'
+            elif not position['valid']:
+                relative['reason'] = position['reason']
+            else:
+                relative.update(horizontal_distance_m=horizontal_distance(home, position),
+                    altitude_m=position['altitude_msl_m']-home['altitude_msl_m'],
+                    valid=True, reason='ok')
 
 
 class TelemetryForwarder:
@@ -202,19 +408,22 @@ class TelemetryForwarder:
 
 class TelemetryReceiver:
     """A query nonce gates RF data; no SSH observation enters this parser."""
-    def __init__(self, settings, nonce):
+    def __init__(self, settings, nonce, *, sequences=(0,)):
         from pymavlink.dialects.v20 import common as M
         self.parser = M.MAVLink(None)
         self.parser.robust_parsing = True
         self.status = FCStatus(settings['system_id'], settings['component_id'])
         self.nonce, self.session_confirmed = nonce, False
+        self.last_ping_received_at = None
+        self.sequences = tuple(sequences)
         self.rx_bytes = self.fc_messages = 0
 
     def feed(self, payload, now):
         self.rx_bytes += len(payload)
         for message in self.parser.parse_buffer(payload) or ():
-            if preflight.ping_matches(message, self.nonce, 0):
+            if any(preflight.ping_matches(message, self.nonce, sequence) for sequence in self.sequences):
                 self.session_confirmed = True
+                self.last_ping_received_at = now
             elif (self.session_confirmed and message.get_type() in RF_RATES
                     and (message.get_srcSystem(), message.get_srcComponent()) == self.status.source):
                 self.fc_messages += len(self.status.feed(bytes(message.get_msgbuf()), now))
@@ -306,6 +515,67 @@ def bridge_reply(process, *, timeout=4.5):
 
 
 def run_telemetry(args):
+    """Query an already-running Pi relay over local RF only, without SSH."""
+    settings = fc_settings(args.execution_config)
+    receiver = TelemetryReceiver(settings, secrets.randbits(63) or 1)
+    watch = getattr(args, 'watch', False)
+    radio_tx_bytes = 0
+
+    def report(state=None, detail='FC → Pi → RF 수신 · 비행 승인 아님'):
+        now = time.monotonic()
+        packet = receiver.status.snapshot(now, settings['device'], detail=detail)
+        ping_age = None if receiver.last_ping_received_at is None else now-receiver.last_ping_received_at
+        # Parsing trusts the nonce for this port session. A displayed round trip
+        # requires a recent reply; continued one-way FC frames do not prove it.
+        session_fresh = state != 'fail' and ping_age is not None and 0. <= ping_age <= 4.
+        packet.update(transport='telemetry', ssh_state='disabled',
+            fc_port_state=state or ('pass' if packet['connected'] else 'unknown'),
+            remote_bridge_state='fail' if state == 'fail' else 'ready' if session_fresh else 'unknown',
+            telemetry_device=args.telemetry_device, telemetry_baud=args.telemetry_baud,
+            radio_rx_bytes=receiver.rx_bytes, radio_tx_bytes=radio_tx_bytes,
+            radio_fc_messages=receiver.fc_messages, radio_session_confirmed=session_fresh,
+            radio_session_age_sec=ping_age, radio_observation_id=receiver.last_ping_received_at,
+            age_basis='local_radio_receipt_not_fc_capture')
+        emit(packet)
+
+    try:
+        state, detail, _ = preflight.port_readiness(args.telemetry_device)
+        if state != 'pass':
+            report('fail', detail)
+            return 0
+        with preflight.open_radio(args.telemetry_device, args.telemetry_baud) as radio:
+            radio.reset_input_buffer()
+            M = receiver.status.M
+            codec = M.MAVLink(None, srcSystem=preflight.LOCAL_ID, srcComponent=preflight.COMPONENT)
+            marker = M.MAVLink_ping_message(receiver.nonce, 0, preflight.REMOTE_ID, preflight.COMPONENT).pack(codec)
+            started, next_ping, next_emit = time.monotonic(), 0., 0.
+            while watch or time.monotonic()-started < 3.:
+                now = time.monotonic()
+                if now >= next_ping:
+                    written = radio.write(marker)
+                    if written != len(marker):
+                        raise OSError('partial_radio_write')
+                    radio_tx_bytes += written
+                    next_ping = now+.5
+                receiver.feed(radio.read(4096), time.monotonic())
+                now = time.monotonic()
+                # Bounded probes suppress their empty startup collector. A watch
+                # has no restart gap and reports unknown too, so the UI can tell
+                # an alive reader with absent FC data from a hung process.
+                if (now >= next_emit and (watch or receiver.session_confirmed
+                        and 'HEARTBEAT' in receiver.status.last)):
+                    report()
+                    next_emit = now+.5
+        report(detail=('FC → Pi → RF 수신 완료 · 비행 승인 아님' if receiver.fc_messages else
+            'Pi RF 연결됨 · FC 상태 미수신' if receiver.session_confirmed else 'Pi RF 응답 미수신'))
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError) as error:
+        report('fail', 'RF 상태 조회 실패 · '+type(error).__name__)
+        return 1
+
+
+def run_telemetry_ssh(args):
+    """Legacy explicit diagnostic API; normal status never starts SSH."""
     settings, remote_radio = fc_settings(args.execution_config), remote_radio_settings(args)
     receiver = TelemetryReceiver(settings, secrets.randbits(63) or 1)
     device, ssh_state, bridge_state = settings['device'], 'unknown', 'unknown'
@@ -445,8 +715,13 @@ def bootstrap():
 
 
 def run(args):
-    if getattr(args, 'transport', 'ssh') == 'telemetry':
+    if getattr(args, 'transport', 'telemetry') == 'telemetry':
         return run_telemetry(args)
+    raise ValueError('SSH_disabled_use_persistent_RF_relay')
+
+
+def run_ssh(args):
+    """Legacy explicit API only; the normal command and UI never invoke this."""
     settings = fc_settings(args.execution_config)
     argv = preflight.ssh_args(args.pi_host, args.telemetry_device, args.telemetry_baud, '--remote-status')
     argv[-1] += ' ' + shlex.join(['--fc-settings', json.dumps(settings, separators=(',', ':'))])
@@ -470,7 +745,9 @@ def main(argv=None):
     parser.add_argument('--pi-host', default='balloon-pi')
     parser.add_argument('--telemetry-device', default=preflight.DEFAULT_DEVICE)
     parser.add_argument('--telemetry-baud', type=int, default=57600)
-    parser.add_argument('--transport', choices=('ssh', 'telemetry'), default='ssh')
+    parser.add_argument('--transport', choices=('telemetry',), default='telemetry')
+    parser.add_argument('--watch', action='store_true',
+        help='Keep the local RF receiver open until interrupted')
     parser.add_argument('--pi-telemetry-device')
     parser.add_argument('--pi-telemetry-baud', type=int)
     parser.add_argument('--execution-config')
@@ -484,13 +761,15 @@ def main(argv=None):
     remote_requested = args.remote_status or args.remote_telemetry
     if remote_requested and args.execution_config or args.fc_settings and not remote_requested:
         parser.error('FC settings are remote-only; execution config is local-only')
+    if remote_requested and args.watch:
+        parser.error('--watch is local-only')
 
     def cancel(signum, frame):
         raise KeyboardInterrupt()
 
     previous = {sig: signal.signal(sig, cancel) for sig in
                 (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGALRM)}
-    signal.alarm(6 if remote_requested else 10)
+    signal.alarm(0 if args.watch else 6 if remote_requested else 10)
     try:
         if remote_requested:
             settings = validate_fc(json.loads(args.fc_settings)) if args.fc_settings else fc_settings()
@@ -499,15 +778,16 @@ def main(argv=None):
             return remote(settings)
         return run(args)
     except KeyboardInterrupt:
-        return 130
+        # open_radio's context has closed before a clean UI ownership handoff.
+        return 0 if args.watch else 130
     except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError, subprocess.TimeoutExpired) as error:
         if args.remote_telemetry:
             emit(dict(event='rf_bridge', state='fail', detail='RF 중계 실패 · '+type(error).__name__))
         else:
             packet = empty_status(state='fail', ssh_state='pass' if args.remote_status else 'fail',
                                   detail='FC 상태 수신 실패 · '+type(error).__name__)
-            if args.transport == 'telemetry':
-                packet.update(transport='telemetry', remote_bridge_state='fail',
+            if args.transport == 'telemetry' and not args.remote_status:
+                packet.update(transport='telemetry', ssh_state='disabled', remote_bridge_state='fail',
                     telemetry_device=args.telemetry_device, telemetry_baud=args.telemetry_baud,
                     radio_rx_bytes=0, radio_tx_bytes=0, radio_fc_messages=0, radio_session_confirmed=False,
                     age_basis='local_radio_receipt_not_fc_capture')

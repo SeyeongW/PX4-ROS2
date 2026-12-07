@@ -12,10 +12,29 @@
 | [`ground/`](ground/README.md) | 지상 짐벌 영상·탐지·좌표·경로 UI와 시뮬레이션 |
 | [`drone/`](drone/) | Pi 온보드 통신·비행 제어·Hailo/PiCamera2 탐지 코드 |
 
-드론 영상은 지상 UI로 수신하지 않습니다. [`drone/detector.py`](drone/detector.py)의
-`--display`는 Pi 로컬 디버그 창이며, UDP로는 검출 여부·중심 오프셋·반지름 16바이트만
-전송합니다. 노트북 영상 송출 기능은 아닙니다. 실제 4로터 테일시터 FC 설정·공통 좌표
-교정·비행 준비 검증은 남아 있습니다.
+`balloon-station`의 상태·경로·명령 통신은 **RF 텔레메트리 전용**입니다.
+Pi에 먼저 [`drone/run_telemetry_relay.sh`](drone/run_telemetry_relay.sh)를 실행해야 하며,
+이 명령은 SSH로 자동 설치하거나 프로그램을 시작하지 않습니다. Pi Hailo/HEF 탐지는 별도 로컬
+프로그램이며 실시간 내부 영상은 RF로 전송하지 않습니다. 실제 4로터 테일시터 FC 설정·
+공통 좌표 교정·비행 준비 검증은 남아 있습니다.
+
+## UI 소스 위치
+
+실기체 관제 UI는 **[`ground/balloon_locator/balloon_locator/`](ground/balloon_locator/balloon_locator/)**에
+있습니다. 메인 화면을 수정할 때는 [`hardware_ui.py`](ground/balloon_locator/balloon_locator/hardware_ui.py)의
+`StationDashboard`부터 확인합니다.
+
+| 파일 | 담당 화면·기능 |
+|---|---|
+| [`hardware_ui.py`](ground/balloon_locator/balloon_locator/hardware_ui.py) | 전체 배치, 짐벌 영상, 2D·3D 경로, 순찰·좌표 락·출발 버튼 |
+| [`station_status_ui.py`](ground/balloon_locator/balloon_locator/station_status_ui.py) | FC·Pi·RF 연결 상태, 수평계, 배터리·GPS·HOME 거리/고도 |
+| [`airframe_status_ui.py`](ground/balloon_locator/balloon_locator/airframe_status_ui.py) | 오른쪽 기체 도면, 부품·모터 상태 색상 |
+| [`station_execution_ui.py`](ground/balloon_locator/balloon_locator/station_execution_ui.py) | 경로 실행 요청·진행 상태 |
+| [`station_rtl_ui.py`](ground/balloon_locator/balloon_locator/station_rtl_ui.py) | RTL 복귀 요청·응답 상태 |
+| [`station_display_filter.py`](ground/balloon_locator/balloon_locator/station_display_filter.py) | 10초 상태 집계와 수치 표시용 선형 보간 |
+
+실행 스크립트는 **[`ground/tools/run_field_station.sh`](ground/tools/run_field_station.sh)**입니다.
+저장소 루트에서 아래 명령을 사용하면 영상·탐지 프로세스와 UI를 함께 시작합니다.
 
 ## 바로 실행하기
 
@@ -32,12 +51,27 @@ balloon-station
 
 두 명령 중 **하나만** 실행합니다. 기본값은 1080p/30FPS 입력 요청, 설치된 GPU 환경 우선,
 짐벌 정지 상태입니다. UI에서 **연결 점검 → 순찰 → 좌표 락 · 5.5×** 순서로 조작합니다.
-영상은 왼쪽, XY 평면·거리/고도·고정 시점 XYZ 경로는 오른쪽에 표시합니다.
-경로 아래의 기체 상태창은 FC의 MAVLink 수신값을 표시합니다. 기본 수신 경로는
-**FC USB → Pi → 텔레메트리(RF) → 노트북**입니다. SSH는 Pi 중계 시작·종료와 상태 확인에
-사용하며, RF로 데이터가 들어오지 않으면 SSH 측정값으로 대신하지 않습니다.
-SSH·FC USB·MAVLink heartbeat를 각각 표시합니다. 재조회 중에는 마지막 수치를
-`이전 N초 전`으로 남기며, 현재 연결·위치 유효성 및 출발 판단과 구분합니다.
+Pi 중계가 없으면 영상 관제는 계속 열리며 RF 상태는 미수신으로 표시합니다.
+왼쪽에는 크기를 줄인 짐벌 영상과 XY 평면·거리/고도·고정 시점 XYZ 경로를 묶습니다.
+오른쪽에는 기체 도면·FC 수평계·모드·ARM·배터리·GPS·위치를 크게 표시하고,
+그 아래 **HOME 수평 직선거리/상대고도**를 큰 숫자로 표시합니다.
+사용자 원본 STL을 상부 사선으로 내려다본 고정 도면과 내부 부품의 투시 개략 박스를 표시합니다.
+상태는10초마다 표시를 갱신하며 해당 구간에 유효 응답이1회 이상이면 초록, 미수신이면 주황입니다.
+확인된 이상은 즉시 빨강으로 표시합니다. P1–P4는 도면 위치이며
+실제 FC 모터 번호 매핑과 개별 ESC 피드백이 없어 주황으로 표시합니다. 내부 박스는 실제
+장착 위치나 배선을 보증하지 않습니다. 도면은 한 번만 그려 재사용하며 실물 UI는 최대화해 열립니다.
+수신 경로는 **FC USB/UART → Pi 상시 중계 → RF → 노트북**입니다.
+HOME 거리는 누적 비행거리가 아니며 카메라 원점과도 다릅니다. ESC 실측 메시지가 없으면
+모터 상태는 `실측 미수신`으로 표시합니다. 연속 수치는 새 수신값까지 0.4초 선형 보간하며,
+수신 공백에는 마지막 수치를 고정하고 흐린 색으로 구분합니다. `이전`·경과시간 문구는
+툴팁에만 표시하며 외삽하지 않습니다. 상태 수신은 한 RF 포트·세션을 유지하는 연속 방식이며,
+3초마다 닫고 다시 열지 않습니다. 처음10초는 수신 대기이며, 같은 원본의 반복 표시는 새 수신으로
+세지 않습니다. 명령 전송 시에만 포트를 넘기고 끝나면 수신을 재개합니다.
+GPS는 FIX·위성 수·HDOP를 함께 표시합니다. 누락된 GPS/HOME은 Pi에서 제한된 단발 조회를
+하며, 수신되지 않은 값은 `—`로 둡니다. 보간·표시 이력은 FC 위치 유효성이나 실행 조건에 사용하지 않습니다.
+**RTL · 복귀**는 명시적으로 눌렀을 때 FC의 복귀 명령을 요청합니다.
+명령 ACK와 실제 AUTO.RTL 모드 관측을 구분하며 착륙 완료를 뜻하지 않습니다.
+실행 중 RTL로 넘기면 이전 경로·STOP/LAND 루프가 복귀를 덮어쓰지 않습니다.
 상단 `FC 준비 미완료`는 USB 연결 실패와 같지 않습니다.
 연결 상태와 경로 조건은 **상세**에서 봅니다.
 카메라 아래 **풍선 지름 → 적용**에서 실제 가로폭(cm)을 입력합니다. 현재 기본값은20cm이며,
@@ -64,7 +98,7 @@ SSH·FC USB·MAVLink heartbeat를 각각 표시합니다. 재조회 중에는 �
 
 | 할 일 | 명령 또는 UI 조작 | 범위 |
 |---|---|---|
-| 영상·SSH·텔레메트리·FC 수신 점검 | UI의 **연결 점검** | 링크별 결과를 구분. FC 수신 점검은 비행 명령을 보내지 않음 |
+| 영상·Pi RF 중계·FC 수신 점검 | UI의 **연결 점검** | 링크별 결과를 구분. FC 수신 점검은 비행 명령을 보내지 않음 |
 | Pi·RF 경로 송수신 시험 | **상세 → 통신 시험 → 시험 경로 준비 → 모의 출발** | 실제 Pi·RF 필요. 모의 위치·시험 상태만 사용하며 FC를 구동하지 않음 |
 | 장비 없이 계산·시험 프로토콜 검사 | [로컬 모의 검사 명령](ground/README.md#터미널에서-연결-점검과-로컬-모의-검사) | 합성 입력 검사이며 실제 통신·비행 검증과 다름 |
 | 카메라 센서 시뮬레이션 | 아래 `run_sensor_sim.sh` | Gazebo 영상·좌표 검사, PX4 및 실물 장치 없음 |
@@ -86,7 +120,7 @@ bash ground/tools/run_sensor_sim.sh --seed 42 --radius 50 \
 
 ## 진행 현황
 
-**2026-12-06 업데이트. 이전 공개 기준: [b61fc25](https://github.com/SeyeongW/PX4-ROS2/commit/b61fc250e6096bca70a9ca700eb79f23e05ef16d).**
+**2026-12-07 업데이트. 이전 공개 기준: [b61fc25](https://github.com/SeyeongW/PX4-ROS2/commit/b61fc250e6096bca70a9ca700eb79f23e05ef16d).**
 실물 관측·짐벌 추적·추정 경로 표시와 모의 명령 전달을 구현했습니다.
 교정된 실물 좌표로 실제 테일시터를 출발시키는 단계는 아직 완료하지 않았습니다.
 
@@ -97,8 +131,8 @@ bash ground/tools/run_sensor_sim.sh --seed 42 --radius 50 \
 | 짐벌 | SIYI A8 mini USB-UART 제어, 순찰→중앙 조준→3배 추적→사용자 좌표 락·5.5배 추적. 표적 유실 조건에 따라 3배 재탐색. 고배율 미세 보정과 반복 순찰 후 락 상태 전환 보완 |
 | 짧은 미탐 | 동일한 확정 표적·유효 움직임 보정·신선 영상일 때 3배의 실제 검출 3회를 0.8초 창에서 누적. 확인 기억과 락 의도를 마지막 실제 검출부터 최대 0.8초 유지. 미탐은 회전·새 줌·거리 측정 또는 기억 시각 갱신의 근거로 사용하지 않음 |
 | 좌표·경로 | 원본 박스·풍선 지름·줌·짐벌 자세로 추정. 표시용 목표를 정수m로 채택하고 마지막 채택 원본값에서5m 이내 변화는 유지. 최신 후보 확인100Hz·경로 생성 최대1Hz, 5.5배 락 직후 첫 관측은 즉시 계산 시도. 교정된 UKF·실제 명령 경로는 별도 흐름 |
-| 관제 UI | 왼쪽 짐벌 영상·지름(cm) 입력, 오른쪽 XY·거리/고도·시점 고정 XYZ 그래프. USB 화면은 최신 영상을 유지하고 화면용 박스만 최대250ms 지연을 허용해 시차 표시. 아래에 Pi/FC·ARM·모드·배터리·자세·LOCAL_NED 위치/속도 상태. 락 진행과 출발 불가 이유 표시 |
-| 연결 점검 | 영상·네트워크(Wi-Fi 또는 유선LAN)·SSH·시간차·RF 왕복·FC 수신을 구분. FC 상태는 기본 **FC USB→Pi→RF→노트북** 경로로 수신하며 SSH는 중계 시작·종료 관리에 사용 |
+| 관제 UI | 왼쪽 짐벌 영상·지름(cm) 입력과 XY·거리/고도·시점 고정 XYZ 그래프, 오른쪽 확대 기체 도면·상태. USB 화면은 최신 영상을 유지하고 화면용 박스만 최대250ms 지연을 허용해 시차 표시. 아래에 수평계·HOME 거리/고도·GPS·Pi/FC·ARM·모드·배터리·LOCAL_NED 상태. 락 진행과 출발 불가 이유 표시 |
+| 연결 점검 | 영상·RF 왕복·FC 수신 점검. 네트워크/SSH/호스트 시계 검사는 사용하지 않음. Pi 상시 중계 설치·시작은 별도 필요 |
 | 명령 전달 | 경로 준비·해시/ACK 대조·출발·중지 상태 전환 구현. 실물 Pi/RF의 합성 경로 시험과 가상 FC의 전체 흐름 검증 완료. 실제 비행은 별도 승인·설정·현재 FC 상태 검사를 요구 |
 
 관련 구현: [영상·탐지](ground/balloon_locator/balloon_locator/usb_balloon_tracker.py),
@@ -109,6 +143,22 @@ bash ground/tools/run_sensor_sim.sh --seed 42 --radius 50 \
 [FC 상태 수신](ground/balloon_locator/balloon_locator/station_live_status.py).
 
 ### 최근 검증 결과
+
+**2026-12-07 RF 전용 전환:** 상태·사전점검·경로 준비·모의 명령·선택 실행·RTL을 Pi 상시
+중계에 연결했습니다. 수평계·HOME 거리/고도·GPS 표시를 추가했습니다. 가상 FC/직렬 포트와
+화면 회귀검사 후 사용자 추가 지시에 따라 SSH로 Pi에 설치했습니다. 실제 RF PING 5/5 응답(손실0/5, RTT중앙201.08ms), FC 상태32메시지/3초 수신을 확인했습니다. 합성 경로32점과 모의 START/HOLD도 실제 RF에서 ACK를 받았습니다. 실제 RTL·비행은 실행하지 않았습니다.
+기체 도면 추가 후 재조회에서도 FC 상태27메시지/3초와 자이로·가속도 health를 수신했습니다.
+GPS/HOME·개별 ESC 피드백은 미수신이며 실제 비행 준비 완료를 뜻하지 않습니다.
+후속 상태·선형 보간·중계 회귀186개와 화면 배치27개가 통과했습니다. 최신 중계 배포 후
+단독 RF 조회에서 FC33메시지/4416B를 받았으며 GPS/HOME은 여전히 미수신입니다.
+배터리는 FC의 BATTERY_STATUS 보고15.217V·2.87A·잔량 추정61%이며, 배터리 센서의
+present/enabled가 false여서 실측 정확도·교정 완료를 뜻하지 않습니다.
+이후 상태 표시를10초 구간으로 변경하고 UI 회귀검사176개를 통과했습니다.
+실제 단독 RF22.5초 검사에서는 FC245메시지·33013B를 받았고, 상태 보고45회의 최대 간격은
+0.537초였습니다.10.01초에 Pi·RF·FC가 정상으로 전환한 뒤 표시가 유지됐습니다.
+이 결과는 단시간 수신·표시 검사이며 실제 비행이나 야외 통신 품질 검증은 아닙니다.
+아래의 과거 SSH 연결 기록은 당시 결과이며 현재 운용 방식의 검증으로 취급하지 않습니다.
+
 
 아래 개수는 **각 변경 시점의 검사 범위**입니다. 공통 검사가 포함되어 있으므로 행끼리
 합산한 숫자를 전체 테스트 수로 사용하지 않습니다. 문서 갱신을 위해 실험을 다시 실행한 것은 아닙니다.
@@ -177,7 +227,7 @@ bash ground/tools/run_sensor_sim.sh --seed 42 --radius 50 \
 최신 재가동 점검에서는 관제 UI를 다시 열어 짐벌 영상1920×1080을8.02초 동안229프레임
 수신했고, 영상 내용 변화·짐벌 연결·3배 추적 상태를 확인했습니다. 노트북 RF USB는 인식되지만
 Pi SSH 이름 해석과 이전 IP 접근은 실패했습니다. 이번 RF 왕복·FC 상태 중계·실제 출발은 미검증입니다.
-GPS 메시지 중계는 준비돼 있지만 위경도·fix·위성수 상태 출력과 UI 연결은 남아 있습니다.
+이 당시 GPS 상태 UI 연결은 미완료였습니다. 현재 FIX·위성 수·HDOP 표시는 위의 최신 RF 전용 구성에 포함됩니다.
 
 ## 현재 패키지 구조
 
@@ -187,7 +237,7 @@ PX4-ROS2/
 │   ├── tools/                    # 실물 UI·센서/비행 시뮬·빌드 실행기
 │   ├── balloon_locator/
 │   │   ├── balloon_locator/      # USB 입력, OpenCV/YOLO·ROI, 짐벌, 좌표·경로, UI
-│   │   │                         # station_*·field_*: SSH/RF와 선택형 Pi/FC 실행
+│   │   │                         # station_*·field_*: RF 상태·명령과 선택형 Pi/FC 실행
 │   │   ├── config/               # 실측 교정·현장/실행 설정 템플릿, 시뮬 설정
 │   │   ├── launch/               # ROS 실행 구성
 │   │   └── test/                 # 계산·UI·모의 통신/FC 회귀 검사
@@ -197,9 +247,9 @@ PX4-ROS2/
 ```
 
 `drone/`의 기존 온보드·테일시터 실행기와 현재 지상국의 선택형 Pi/FC 실행 모드는 별도입니다.
-지상국의 `station_*` 코드는 필요할 때 SSH로 Pi에 임시 실행하며, `field_fc_link`는
-`drone/common.py`의 MAVLink 도구를 재사용합니다. 폴더가 나뉘었다고 모든 Pi 코드가 자동
-설치·실행되는 것은 아닙니다.
+Pi의 `station_relay`가 FC tty와 RF tty를 각각 독점하고 `field_fc_link`는
+`drone/common.py`의 MAVLink 도구를 재사용합니다. 포트 역할은 명시하며 tty 번호 순서를
+가정하지 않습니다. 현재 Pi에는 별도 release로 중계를 설치했고 `balloon-relay.service`를 실행·자동 시작 설정했습니다. 다른 Pi에 대한 자동 배포 기능은 없습니다.
 
 ```mermaid
 flowchart LR
@@ -212,14 +262,14 @@ flowchart LR
     camera -.->|"자세·줌 응답"| calibrated
     rough --> ui["관제 UI: 영상·2D/3D 경로·연결 상태"]
     calibrated --> ui
-    ui <-->|"SSH: 점검·MAVLink 상태 수신·임시 실행"| pi["Raspberry Pi"]
+    ui <-->|"RF: Pi PING·FC 상태·명령 응답"| pi["Raspberry Pi 상시 중계"]
     calibrated --> gate["현장/실행 설정·FC 상태·사용자 승인 검사"]
     gate <-->|"RF 텔레메트리: 경로·ACK·상태"| pi
     pi <-->|"USB / MAVLink: 상태 수신·선택형 MC 실행"| fc["PX4 FC"]
 ```
 
 화살표는 코드의 연결 관계입니다. 실제 통신 성공·교정 정확도·테일시터 비행 준비를 뜻하지
-않습니다. SSH와 RF 텔레메트리는 별개이며, 표시용 추정 경로는 실행 승인 검사로 전달되지 않습니다.
+않습니다. 현재 운용 경로는 SSH를 사용하지 않으며 표시용 추정 경로는 실행 승인 검사로 전달되지 않습니다.
 
 ## 시뮬레이션 조건과 기존 결과
 
@@ -279,7 +329,7 @@ cd PX4-ROS2/ground
 ## 남은 작업
 
 1. **실물 연결 재검증:** 영상·짐벌·Pi·RF·FC를 연결해 상태창 수신, 조회 중 포트 인계,
-   단절/재연결과 중지 응답을 확인합니다. SSH 성공과 RF 성공은 각각 확인합니다.
+   단절/재연결과 중지 응답을 확인합니다. 새 Pi 상시 중계는 실제 FC 상태 수신까지 확인했으며, 야외 거리·단절복구 검증은 남아 있습니다.
 2. **카메라·공통 좌표 교정:** 실제 풍선 지름과 줌별 카메라 교정값, 카메라/FC 원점·방위·고도
    관계를 측정합니다. 수동 출발점 `[3,0,-1]m`는 FC 측위값이 아닙니다. 호스트 시간 동기화와
    노출 시각의 자세/좌표 신선도도 검증해야 합니다.

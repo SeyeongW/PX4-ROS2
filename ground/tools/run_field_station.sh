@@ -5,6 +5,8 @@ station_script="$(readlink -f -- "${BASH_SOURCE[0]}")"
 station_root="$(cd -- "$(dirname -- "$station_script")/.." && pwd)"
 # Desktop launches have no terminal. Keep known dependency/duplicate errors visible.
 export BALLOON_LAUNCH_GUI_ERRORS="${BALLOON_LAUNCH_GUI_ERRORS:-1}"
+# RF-only operation: never start the legacy SSH camera preview.
+export BALLOON_ONBOARD_PREVIEW=0
 gimbal_device="${BALLOON_GIMBAL_DEVICE:-/dev/serial/by-id/usb-Silicon_Labs_CP2102_USB_to_UART_Bridge_Controller_0001-if00-port0}"
 capture_size=(--width 1920 --height 1080)
 profile_args=()

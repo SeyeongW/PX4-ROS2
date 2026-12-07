@@ -61,7 +61,8 @@ def test_defaults_keep_display_mirror_separate_from_camera_input():
     assert arguments(['--mode', 'usb', '--no-mirror-view']).mirror_view is False
     assert arguments(['--mode', 'ethernet']).aiming_topic == '/balloon/aiming_target'
     assert arguments(['--mode', 'usb']).status_transport == 'telemetry'
-    assert arguments(['--mode', 'usb', '--status-transport', 'ssh']).status_transport == 'ssh'
+    with pytest.raises(SystemExit):
+        arguments(['--mode', 'usb', '--status-transport', 'ssh'])
 
 
 def pump_until(predicate, timeout=2.):
@@ -83,11 +84,11 @@ def test_field_layout_uses_only_gimbal_video_with_collapsed_details(screen, mode
     node, window = screen(mode)
     window.resize(1366, 768)
     QtWidgets.QApplication.processEvents()
-    assert .35 * window.width() < window.camera_label.width() < .5 * window.width()
+    assert 280 <= window.camera_label.width() < .45 * window.width()
     assert window.camera_label.width() / window.camera_label.height() == pytest.approx(16 / 9, abs=.02)
     assert window.field_path.isVisible()
     assert window.field_splitter.orientation() == QtCore.Qt.Horizontal
-    assert window.field_splitter.widget(1).isAncestorOf(window.field_path)
+    assert window.field_splitter.widget(0).isAncestorOf(window.field_path)
     assert window.field_path.canvas.visibleRegion().boundingRect() == window.field_path.canvas.rect()
     assert not window.onboard_panel.isVisible()
     topics = {subscription.topic_name for subscription in node.subscriptions}
@@ -100,7 +101,7 @@ def test_field_layout_uses_only_gimbal_video_with_collapsed_details(screen, mode
     assert window.static_buttons['static_launch'].isVisible()
     assert not window.static_buttons['static_launch'].isEnabled()
     assert not window.table.isVisible()
-    assert window.camera_label.height() > 250
+    assert window.camera_label.height() >= 157
     window.details_button.click()
     assert window.field_details.isVisible()
     assert window.field_details.tabText(1) == '경로 조건'
@@ -371,7 +372,7 @@ def test_clock_skew_is_visible_separately_from_successful_ssh_and_rf(screen):
     window.details_button.setChecked(True)
     window.field_details.setCurrentIndex(0)
     window._refresh_connection_checks()
-    assert window.connection_labels['ssh'].text() == 'Pi SSH 확인'
+    assert window.connection_labels['ssh'].text() == 'SSH 확인'
     assert window.connection_labels['telemetry'].text() == '텔레메트리 확인'
     assert window.connection_labels['clock'].text() == '시간차 실패'
     assert '+6000~+6100' in window.check_detail_labels['clock'].text()
@@ -716,7 +717,8 @@ def test_projected_3d_ticks_return_when_more_space_is_available(screen):
     axes = (plot.xyz.xaxis, plot.xyz.yaxis, plot.xyz.zaxis)
     small_counts = [len(axis.get_majorticklocs()) for axis in axes]
     limits = (plot.xyz.get_xlim(), plot.xyz.get_ylim(), plot.xyz.get_zlim())
-    window.resize(1440, 900)
+    # The media column is now 40%; use the actual full-screen viewport for expansion.
+    window.resize(2528, 1525)
     window.details_button.setChecked(False)
     QtWidgets.QApplication.processEvents()
     plot.canvas.draw()
@@ -853,7 +855,7 @@ def test_failed_and_aged_checks_never_hide_local_video_or_disable_stop_unlock(sc
     window.preflight.results['ssh']['state'] = 'fail'
     window.preflight.completed_at = checked
     window.refresh()
-    assert window.connection_labels['ssh'].text() == 'Pi SSH 실패'
+    assert window.connection_labels['ssh'].text() == 'SSH 실패'
     assert window.camera_label.pixmap() is not None
     assert window.static_buttons['static_abort'].isEnabled()
     assert window.static_buttons['static_unlock'].isEnabled()
@@ -1301,7 +1303,7 @@ def test_prepare_exact_expired_fixed_path_receipt_never_approves_flight(screen):
     assert window.prepare.success
     assert window.prepare_summary.text().startswith('Pi 수신·경로 일치 확인 · 비행 미준비 / 종료 후 보관 안 함')
     assert f"경로 {window.prepare.result['payload_bytes_per_sec']:.0f} B/s · 업로드 2.00 s" in window.prepare_summary.text()
-    assert 'SSH 연결과 종료 대기는 제외' in window.prepare_summary.toolTip()
+    assert '초기화·종료 대기는 제외' in window.prepare_summary.toolTip()
     assert '물리 RF 모뎀의 설정 속도가 아닙니다' in window.prepare_summary.toolTip()
     assert window.field_details.isVisible() and window.field_details.currentIndex() == window.path_tab
     assert window.field_path.planned == [sample['position'] for sample in original['mission']['path']['samples']]

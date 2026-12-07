@@ -31,6 +31,7 @@ class ExecutionCheck(ConnectionCheck):
         self.nonce = self.status = self.received_at = self.staged_at = None
         self.event_seq = -1
         self.start_sent = self.stop_requested = self.exit_confirmed = False
+        self.rtl_requested = False
         self.detail = '실행 설정 지정됨 · Pi·FC 검증 대기'
         self._payload = b''
         self.watch = QtCore.QTimer(self)
@@ -50,6 +51,7 @@ class ExecutionCheck(ConnectionCheck):
         self.nonce = self.status = self.received_at = self.staged_at = None
         self.event_seq = -1
         self.start_sent = self.stop_requested = self.exit_confirmed = False
+        self.rtl_requested = False
         try:
             config = load_config(self.config_path)
             envelope = normalize(request)
@@ -118,6 +120,14 @@ class ExecutionCheck(ConnectionCheck):
                      'stopping': '정지·착륙 확인 중', 'completed': '임무 종료 확인',
                      'cancelled': '중단 확인', 'failed': '실행 종료'}.get(packet['phase'], packet['phase'])
             self.detail = 'Pi 실행기 · ' + phase
+            if packet['phase'].startswith('rtl_'):
+                from .station_rtl_ui import rtl_detail
+                if any(type(packet.get(key)) is not bool for key in ('rtl_ack_accepted', 'rtl_mode_observed')):
+                    self.stop('RTL 응답 형식 오류 · 결과 미확인')
+                    return
+                self.rtl_requested = True
+                self.detail = rtl_detail(packet['phase'][4:], accepted=packet['rtl_ack_accepted'],
+                    observed=packet['rtl_mode_observed'], reason=packet.get('reason', ''), transport='RF')
             if packet.get('reason') == 'FC_boot_unknown' and not packet['can_exit']:
                 self.detail += ' · ' + _BOOT_UNKNOWN_DETAIL
             if packet['position_valid']:
@@ -130,7 +140,8 @@ class ExecutionCheck(ConnectionCheck):
                 last_reason = (self.status or {}).get('reason')
                 self.exit_confirmed = packet['can_exit']
                 self.status = None
-                self.detail = ('Pi 종료 조건 확인' if self.exit_confirmed else '정지 완료 미확인')
+                self.detail = (self.detail if self.rtl_requested else
+                               'Pi 종료 조건 확인' if self.exit_confirmed else '정지 완료 미확인')
                 self.detail += ' · ' + str(packet.get('reason', ''))[:128]
                 if not self.exit_confirmed and last_reason == 'FC_boot_unknown':
                     self.detail += ' · ' + _BOOT_UNKNOWN_DETAIL
@@ -146,7 +157,7 @@ class ExecutionCheck(ConnectionCheck):
     def ready(self, now=None):
         now = time.monotonic() if now is None else now
         packet = self.status or {}
-        return (self.running and not self.start_sent and not self.stop_requested
+        return (self.running and not self.start_sent and not self.stop_requested and not self.rtl_requested
                 and self.received_at is not None and 0 <= now - self.received_at <= self.status_timeout_s
                 and packet.get('phase') == 'prepared' and packet.get('can_start') is True
                 and packet.get('position_valid') is True and packet.get('can_exit') is False
@@ -166,7 +177,7 @@ class ExecutionCheck(ConnectionCheck):
         return True
 
     def check_status(self):
-        if not self.running or self.stop_requested:
+        if not self.running or self.stop_requested or self.rtl_requested:
             return
         stamp = self.received_at if self.received_at is not None else self.staged_at
         if stamp is not None and time.monotonic() - stamp > self.status_timeout_s:
@@ -181,11 +192,29 @@ class ExecutionCheck(ConnectionCheck):
         self.stop_requested = self._stopping = True
         self.detail = detail
         self.deadline.stop()
-        self.process.write(b'{"action":"cancel"}\n')
+        if not self.rtl_requested:
+            self.process.write(b'{"action":"cancel"}\n')
         self.process.closeWriteChannel()
         # Only this ground process is reaped. The detached Pi loop owns landing.
         self.kill_timer.start(self.stop_timeout_ms)
         self.changed.emit()
+
+    def can_request_rtl(self):
+        return self.running and self.nonce is not None and not self.rtl_requested and not self._stopping
+
+    def request_rtl(self):
+        if not self.can_request_rtl():
+            return False
+        payload = (compact(dict(action='rtl', nonce=self.nonce))+'\n').encode()
+        # Latch before writing: a partial/uncertain write cannot trigger LAND.
+        self.rtl_requested = True
+        self.detail = 'RF · RTL 요청 · 기존 경로 명령 중지'
+        if self.process.write(payload) != len(payload):
+            self.detail = 'RF · RTL 전달 결과 미확인'
+            self.changed.emit()
+            return False
+        self.changed.emit()
+        return True
 
     def _finish_results(self, detail):
         self.completed_at = time.monotonic()
@@ -206,7 +235,9 @@ class ExecutionCheck(ConnectionCheck):
         self.watch.stop()
         self.completed_at = time.monotonic()
         self.status = None
-        if not self.exit_confirmed:
+        if not self.exit_confirmed and not self.rtl_requested:
             self.detail += ' · 정지 완료 미확인 (Pi 상태 재확인 필요)'
+        elif self.rtl_requested:
+            self.detail += ' · 복귀·착륙 완료 미확인'
         self.changed.emit()
         self.stopped.emit()

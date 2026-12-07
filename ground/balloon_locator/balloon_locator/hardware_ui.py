@@ -31,7 +31,7 @@ from .station_video_recorder import StationVideoRecorder
 
 USB_ACTIONS = {'static_start_acquisition': 'patrol', 'static_abort': 'stop',
                'static_lock': 'lock', 'static_unlock': 'unlock', 'static_preview': 'prepare'}
-CONNECTION_CHECKS = {'video': '영상', 'wifi': '네트워크', 'ssh': 'Pi SSH', 'clock': '시간차',
+CONNECTION_CHECKS = {'video': '영상', 'wifi': '네트워크', 'ssh': 'SSH', 'clock': '시간차',
                      'telemetry': '텔레메트리', 'fc': 'FC 준비'}
 MISSION_INPUT_GUIDANCE = {
     'camera_calibration': ('카메라 교정', '현재 카메라의 실측 교정 파일을 적용하세요.'),
@@ -447,7 +447,11 @@ class ConnectionCheck(QtCore.QObject):
         self.kill_timer.stop()
         self.connection_ready = (not self._aborted and self._complete and exit_code == 0
             and exit_status == QtCore.QProcess.NormalExit
-            and all(self.results.get(key, {}).get('state') == 'pass' for key in CONNECTION_CHECKS))
+            and all(self.results.get(key, {}).get('state') == 'pass'
+                or (key in ('wifi', 'ssh', 'clock')
+                    and self.results.get(key, {}).get('state') == 'skip'
+                    and self.results[key].get('metrics', {}).get('required') is False)
+                for key in CONNECTION_CHECKS))
         self._finish_results('점검이 완료되지 않았습니다 · 다시 점검하세요')
         self.stopped.emit()
 
@@ -466,7 +470,7 @@ class ConnectionCheck(QtCore.QObject):
         if self.running and not self._stopping:
             self._stopping = True
             self.process.terminate()
-            # The runner may need .5 s TERM + 1 s KILL/reap for its SSH child.
+            # Allow the RF runner to close its exclusive serial descriptor.
             self.kill_timer.start(self.stop_timeout_ms)
 
     def kill(self):
@@ -632,7 +636,7 @@ class RehearsalCheck(ConnectionCheck):
 class PrepareCheck(ConnectionCheck):
     """Verify the exact local plan in Pi memory, without any flight approval."""
     timeout_ms = 125000
-    stop_timeout_ms = 3500  # RF cancel ACK (1.4 s) plus SSH TERM/KILL/reap (1.5 s).
+    stop_timeout_ms = 3500  # RF cancel ACK plus bounded local runner cleanup.
     accept_release_after_stop = True
     hold_ack_timeout_s = 3.5
 
@@ -750,7 +754,7 @@ class PrepareCheck(ConnectionCheck):
                 self.release = packet
                 if packet['reason'] != 'hold_expired' or not packet['remote_cleared']:
                     self.success, self.result = False, None
-                self.deadline.start(self.stop_timeout_ms)  # Await the runner's bounded SSH cleanup.
+                self.deadline.start(self.stop_timeout_ms)  # Await the runner's bounded serial cleanup.
                 self.detail = self._release_detail()
                 self.changed.emit()
             return
@@ -786,7 +790,7 @@ class PrepareCheck(ConnectionCheck):
         elif event == 'complete':
             if self._hold_requested or self.held:
                 # Hold completion requires a verified release first. An early
-                # failure may contain the only useful port/SSH startup error.
+                # failure may contain the only useful port/relay startup error.
                 failed = (packet.get('success') is False and packet.get('state') in ('failed', 'cancelled')
                           and all(packet.get(key) is False for key in
                                   ('flight_ready', 'actual_fc_position_observed', 'execution_enabled',
@@ -865,8 +869,8 @@ def arguments(argv=None):
         '/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0'))
     parser.add_argument('--telemetry-baud', type=int,
                         default=os.environ.get('BALLOON_TELEMETRY_BAUD', '57600'))
-    parser.add_argument('--status-transport', choices=('telemetry', 'ssh'), default='telemetry',
-                        help='FC 상태 수신 경로 (SSH는 RF 중계 관리에도 사용)')
+    parser.add_argument('--status-transport', choices=('telemetry',), default='telemetry',
+                        help='FC 상태: Pi 상시 중계 → RF 수신 (SSH 사용 안 함)')
     return parser.parse_args(argv)
 
 
@@ -1281,28 +1285,33 @@ class StationDashboard(camera_dashboard(Dashboard)):
     def _build_field_layout(self, preflight_command, rehearsal_command, prepare_command,
                             execution_config=None, execution_command=None, monitor_command=None):
         self.setWindowTitle('실기체 관제')
-        self.setMinimumSize(960, 600)
+        self.setMinimumSize(960, 700)
         self.resize(1440, 900)
         self.setStyleSheet(self.styleSheet() + '''
-            QWidget { background:#202124; color:#f0f1f2; font-family:sans-serif; font-size:13px; }
-            QFrame[role="panel"] { background:#28292c; border:1px solid #48494d; border-radius:2px; }
-            QLabel[role="muted"] { color:#bfc1c6; }
-            QLabel#titleLabel { font-size:20px; font-weight:600; }
+            QWidget { background:#18212a; color:#f3f6f8; font-family:"Noto Sans CJK KR",sans-serif; font-size:14px; }
+            QFrame[role="panel"] { background:#24313d; border:1px solid #526574; border-radius:2px; }
+            QLabel { background:transparent; }
+            QLabel[role="muted"] { color:#c8d5df; }
+            QLabel[role="sectionTitle"] { background:#344858; color:#f3f6f8; padding:5px 8px; font-size:16px; font-weight:600; }
+            QLabel[role="linkBadge"] { background:#2c3b48; border:1px solid #526574; padding:5px 6px; font-weight:600; }
+            QLabel#titleLabel { font-size:22px; font-weight:700; }
             QLabel[checkState="pass"] { color:#f0f1f2; }
             QLabel[checkState="fail"] { color:#ffada8; }
             QLabel[checkState="stale"], QLabel[checkState="skip"] { color:#d5c7a2; }
             QLabel[checkState="running"] { color:#9bc1ff; }
-            QPushButton { background:#303135; border:1px solid #686a70; border-radius:3px; padding:7px 12px; }
-            QPushButton:hover { background:#3e4045; border-color:#a4a8af; }
-            QPushButton:disabled { background:#292a2d; color:#9b9da4; border-color:#4f5055; }
+            QPushButton { background:#344858; border:1px solid #718697; border-radius:3px; padding:7px 10px; font-weight:600; }
+            QPushButton:hover { background:#425d71; border-color:#b2c9d9; }
+            QPushButton:focus { border:2px solid #9bc1ff; }
+            QPushButton:disabled { background:#222d37; color:#a7b4bf; border-color:#465564; }
             QPushButton#resumeAutoButton { background:#2b64ad; color:white; border-color:#5689cf; }
-            QPushButton#resumeAutoButton:disabled { background:#292a2d; color:#9b9da4; border-color:#4f5055; }
-            QPushButton#staticLockButton { background:#303135; border-color:#686a70; }
-            QPushButton#staticLockButton:hover { background:#3e4045; }
-            QTabWidget::pane { background:#28292c; border:1px solid #48494d; }
-            QTabBar::tab { background:#303135; color:#d4d5da; border-color:#48494d; }
-            QTabBar::tab:selected { background:#28292c; color:#f0f1f2; border-top:2px solid #639ce8; }
-            QSplitter::handle { background:#48494d; }
+            QPushButton#resumeAutoButton:disabled { background:#222d37; color:#a7b4bf; border-color:#465564; }
+            QPushButton#staticLockButton { background:#344858; border-color:#718697; }
+            QPushButton#staticLockButton:hover { background:#425d71; }
+            QAbstractSpinBox { background:#2c3b48; border:1px solid #718697; padding:4px; }
+            QTabWidget::pane { background:#24313d; border:1px solid #526574; }
+            QTabBar::tab { background:#2c3b48; color:#c8d5df; border-color:#526574; padding:7px 10px; font-weight:600; }
+            QTabBar::tab:selected { background:#344858; color:#f3f6f8; border-top:2px solid #9bc1ff; }
+            QSplitter::handle { background:#526574; }
         ''')
         # Reuse the existing feed widgets and command buttons. The old dashboard
         # remains hidden so its diagnostics/recording and safety gates stay intact.
@@ -1323,6 +1332,8 @@ class StationDashboard(camera_dashboard(Dashboard)):
         for key, label in CONNECTION_CHECKS.items():
             widget = QtWidgets.QLabel(label + ' 대기')
             widget.setObjectName('connection_' + key)
+            widget.setProperty('role', 'linkBadge')
+            widget.setAlignment(QtCore.Qt.AlignCenter)
             widget.setMinimumWidth(110 if key != 'telemetry' else 154)
             self.connection_labels[key] = widget
             header.addWidget(widget)
@@ -1331,15 +1342,24 @@ class StationDashboard(camera_dashboard(Dashboard)):
         old_panels = self.content_splitter.widget(0)
         gimbal_panel, world_panel = old_panels.widget(0), old_panels.widget(2)
         box = gimbal_panel.layout()
-        box.setContentsMargins(8, 8, 8, 8)
-        box.itemAt(0).widget().setText('짐벌 카메라')
+        box.setContentsMargins(8, 4, 8, 4)
+        box.setSpacing(4)
+        video_title = box.itemAt(0).widget()
+        video_title.setText('짐벌 카메라')
+        video_title.setProperty('role', 'sectionTitle')
         self.field_video_meta = box.itemAt(1).widget()
         self.field_video_meta.setText('미연결')
         self.field_video_meta.setWordWrap(False)
+        box.removeWidget(video_title)
+        box.removeWidget(self.field_video_meta)
+        video_header = QtWidgets.QHBoxLayout()
+        video_header.addWidget(video_title)
+        video_header.addWidget(self.field_video_meta, 1, QtCore.Qt.AlignRight)
+        box.insertLayout(0, video_header)
         self.camera_summary.hide()
         box.removeWidget(self.camera_label)
         self.camera_viewport = CameraViewport(self.camera_label)
-        box.insertWidget(2, self.camera_viewport, 1)
+        box.insertWidget(1, self.camera_viewport, 1)
         diameter_controls = QtWidgets.QWidget()
         diameter_row = QtWidgets.QHBoxLayout(diameter_controls)
         diameter_row.setContentsMargins(0, 0, 0, 0)
@@ -1360,42 +1380,55 @@ class StationDashboard(camera_dashboard(Dashboard)):
         for widget in (self.diameter_input, self.diameter_apply, self.diameter_applied):
             diameter_row.addWidget(widget)
         diameter_row.addStretch()
-        box.insertWidget(3, diameter_controls)
+        box.insertWidget(2, diameter_controls)
         diameter_controls.setVisible(self.node.station_mode == 'usb')
+        self.onboard_preview_label = QtWidgets.QLabel('드론 내부 영상 · RF 실시간 영상 전송 없음')
+        self.onboard_preview_label.setTextFormat(QtCore.Qt.PlainText)
+        self.onboard_preview_label.setProperty('role', 'muted')
+        box.addWidget(self.onboard_preview_label)
         self.field_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         self.field_splitter.setChildrenCollapsible(False)
         self.field_splitter.setHandleWidth(6)
-        self.field_splitter.addWidget(gimbal_panel)
         path_panel = QtWidgets.QFrame()
         path_panel.setProperty('role', 'panel')
         path_layout = QtWidgets.QVBoxLayout(path_panel)
-        path_layout.setContentsMargins(8, 8, 8, 8)
-        path_layout.setSpacing(4)
-        path_layout.addWidget(QtWidgets.QLabel('경로 · 2D / 3D'))
+        # Leave room for all three plot axes and FC instruments on 768px screens.
+        path_layout.setContentsMargins(8, 2, 8, 2)
+        path_layout.setSpacing(3)
+        path_title = QtWidgets.QLabel('경로 · 2D / 3D')
+        path_title.setProperty('role', 'sectionTitle')
+        path_layout.addWidget(path_title)
         self.field_path = PathOverview()
-        self.field_path.canvas.setMinimumHeight(240)
+        self.field_path.canvas.setMinimumHeight(200)
         path_layout.addWidget(self.field_path, 1)
         from .station_status_ui import LiveStatusMonitor, StationStatusPanel
         self.station_status = StationStatusPanel()
-        self.field_right_splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
-        self.field_right_splitter.setChildrenCollapsible(False)
-        self.field_right_splitter.setHandleWidth(6)
-        self.field_right_splitter.addWidget(path_panel)
-        self.field_right_splitter.addWidget(self.station_status)
-        self.field_right_splitter.setStretchFactor(0, 70)
-        self.field_right_splitter.setStretchFactor(1, 30)
-        self.field_right_splitter.setSizes([490, 210])
-        self.field_splitter.addWidget(self.field_right_splitter)
-        self.field_splitter.setStretchFactor(0, 45)
-        self.field_splitter.setStretchFactor(1, 55)
-        self.field_splitter.setSizes([630, 770])
+        self.station_status.setMinimumHeight(244)
+        self.field_media_splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        self.field_media_splitter.setChildrenCollapsible(False)
+        self.field_media_splitter.setHandleWidth(6)
+        self.field_media_splitter.addWidget(gimbal_panel)
+        self.field_media_splitter.addWidget(path_panel)
+        self.field_media_splitter.setStretchFactor(0, 40)
+        self.field_media_splitter.setStretchFactor(1, 60)
+        self.field_media_splitter.setSizes([280, 420])
+        self.field_splitter.addWidget(self.field_media_splitter)
+        status_column = QtWidgets.QWidget()
+        status_layout = QtWidgets.QVBoxLayout(status_column)
+        status_layout.setContentsMargins(0, 0, 0, 0)
+        status_layout.setSpacing(6)
+        status_layout.addWidget(self.station_status, 1)
+        self.field_splitter.addWidget(status_column)
+        self.field_splitter.setStretchFactor(0, 40)
+        self.field_splitter.setStretchFactor(1, 60)
+        self.field_splitter.setSizes([560, 840])
         layout.addWidget(self.field_splitter, 1)
         self._display_frame_times = deque(maxlen=90)
         self._display_frame_message = None
 
         self.field_details = QtWidgets.QTabWidget()
         self.field_details.setObjectName('fieldDetails')
-        self.field_details.setMinimumHeight(190)
+        self.field_details.setMinimumHeight(120)
         self.field_details.setMaximumHeight(400)
         checks = QtWidgets.QWidget()
         checks_layout = QtWidgets.QVBoxLayout(checks)
@@ -1426,7 +1459,10 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.path_requirements.setMaximumHeight(84)
         world_panel.layout().addWidget(self.path_requirements)
         self.path_requirements.hide()
-        self.path_tab = self.field_details.addTab(world_panel, '경로 조건')
+        path_details_scroll = QtWidgets.QScrollArea()
+        path_details_scroll.setWidgetResizable(True)
+        path_details_scroll.setWidget(world_panel)
+        self.path_tab = self.field_details.addTab(path_details_scroll, '경로 조건')
         prepare_actions = QtWidgets.QHBoxLayout()
         self.prepare_button = QtWidgets.QPushButton('Pi 경로 준비')
         self.prepare_button.clicked.connect(self.start_prepare)
@@ -1436,7 +1472,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.prepare_summary.setWordWrap(True)
         self.prepare_summary.setTextFormat(QtCore.Qt.PlainText)
         self.prepare_summary.setToolTip('전송률은 정규화된 경로 데이터 크기 ÷ 업로드 시작부터 최종 수신 확인까지의 시간입니다. '
-                                       'SSH 연결과 종료 대기는 제외하며, 물리 RF 모뎀의 설정 속도가 아닙니다.')
+                                       '초기화·종료 대기는 제외하며, 물리 RF 모뎀의 설정 속도가 아닙니다.')
         for widget in (self.prepare_button, self.prepare_cancel_button, self.prepare_summary):
             prepare_actions.addWidget(widget)
             widget.setVisible(self.node.station_mode == 'usb')
@@ -1479,7 +1515,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         recording = self.tabs.widget(4)
         recording.widget().layout().addWidget(self.record_button)
         self.field_details.addTab(recording, '기록')
-        layout.addWidget(self.field_details)
+        status_layout.addWidget(self.field_details)
         self.field_details.hide()
 
         actions = QtWidgets.QHBoxLayout()
@@ -1546,16 +1582,86 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self._auto_check_deadline = None
         self._auto_check_timer = QtCore.QTimer(self)
         self._auto_check_timer.timeout.connect(self._start_when_video_ready)
-        # Only main explicitly opts into SSH reads. Test/embedded dashboards do
+        # Only main explicitly opts into RF reads. Test/embedded dashboards do
         # not start any new transport merely by constructing a status panel.
         self.monitor = LiveStatusMonitor(self, monitor_command)
         self.monitor.changed.connect(self._record_station_status)
         self.monitor.stopped.connect(self._preflight_stopped)
+        from .station_rtl_ui import RtlCheck
+        self.rtl = RtlCheck(self)
+        self._rtl_settings = None
+        self._rtl_waiting = False
+        self._rtl_wait_error = None
+        self.rtl.changed.connect(self._refresh_rtl)
+        self.rtl.changed.connect(self._record_station_status)
+        self.rtl.stopped.connect(self._preflight_stopped)
+        self.station_status.rtl_requested.connect(self.request_rtl)
         self._launch_recording_timer = QtCore.QTimer(self)
         self._launch_recording_timer.setInterval(25)
         self._launch_recording_timer.timeout.connect(self._finish_recorded_launch)
         self._station_status_at = 0.
         self._monitor_execution_active = False
+
+    def configure_rtl(self, pi_host, execution_config=None, telemetry_device=None, telemetry_baud=57600):
+        # main opts in with the selected target; embedded/test construction is inert.
+        self._rtl_settings = dict(pi_host=pi_host, execution_config=execution_config,
+                                  device=telemetry_device, baud=telemetry_baud)
+        self._refresh_rtl()
+
+    def _refresh_rtl(self):
+        execution = getattr(self, 'execution', None)
+        busy = any(check.running for check in (self.preflight, self.rehearsal, self.prepare))
+        if self._rtl_waiting and not self.monitor.pending and not self.monitor.running:
+            self._rtl_waiting = False
+            self._rtl_wait_error = 'RF · RTL 미전송 · 상태조회 실패 또는 대기 취소, 다시 요청'
+        if self._close_pending:
+            enabled, detail = False, '관제 종료 중'
+        elif execution and (execution.running or execution.rtl_requested):
+            enabled = execution.can_request_rtl()
+            detail = execution.detail if execution.rtl_requested else 'RF · 현재 Pi 실행기에 RTL 요청'
+        elif self.rtl.running:
+            enabled, detail = False, self.rtl.detail
+        elif self._rtl_waiting and self.monitor.pending:
+            enabled, detail = False, 'FC 조회 종료 후 RF RTL 요청 대기'
+        elif busy or self.monitor.pending:
+            enabled, detail = False, '포트 점검·경로 준비 종료 대기'
+        elif self._rtl_settings is None:
+            enabled, detail = False, 'RTL 연결 설정 없음'
+        else:
+            enabled = True
+            detail = self._rtl_wait_error or (self.rtl.detail if self.rtl.completed_at is not None
+                                              else 'RF · FC 확인 후 RTL 요청')
+        self.station_status.set_rtl_state(enabled, detail)
+
+    def request_rtl(self):
+        if self._close_pending:
+            return False
+        execution = self.execution
+        if execution and execution.running:
+            if not execution.can_request_rtl():
+                return False
+            self._cancel_recorded_launch('RTL 요청')
+            self._execution_binding = None
+            result = execution.request_rtl()
+            self._refresh_rtl()
+            return result
+        if (self._rtl_settings is None or any(check.running for check in self._radio_checks())
+                or execution and execution.rtl_requested):
+            return False
+        if self.monitor.running:
+            queued = self.monitor.wait_for_idle(self.request_rtl)
+            if queued:
+                self._rtl_waiting = True
+                self._rtl_wait_error = None
+            self._refresh_rtl()
+            return queued
+        self._rtl_waiting = False
+        self._rtl_wait_error = None
+        self._cancel_recorded_launch('RTL 요청')
+        self._execution_binding = None
+        result = self.rtl.start(**self._rtl_settings)
+        self._refresh_rtl()
+        return result
 
     def _refresh_station_status(self):
         now = time.monotonic()
@@ -1567,14 +1673,20 @@ class StationDashboard(camera_dashboard(Dashboard)):
             self.monitor.packet = self.monitor.received_at = None
             self._monitor_execution_active = execution is not None
         self.monitor.advance(self._close_pending or any(check.running for check in self._radio_checks()))
+        packet = execution.status if execution else self.monitor.packet
+        nested = packet.get('fc_status') if execution and isinstance(packet, dict) else None
+        shared_fc = isinstance(nested, dict) and nested.get('transport') == 'telemetry'
         self.station_status.update_status(
-            execution.status if execution else self.monitor.packet,
+            nested if shared_fc else packet,
             execution.received_at if execution else self.monitor.received_at,
-            radio=self.preflight.results.get('telemetry'), execution=execution is not None,
+            radio=self.preflight.results.get('telemetry'), execution=execution is not None and not shared_fc,
             detail=execution.detail if execution else self.monitor.detail)
+        self._refresh_rtl()
 
     def _radio_checks(self):
-        return (self.preflight, self.rehearsal, self.prepare) + ((self.execution,) if self.execution else ())
+        return ((self.preflight, self.rehearsal, self.prepare)
+                + ((self.execution,) if self.execution else ())
+                + ((self.rtl,) if hasattr(self, 'rtl') else ()))
 
     def apply_diameter(self):
         if ((self.execution and self.execution.running) or self.prepare.running
@@ -1653,7 +1765,8 @@ class StationDashboard(camera_dashboard(Dashboard)):
             self._recorded_status_session = recorder.directory
             self._recorded_status_keys.clear()
         for name, owner, packet_name in (('fc_status', getattr(self, 'monitor', None), 'packet'),
-                                        ('execution_status', getattr(self, 'execution', None), 'status')):
+                                        ('execution_status', getattr(self, 'execution', None), 'status'),
+                                        ('rtl_status', getattr(self, 'rtl', None), 'status')):
             if owner is None:
                 continue
             packet = getattr(owner, packet_name, None)
@@ -2023,6 +2136,10 @@ class StationDashboard(camera_dashboard(Dashboard)):
             displayed_states.append(state)
             caption = {'waiting': '대기', 'running': '점검 중', 'pass': '확인',
                        'fail': '실패', 'skip': '미확인', 'stale': '재점검'}[state]
+            optional = (key in ('wifi', 'ssh', 'clock') and state == 'skip'
+                        and result.get('metrics', {}).get('required') is False)
+            if optional:
+                caption = '사용 안 함'
             if key == 'fc' and state == 'fail':
                 caption = '미완료'  # Readiness can fail while USB and heartbeat remain connected.
             label = self.connection_labels[key]
@@ -2055,7 +2172,10 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.check_button.setText('점검 중' if self.preflight.running else
                                   '재점검' if self.preflight.completed_at is not None else '연결 점검')
         self.check_summary.setText('연결 점검 중' if self.preflight.running else
-            '마지막 점검 결과 · 모두 통과' if self.preflight.connection_ready and all(state == 'pass' for state in displayed_states) else
+            '마지막 점검 결과 · 모두 통과' if self.preflight.connection_ready and all(
+                state == 'pass' or (key in ('wifi', 'ssh', 'clock') and state == 'skip'
+                    and self.preflight.results.get(key, {}).get('metrics', {}).get('required') is False)
+                for key, state in zip(CONNECTION_CHECKS, displayed_states)) else
             '마지막 점검 결과 · 미완료' if self.preflight.completed_at is not None else '연결 점검 대기')
 
     def _refresh_flight_status(self, check_states):
@@ -2538,7 +2658,7 @@ def main(argv=None):
                           '--telemetry-device', args.telemetry_device,
                           '--telemetry-baud', str(args.telemetry_baud)] if args.execution_config else None)
     monitor_command = [sys.executable, '-m', 'balloon_locator.station_live_status',
-                       '--transport', args.status_transport,
+                       '--transport', args.status_transport, '--watch',
                        '--pi-host', args.pi_host, '--telemetry-device', args.telemetry_device,
                        '--telemetry-baud', str(args.telemetry_baud)]
     if args.execution_config:
@@ -2546,19 +2666,25 @@ def main(argv=None):
     window = StationDashboard(node, preflight_command=command, rehearsal_command=rehearsal_command,
                               prepare_command=prepare_command, execution_config=args.execution_config,
                               execution_command=execution_command, monitor_command=monitor_command)
+    if hasattr(window, 'rtl'):
+        window.configure_rtl(args.pi_host, args.execution_config, args.telemetry_device, args.telemetry_baud)
     if hasattr(window, 'preflight'):
         app.aboutToQuit.connect(window.preflight.stop)
         app.aboutToQuit.connect(window.rehearsal.stop)
         app.aboutToQuit.connect(window.prepare.stop)
         app.aboutToQuit.connect(window.monitor.close)
+        app.aboutToQuit.connect(window.rtl.stop)
         if window.execution:
             app.aboutToQuit.connect(window.execution.stop)
     previous = {sig: signal.signal(sig, lambda *_: window.close()) for sig in (signal.SIGINT, signal.SIGTERM)}
-    window.show()
+    if args.mode in ('usb', 'ethernet'):
+        window.showMaximized()
+    else:
+        window.show()
     try:
         return app.exec_()
     finally:
-        # Direct app.quit / exceptions also give the runner time to reap SSH.
+        # Direct app.quit / exceptions also give the runner time to release RF.
         # The event loop has stopped here, so hide before bounded final cleanup.
         window.hide()
         if hasattr(window, 'preflight'):
@@ -2566,6 +2692,7 @@ def main(argv=None):
             window.rehearsal.shutdown_after_event_loop()
             window.prepare.shutdown_after_event_loop()
             window.monitor.shutdown_after_event_loop()
+            window.rtl.shutdown_after_event_loop()
             if window.execution:
                 window.execution.shutdown_after_event_loop()
         window.close()

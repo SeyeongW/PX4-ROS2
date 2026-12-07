@@ -17,6 +17,7 @@ import uuid
 from pymavlink.dialects.v20 import common as M
 
 from drone.common import _ack_addressed_to, command
+from .station_rtl import NativeRTL
 
 
 _MULTICOPTERS = {M.MAV_TYPE_QUADROTOR, M.MAV_TYPE_HEXAROTOR, M.MAV_TYPE_OCTOROTOR,
@@ -85,6 +86,9 @@ class FieldFCLink:
         self._stop_probe = None
         self._last_stop_probe = -math.inf
         self._land_ack = None
+        self.native_rtl = NativeRTL(self)
+        self.message_observer = None
+        self.message_observer_error = ''
 
     @staticmethod
     def _fresh(observation, now, age):
@@ -272,6 +276,9 @@ class FieldFCLink:
             if (msg.get_srcSystem(), msg.get_srcComponent()) != (self.system_id, self.component_id):
                 return False
             kind = msg.get_type()
+            # Native RTL accepts PX4 VTOL too; the path execution gate below
+            # remains multicopter-only. Both consume the same owned receiver.
+            self.native_rtl.receive(msg, now)
             if kind == 'HEARTBEAT':
                 if (msg.autopilot != M.MAV_AUTOPILOT_PX4 or msg.type not in _MULTICOPTERS
                         or type(msg.base_mode) is not int or not 0 <= msg.base_mode <= 255
@@ -490,6 +497,7 @@ class FieldFCLink:
     def request_observations(self, now):
         """Explicit one-time rate requests; only subsequent telemetry proves readiness."""
         now = self._advance(now)
+        if self.native_rtl.active:return True
         if self.observation_error:return False
         if not self._observations_requested:
             if self._pending is not None:return False
@@ -513,6 +521,7 @@ class FieldFCLink:
 
     def send_command(self, event, now):
         now = self._advance(now)
+        if self.native_rtl.active:return False
         if not isinstance(event, dict) or set(event) != {'kind', 'value'}:
             raise ValueError('mode_or_arm_event_required')
         if event['kind'] == 'mode' and event['value'] in ('OFFBOARD', 'AUTO.LAND'):
@@ -550,6 +559,7 @@ class FieldFCLink:
 
     def send_setpoint(self, sample, now):
         now = self._advance(now)
+        if self.native_rtl.active:return False
         if not isinstance(sample, dict) or sample.get('frame_id') != 'local_ned':
             raise ValueError('local_ned_PVA_required')
         try:
@@ -583,6 +593,13 @@ def poll_fc(link, now, *, max_messages=64):
             msg = link.mav.recv_msg()
             if msg is None:break
             link.receive(msg, now)
+            if link.message_observer is not None:
+                try:
+                    link.message_observer(msg, now)
+                except Exception as error:
+                    # An optional display sink must not take down the FC control loop.
+                    link.message_observer_error = type(error).__name__
+                    link.message_observer = None
         else:
             if link.mav.recv_msg() is not None:
                 receive_error = 'FC_receive_backlog_exceeded'

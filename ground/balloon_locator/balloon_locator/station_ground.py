@@ -1,20 +1,16 @@
-"""Explicit UI-to-Pi execution link; a closed ground process requests STOP.
+"""Explicit RF UI-to-Pi execution link; a closed ground process requests STOP.
 
-SSH only starts the isolated Pi loop. RF carries the path, fresh FC status and
+An installed persistent Pi relay owns its FC loop. RF carries the path, fresh FC status and
 hash-bound START. The Pi owns its stop/landing loop independently of this process;
-neither a STOP acknowledgement nor an SSH exit proves a safe aircraft state.
+neither a STOP acknowledgement nor a ground-process exit proves a safe aircraft state.
 """
 import argparse
 import base64
 import hashlib
-from importlib import import_module
 import math
-import os
-from pathlib import Path
 import re
 import secrets
 import signal
-import subprocess
 import sys
 import time
 
@@ -24,107 +20,17 @@ from . import station_prepare as prepare
 
 POLL_SECONDS = .5
 STOP_WATCH_SECONDS = 8.
-STARTUP_TIMEOUT_SECONDS = 8.
-STARTUP_MAX_BYTES = 4096
-_MODULES = ('balloon_locator.station_preflight', 'jol_perception.observation_path',
-            'jol_perception.static_flight_core', 'jol_perception.offboard_start',
-            'jol_perception.mavros_adapter', 'balloon_locator.field_trajectory',
-            'balloon_locator.station_prepare', 'drone.common',
-            'balloon_locator.field_fc_link', 'balloon_locator.field_execution',
-            'balloon_locator.field_session', 'balloon_locator.station_execution')
-
 
 def config_digest(config):
     return hashlib.sha256(prepare.compact(execution.validate_config(config)).encode()).hexdigest()
 
 
-def service_source(config, nonce):
-    """Package the current dependency closure, without remote files or argv data."""
-    config, nonce = execution.validate_config(config), execution._nonce(nonce)
-    lines = ['import sys, types, json, os', '_startup_complete = False',
-             'def _startup_report(value):',
-             ' global _startup_complete',
-             ' if value.get("event") != "ready":',
-             '  return _original_report(value)',
-             ' try:',
-             '  return _original_report(value)',
-             ' finally:',
-             '  _startup_complete = True',
-             '  sink = os.open(os.devnull, os.O_WRONLY)',
-             '  try: os.dup2(sink, 1)',
-             '  finally: os.close(sink)']
-    startup = []
-    for name in ('balloon_locator', 'jol_perception', 'drone'):
-        startup += [f'package = types.ModuleType({name!r}); package.__path__ = []',
-                  f'sys.modules[{name!r}] = package']
-    for name in _MODULES:
-        source = Path(import_module(name).__file__).read_text()
-        startup += [f'helper = types.ModuleType({name!r})',
-                  f'helper.__package__ = {name.rpartition(".")[0]!r}',
-                  f'helper.__file__ = {"<detached/"+name+">"!r}',
-                  'sys.modules[helper.__name__] = helper',
-                  f'exec(compile({source!r}, helper.__file__, "exec"), helper.__dict__)']
-    startup += ['_original_report = helper._report', 'helper._report = _startup_report',
-                f'result = helper.serve(json.loads({prepare.compact(config)!r}), {nonce!r})']
-    lines += ['try:'] + [' '+line for line in startup] + [
-        'except Exception as error:',
-        ' if not _startup_complete:',
-        '  try:',
-        f'   print(json.dumps(dict(event="startup_error", nonce={nonce!r}, '
-        'reason=(type(error).__name__+": "+str(error))[:384], flight_ready=False)), flush=True)',
-        '  except (BrokenPipeError, OSError): pass',
-        ' raise SystemExit(2)',
-        'raise SystemExit(0 if result.get("can_exit") is True else 2)']
-    return '\n'.join(lines)+'\n'
-
-
-def bootstrap(config, nonce):
-    """Read one bounded initialization result, never FC approval or flight status."""
-    source = service_source(config, nonce)
-    return ('import json, os, select, subprocess, sys, time\n'
-            'child = subprocess.Popen([sys.executable, "-u", "-"], stdin=subprocess.PIPE,\n'
-            '    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)\n'
-            'try:\n'
-            f' child.stdin.write({source.encode()!r})\n'
-            ' child.stdin.close()\n'
-            ' data = bytearray()\n'
-            f' deadline = time.monotonic()+{STARTUP_TIMEOUT_SECONDS!r}\n'
-            ' while b"\\n" not in data:\n'
-            '  remaining = deadline-time.monotonic()\n'
-            '  if remaining <= 0 or not select.select([child.stdout], [], [], remaining)[0]:\n'
-            '   raise TimeoutError("Pi_execution_startup_timeout")\n'
-            f'  packet = os.read(child.stdout.fileno(), {STARTUP_MAX_BYTES+1}-len(data))\n'
-            '  if not packet: raise RuntimeError("Pi_execution_startup_eof")\n'
-            '  data.extend(packet)\n'
-            f'  if len(data) > {STARTUP_MAX_BYTES}: raise ValueError("Pi_execution_startup_oversized")\n'
-            ' value = json.loads(data)\n'
-            f' if not isinstance(value, dict) or value.get("nonce") != {nonce!r}:\n'
-            '  raise ValueError("Pi_execution_startup_identity")\n'
-            ' if value.get("event") == "startup_error":\n'
-            '  if not isinstance(value.get("reason"), str) or value.get("flight_ready") is not False:\n'
-            '   raise ValueError("Pi_execution_startup_invalid_error")\n'
-            f'  reply = dict(event="startup_error", nonce={nonce!r}, pid=child.pid,\n'
-            '      reason=value["reason"][:384], flight_ready=False)\n'
-            ' else:\n'
-            '  if (value.get("event") != "ready" or value.get("state") != "ready"\n'
-            '      or value.get("execution_enabled") is not True or value.get("flight_ready") is not False):\n'
-            '   raise ValueError("Pi_execution_startup_invalid_ready")\n'
-            f'  reply = dict(event="spawned", nonce={nonce!r}, pid=child.pid,\n'
-            '      startup_ready=True, flight_ready=False)\n'
-            ' print(json.dumps(reply), flush=True)\n'
-            'except Exception as error:\n'
-            f' print(json.dumps(dict(event="startup_error", nonce={nonce!r}, pid=child.pid,\n'
-            '     reason=(type(error).__name__+": "+str(error))[:384], flight_ready=False)), flush=True)\n'
-            'finally:\n'
-            ' child.stdin.close()\n'
-            ' child.stdout.close()\n')
-
-
 class Commands(prepare.Input):
-    """One bounded START, or irreversible STOP; pipelined buffered input is read."""
+    """Bounded START/RTL/STOP actions; pipelined buffered input is read."""
     def __init__(self, stream):
         super().__init__(stream, eof_cancels=True)
         self.start = None
+        self.rtl = None
         self.stop_reason = ''
 
     def stop(self, reason):
@@ -142,6 +48,10 @@ class Commands(prepare.Input):
                 break
             if value == {'action': 'cancel'}:
                 self.stop('user_stop')
+            elif (isinstance(value, dict) and set(value) == {'action', 'nonce'}
+                  and value['action'] == 'rtl' and isinstance(value['nonce'], str)
+                  and re.fullmatch('[0-9a-f]{16}', value['nonce'])):
+                self.rtl, self.start = value, None
             elif (isinstance(value, dict) and set(value) == {'action', 'nonce', 'approval_sha256'}
                   and value['action'] == 'start' and isinstance(value['nonce'], str)
                   and re.fullmatch('[0-9a-f]{16}', value['nonce'])
@@ -153,9 +63,9 @@ class Commands(prepare.Input):
                 self.stop('invalid_ground_command')
         else:
             self.stop('ground_command_flood')
-        if self.closed:
+        if self.closed and self.rtl is None:
             self.stop('stdin_closed')
-        if self.stop_reason:
+        if self.stop_reason and self.rtl is None:
             raise KeyboardInterrupt(self.stop_reason)
 
 
@@ -181,44 +91,25 @@ def observe(client, *, stopping=False):
     approval = None
     if status['s'] == 'prepared' and status['r'] and valid and not stopping:
         approval = _approval(client.approval().get('a'))
-    return dict(phase=status['s'], can_start=bool(status['r'] and valid and approval and not stopping),
+    result = dict(phase=status['s'], can_start=bool(status['r'] and valid and approval and not stopping),
                 can_exit=status['x'], approval_sha256=approval, position_valid=valid,
                 position_ned=position if valid else None, stop_requested=stopping,
                 reason=str(status.get('e', '')))
-
-
-def launch(args, config, nonce):
-    argv = prepare.preflight.ssh_args(args.pi_host, args.telemetry_device,
-                                     args.telemetry_baud, '--unused')
-    argv[-1] = 'python3 -'
-    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, start_new_session=True)
-    try:
-        output, _ = process.communicate(bootstrap(config, nonce).encode(), timeout=12.)
-        if process.returncode != 0 or len(output) > STARTUP_MAX_BYTES:
-            raise RuntimeError('Pi_execution_spawn_failed')
-        reply = prepare.parse_json(output)
-        if (isinstance(reply, dict) and reply.get('event') == 'startup_error'
-                and reply.get('nonce') == nonce and reply.get('flight_ready') is False
-                and isinstance(reply.get('reason'), str)):
-            raise RuntimeError('Pi_execution_startup_failed: '+reply['reason'][:384])
-        if (not isinstance(reply, dict) or reply.get('event') != 'spawned'
-                or reply.get('nonce') != nonce or type(reply.get('pid')) is not int
-                or reply['pid'] <= 0 or reply.get('startup_ready') is not True
-                or reply.get('flight_ready') is not False):
-            raise ValueError('invalid_Pi_spawn_response')
-        return reply
-    finally:
-        # This is only the SSH launcher, never the detached FC executor. Its
-        # exit does not report or cause landing; RF lease loss requests STOP.
-        prepare.preflight.stop_process(process)
+    if status['s'].startswith('rtl_'):
+        if any(type(status.get(key)) is not bool for key in ('k', 't')):
+            raise ValueError('invalid_RTL_evidence')
+        result.update(rtl_requested=True, rtl_ack_accepted=status['k'], rtl_mode_observed=status['t'],
+                      landing_verified=False)
+    if hasattr(client, 'fc_status'):
+        result['fc_status'] = client.fc_status()
+    return result
 
 
 def run(args, request, config, commands):
     config, request = execution.validate_config(config), prepare.normalize(request)
     if request['field_profile_revision'] != config['field_profile_revision']:
         raise ValueError('profile_revision_mismatch')
-    prepare.preflight.validate_inputs(args.pi_host, args.telemetry_device, args.telemetry_baud)
+    prepare.preflight.validate_inputs('balloon-pi', args.telemetry_device, args.telemetry_baud)
     state, detail, _ = prepare.preflight.port_readiness(args.telemetry_device)
     if state != 'pass':
         raise RuntimeError(detail)
@@ -242,25 +133,34 @@ def run(args, request, config, commands):
 
     current = dict(phase='unknown', can_start=False, can_exit=False, approval_sha256=None,
                    position_valid=False, position_ned=None, stop_requested=False, reason='')
-    reason, staged = '', False
+    reason, staged, rtl_requested = '', False, False
     with prepare.preflight.open_radio(args.telemetry_device, args.telemetry_baud) as port:
-        client = execution.ExecutionClient(port, nonce, check_cancel=commands.check)
+        client = execution.ExecutionClient(port, nonce, check_cancel=commands.check,
+            fc_source=(config['fc']['system_id'], config['fc']['component_id']))
         try:
             commands.check()
-            launch(args, config, nonce)
+            client.open(identity['config_sha256'])
             commands.check()
             receipt = client.stage(request)
             staged = True
             report('staged', **receipt)
             while True:
                 commands.check()
+                if commands.rtl is not None:
+                    action, commands.rtl = commands.rtl, None
+                    if action['nonce'] != nonce:
+                        raise ValueError('RTL_session_mismatch')
+                    # Set before transmit: a lost reply cannot authorize LAND.
+                    rtl_requested = True
+                    commands.start = None
+                    client.rtl()
                 current = observe(client)
                 report('execution_status', **current)
                 commands.check()
                 if current['can_exit']:
                     reason = current['reason'] or current['phase']
                     break
-                if commands.start is not None:
+                if commands.start is not None and not rtl_requested:
                     action, commands.start = commands.start, None
                     # A user action is not approval by itself. Re-observe the
                     # current FC/epoch-bound hash immediately before RF START;
@@ -283,7 +183,7 @@ def run(args, request, config, commands):
             if isinstance(error, Exception):
                 report('error', reason=reason, can_exit=False)
         finally:
-            if not current['can_exit']:
+            if not current['can_exit'] and not rtl_requested:
                 commands.stop(reason or 'ground_stopped')
                 # Never let pending stdin cancellation prevent the out-of-band
                 # STOP or the subsequent actual safe-exit observation.
@@ -306,6 +206,8 @@ def run(args, request, config, commands):
                         current.update(phase='unknown', can_exit=False,
                                        position_valid=False, position_ned=None)
                     time.sleep(POLL_SECONDS)
+        if rtl_requested:
+            current.update(rtl_requested=True, landing_verified=False)
         return report('finished', **dict(current, reason=reason or current['reason']))
 
 

@@ -140,7 +140,7 @@ def test_ethernet_keeps_preflight_protocol_and_independent_ssh_fc_checks(monkeyp
     for name in ('video', 'ssh', 'clock', 'fc', 'telemetry'):
         state = 'fail' if name == failed_check else 'pass'
         monkeypatch.setattr(check, 'check_' + name, lambda *a, state=state: (state, 'mock', {}))
-    assert check.run(args()) == (1 if failed_check else 0)
+    assert check.run_ssh(args()) == (1 if failed_check else 0)
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     network = next(event for event in events if event.get('check') == 'wifi' and event['state'] != 'running')
     assert network['state'] == 'pass' and network['metrics']['interface'] == 'enp3s0'
@@ -201,7 +201,7 @@ def test_ssh_failure_never_runs_rf_or_claims_flight_ready(monkeypatch, capsys, f
         return (255, '', 'auth failed') if failure == 'auth' else (0, 'garbage', '')
     monkeypatch.setattr(check, 'command', command)
     monkeypatch.setattr(check, 'check_telemetry', lambda *a: pytest.fail('RF must not run'))
-    assert check.run(args()) == 1
+    assert check.run_ssh(args()) == 1
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert events[-2]['check'] == 'telemetry' and events[-2]['state'] == 'skip'
     assert events[-1] == dict(event='complete', connection_ready=False, flight_ready=False, config_sha256=None)
@@ -295,7 +295,7 @@ def test_execution_config_binds_both_remote_checks_to_one_snapshot(
     monkeypatch.setattr(check, 'open_radio', lambda device, baud: opened.append((device, baud)) or radio)
     monkeypatch.setattr(check, 'read_remote_ready', lambda *a: None)
     monkeypatch.setattr(check, 'stop_process', lambda child: stopped.append(child))
-    assert check.run(options) == 0
+    assert check.run_ssh(options) == 0
     assert len(ssh) == 3
     assert [argv[2] for argv in ssh] == ['--remote-info', '--remote-fc', '--remote-respond']
     assert all((argv[argv.index('--telemetry-device')+1],
@@ -332,7 +332,7 @@ def test_invalid_execution_config_fails_before_any_check(tmp_path, inputs, monke
         path.write_text('{' if invalid == 'malformed' else json.dumps(config))
     for name in ('check_video', 'check_wifi', 'check_ssh', 'check_clock', 'check_fc', 'check_telemetry'):
         monkeypatch.setattr(check, name, lambda *a: pytest.fail('invalid config must stop before IO'))
-    assert check.run(options) == 1
+    assert check.run_ssh(options) == 1
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert events[-1] == dict(event='complete', connection_ready=False,
                               flight_ready=False, config_sha256=None)
@@ -458,7 +458,7 @@ def test_responder_signal_cancellation_closes_radio(monkeypatch):
 def test_every_connection_pass_still_is_not_flight_ready(monkeypatch, capsys):
     for name in ('check_video', 'check_wifi', 'check_ssh', 'check_clock', 'check_fc', 'check_telemetry'):
         monkeypatch.setattr(check, name, lambda *a: ('pass', 'ok', {}))
-    assert check.run(args()) == 0
+    assert check.run_ssh(args()) == 0
     assert json.loads(capsys.readouterr().out.splitlines()[-1]) == dict(
         event='complete', connection_ready=True, flight_ready=False, config_sha256=None)
 
@@ -529,7 +529,7 @@ def test_clock_failure_keeps_ssh_and_rf_result_separate(monkeypatch, capsys):
     monkeypatch.setattr(check, 'check_ssh', lambda *a: ('pass', 'ssh', clock_exchange(offset=6*86400.)))
     monkeypatch.setattr(check, 'check_telemetry', lambda *a: ('pass', 'RF', {}))
     monkeypatch.setattr(check, 'check_fc', lambda *a: ('pass', 'FC', {}))
-    assert check.run(args()) == 1
+    assert check.run_ssh(args()) == 1
     events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     completed = {row['check']: row for row in events if row.get('state') != 'running' and 'check' in row}
     assert completed['ssh']['state'] == completed['telemetry']['state'] == 'pass'
@@ -747,7 +747,7 @@ def test_fc_failure_does_not_hide_ssh_rf_but_blocks_connection_ready(monkeypatch
     for name in ('check_video', 'check_wifi', 'check_ssh', 'check_clock', 'check_telemetry'):
         monkeypatch.setattr(check, name, lambda *a: ('pass', 'ok', {}))
     monkeypatch.setattr(check, 'check_fc', lambda *a: ('fail', 'VTOL unsupported', dict(connected=True)))
-    assert check.run(args()) == 1
+    assert check.run_ssh(args()) == 1
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     completed = {r['check']: r for r in rows if 'check' in r and r['state'] != 'running'}
     assert completed['ssh']['state'] == completed['telemetry']['state'] == 'pass'

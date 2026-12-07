@@ -2,9 +2,12 @@
 import json
 import html
 import math
+import re
 import time
 
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
+
+from .station_display_filter import StatusWindow
 
 
 def _number(value):
@@ -33,7 +36,9 @@ def status_values(packet, received_at, *, now=None, radio=None, execution=False)
     elapsed = now-received_at if _number(received_at) else math.inf
     p = packet if isinstance(packet, dict) and 0 <= elapsed <= 5. else {}
     values = {key: '—' for key in ('pi', 'usb', 'fc', 'radio', 'system', 'armed', 'mode',
-                                  'battery', 'attitude', 'position', 'velocity', 'estimate')}
+                                  'battery', 'attitude', 'position', 'velocity', 'estimate',
+                                  'home_distance', 'home_altitude', 'speed', 'gps', 'motors')}
+    values['motors'] = '실측 미수신'
     def fresh(age, limit):
         return _number(age) and 0 <= age and age+elapsed <= limit
     def vector_text(value):
@@ -50,7 +55,7 @@ def status_values(packet, received_at, *, now=None, radio=None, execution=False)
     else:
         rf = p.get('transport') == 'telemetry'
         if rf:
-            detail = 'FC → Pi → RF 수신 · SSH는 중계 관리 · 비행 승인 아님'
+            detail = 'FC → Pi 중계 → RF 수신 · 비행 승인 아님'
         live = ((p.get('transport') == 'ssh' or _rf_received(p) and p.get('radio_session_confirmed') is True)
                 and p.get('fc_port_state') == 'pass'
                 and p.get('connected') is True and fresh(p.get('heartbeat_age_sec'), 2.))
@@ -60,6 +65,9 @@ def status_values(packet, received_at, *, now=None, radio=None, execution=False)
             ssh = 'pass'  # Older successful remote protocol packets.
         values['pi'] = (f"연결 · SSH {'관리' if rf else '수신'} {elapsed:.1f}초" if ssh == 'pass' else
                         'SSH 조회 실패' if ssh == 'fail' else '수신 대기')
+        if rf and ssh == 'disabled':
+            values['pi'] = (f'중계 응답 · RF {elapsed:.1f}초' if p.get('radio_session_confirmed') is True else
+                            'RF 중계 응답 대기')
         values['usb'] = ('인식 · 사용 중' if p.get('fc_port_state') == 'skip' else
                          '인식됨' if p.get('fc_port_state') == 'pass' else '미확인')
         values['fc'] = ('연결 · '+('RF ' if rf else '')+'HB '+f"{p['heartbeat_age_sec']+elapsed:.1f}초" if live else
@@ -80,8 +88,20 @@ def status_values(packet, received_at, *, now=None, radio=None, execution=False)
                 parts = [f'{battery[k]:.1f} {unit}' for k, unit in (('voltage_v','V'),('current_a','A'))
                          if _number(battery.get(k)) and battery[k] >= 0]
                 remaining = battery.get('remaining_pct')
-                if _number(remaining) and 0 <= remaining <= 100: parts.append(f'{remaining:g}%')
-                values['battery'] = ' · '.join(parts) or '—'
+                if _number(remaining) and 0 <= remaining <= 100: parts.append(f'잔량 추정 {remaining:g}%')
+                values['battery'] = ('FC 보고 · '+' · '.join(parts)) if parts else '—'
+                health = p.get('sensor_health')
+                item = (health.get('components') or {}).get('battery') if isinstance(health, dict) else None
+                sensor_reported = (isinstance(item, dict) and item.get('present') is True
+                                   and item.get('enabled') is True and fresh(health.get('age_sec'), 5.))
+                if parts and sensor_reported and item.get('healthy') is False:
+                    values['battery'] += ' · 센서 이상'
+                elif parts and not (sensor_reported and item.get('healthy') is True):
+                    values['battery'] += ' · 센서 미확인'
+                detail += '\n배터리는 FC 보고값이며 센서 교정·실물 잔량 검증과 별개입니다.'
+                if battery.get('source_message'):
+                    detail += '\n배터리 출처: '+str(battery['source_message'])
+                    detail += ' · 원본 '+json.dumps(battery.get('raw_fields', {}), ensure_ascii=False)
             attitude = p.get('attitude')
             if isinstance(attitude, dict) and fresh(attitude.get('age_sec'), 1.):
                 angles = [attitude.get(k) for k in ('roll_deg','pitch_deg','yaw_deg')]
@@ -99,6 +119,27 @@ def status_values(packet, received_at, *, now=None, radio=None, execution=False)
                     values['position'] = vector_text(position['xyz_m'])+' m'
                     values['velocity'] = vector_text(position['velocity_m_s'])+' m/s'
             if p.get('reset_changed') is True: values['estimate'] += ' · 변경 관측'
+            gps = p.get('gps')
+            if isinstance(gps, dict) and fresh(gps.get('age_sec'), 2.):
+                parts = [_text(gps.get('fix_name'))]
+                satellites = gps.get('satellites')
+                if type(satellites) is int and 0 <= satellites < 255:
+                    parts.append(f'위성 {satellites}')
+                hdop = gps.get('hdop')
+                if _number(hdop) and hdop >= 0: parts.append(f'HDOP {hdop:.1f}')
+                values['gps'] = ' · '.join(parts)
+            relative = p.get('home_relative')
+            if (isinstance(relative, dict) and relative.get('valid') is True
+                    and fresh(relative.get('age_sec'), 2.)):
+                distance, altitude = relative.get('horizontal_distance_m'), relative.get('altitude_m')
+                if _number(distance) and distance >= 0 and _number(altitude):
+                    values['home_distance'] = f'{distance:.1f} m'
+                    values['home_altitude'] = f'{altitude:+.1f} m'
+            global_position = p.get('global_position')
+            if (isinstance(global_position, dict) and global_position.get('valid') is True
+                    and fresh(global_position.get('age_sec'), 2.)):
+                speed = global_position.get('ground_speed_m_s')
+                if _number(speed) and speed >= 0: values['speed'] = f'{speed:.1f} m/s'
     radio = radio if isinstance(radio, dict) else {}
     stamp = radio.get('checked_at')
     age = now-stamp if _number(stamp) else math.inf
@@ -106,62 +147,346 @@ def status_values(packet, received_at, *, now=None, radio=None, execution=False)
         values['radio'] = ('마지막 점검 확인' if radio['state']=='pass' else '마지막 점검 실패')+f' · {age:.0f}초 전'
     else: values['radio'] = '미점검'
     if not execution and p.get('transport') == 'telemetry':
-        current = (f"RF 조회 수신 {p['radio_rx_bytes']} B · {elapsed:.1f}초 전" if _rf_received(p) else
-                   'RF 중계 실패' if p.get('remote_bridge_state') == 'fail' else 'RF 수신 대기')
+        current = ('RF 중계 실패' if p.get('remote_bridge_state') == 'fail' else
+                   f"RF 조회 수신 {p['radio_rx_bytes']} B · {elapsed:.1f}초 전" if _rf_received(p) else 'RF 수신 대기')
         values['radio'] = current + (' · '+values['radio'] if values['radio'] != '미점검' else '')
     return values, detail
 
 
+class AttitudeIndicator(QtWidgets.QWidget):
+    """Interpolate the display between observations, never extrapolate flight data."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from .station_display_filter import LinearDisplayValue
+        self._filters = (LinearDisplayValue(angular=True), LinearDisplayValue())
+        self._sample_key = None
+        self.display_angles = None
+        self.display_state = 'unavailable'
+        self.setFixedSize(132, 92)
+        self.setAccessibleName('FC 수평계')
+        self.angles = None
+        self.observed_at = None
+        self.live = False
+        self._status_window = StatusWindow()
+        self.display_live = False
+        self.age_sec = None
+
+    def clear(self):
+        self.angles = self.observed_at = self.age_sec = None
+        self.display_angles = self._sample_key = None
+        self.display_state = 'unavailable'
+        for axis in self._filters:
+            axis.reset()
+        self.live = False
+        self._status_window.clear()
+        self.display_live = False
+        self.update()
+
+    def update_observation(self, packet, received_at, live, *, now=None):
+        now = time.monotonic() if now is None else now
+        item = packet.get('attitude') if isinstance(packet, dict) else None
+        self.live = False
+        if isinstance(item, dict) and live:
+            roll, pitch, age = (item.get(key) for key in ('roll_deg', 'pitch_deg', 'age_sec'))
+            if (all(_number(v) for v in (roll, pitch, age, received_at))
+                    and abs(roll) <= 180.00001 and abs(pitch) <= 90.00001
+                    and age >= 0 and 0 <= now-received_at and age+now-received_at <= 1.):
+                # MAVLink float32 radians can round a valid ±pi/2 slightly past 90°.
+                self.angles = (max(-180., min(180., roll)), max(-90., min(90., pitch)))
+                self.observed_at = received_at-age
+                self.live = True
+                source_stamp = item.get('source_time_boot_ms')
+                key = (('boot', source_stamp) if type(source_stamp) is int else
+                       ('receipt', self.observed_at))
+                if key != self._sample_key:
+                    if (self._sample_key is not None and key[0] == self._sample_key[0] == 'boot'
+                            and key[1] < self._sample_key[1]):
+                        for axis in self._filters:
+                            axis.reset()
+                    for axis, angle in zip(self._filters, self.angles):
+                        axis.observe(angle, self.observed_at, now=now)
+                    self._sample_key = key
+        samples = [axis.sample(now) for axis in self._filters]
+        self.display_angles = (tuple(item['value'] for item in samples)
+                               if all(item['value'] is not None for item in samples) else None)
+        self.display_state = samples[0]['state']
+        self.age_sec = (max(0., now-self.observed_at) if self.observed_at is not None else None)
+        state = dict(state='ok' if self.live else 'unknown', text='자세 수신')
+        self.display_live = self._status_window.update(
+            {'attitude': state}, now=now,
+            observation_ids={'attitude': self._sample_key})['attitude']['state'] == 'ok'
+        self.setAccessibleDescription(('FC 자세 수신 중' if self.live else '자세 미수신 / 이전 값')
+                                      + ' · 표시 전용 선형 보간 · 외삽 없음')
+        self.update()
+
+    def horizon_transform(self):
+        """Positive FRD roll tilts the world left; nose-up moves it down."""
+        roll, pitch = self.display_angles or self.angles or (0., 0.)
+        transform = QtGui.QTransform()
+        transform.translate(self.width()/2., self.height()/2.)
+        transform.rotate(-roll)
+        transform.translate(0., pitch*self.height()/70.)
+        return transform
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        scale = max(1., min(2.5, self.height()/92., self.width()/132.))
+        font = painter.font();font.setPixelSize(round(12*min(scale,1.7)));painter.setFont(font)
+        bounds = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        painter.fillRect(bounds, QtGui.QColor('#253442'))
+        if self.angles is not None:
+            painter.save()
+            painter.setClipRect(bounds)
+            painter.setTransform(self.horizon_transform())
+            extent = 4.*max(self.width(), self.height())
+            painter.fillRect(QtCore.QRectF(-extent, -extent, 2*extent, extent), QtGui.QColor('#346e90'))
+            painter.fillRect(QtCore.QRectF(-extent, 0., 2*extent, extent), QtGui.QColor('#85613d'))
+            painter.setPen(QtGui.QPen(QtGui.QColor('#e3ecf1'), 1.))
+            painter.drawLine(QtCore.QPointF(-extent, 0.), QtCore.QPointF(extent, 0.))
+            for degrees in (-30, -20, -10, 10, 20, 30):
+                y = -degrees*self.height()/70.
+                half = (15. if degrees % 20 == 0 else 9.)*scale
+                painter.drawLine(QtCore.QPointF(-half, y), QtCore.QPointF(half, y))
+            painter.restore()
+            painter.setPen(QtGui.QPen(QtGui.QColor('#ffd276'), 2.))
+            cx, cy = self.width()/2., self.height()/2.
+            for x1, x2 in ((cx-28.*scale, cx-8.*scale), (cx+8.*scale, cx+28.*scale)):
+                painter.drawLine(QtCore.QPointF(x1, cy), QtCore.QPointF(x2, cy))
+            painter.drawEllipse(QtCore.QPointF(cx, cy), 2., 2.)
+        if not self.display_live:
+            painter.fillRect(bounds, QtGui.QColor(20, 29, 37, 155))
+        painter.setPen(QtGui.QColor('#f3f5f7'))
+        painter.drawText(bounds.adjusted(5, 2, -5, -2), QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft, 'FC 수평계')
+        if self.angles is None:
+            label = '자세 미수신'
+        elif not self.display_live:
+            label = '수신 대기 · 표시 유지'
+        else:
+            label = f'R {self.angles[0]:+.0f}°  P {self.angles[1]:+.0f}°'
+        painter.drawText(bounds.adjusted(3, 2, -3, -3), QtCore.Qt.AlignBottom | QtCore.Qt.AlignHCenter, label)
+
+
 class StationStatusPanel(QtWidgets.QFrame):
+    rtl_requested = QtCore.pyqtSignal()
+
     def __init__(self):
         super().__init__()
         self.setProperty('role', 'panel')
-        self.setMinimumHeight(84)
+        self.setMinimumHeight(244)
         layout=QtWidgets.QVBoxLayout(self);layout.setContentsMargins(8,6,8,6);layout.setSpacing(4)
-        self.title=QtWidgets.QLabel('기체 · MAVLink');layout.addWidget(self.title)
+        header=QtWidgets.QHBoxLayout()
+        self.title=QtWidgets.QLabel('기체 · MAVLink');self.title.setObjectName('stationStatusTitle')
+        header.addWidget(self.title,1)
+        self.rtl_button=QtWidgets.QPushButton('RTL · 복귀')
+        self.rtl_button.setAccessibleName('RTL 복귀 요청')
+        self.rtl_button.clicked.connect(self.rtl_requested.emit)
+        header.addWidget(self.rtl_button);layout.addLayout(header)
+        self.rtl_detail=QtWidgets.QLabel();self.rtl_detail.setTextFormat(QtCore.Qt.PlainText)
+        self.rtl_detail.setProperty('role','muted');self.rtl_detail.setWordWrap(True)
+        layout.addWidget(self.rtl_detail)
+        self.set_rtl_state(False,'FC 연결 · HOME 확인 대기')
+        from .airframe_status_ui import AirframeStatusWidget
+        self.instruments=QtWidgets.QWidget()
+        instruments=QtWidgets.QHBoxLayout(self.instruments)
+        instruments.setContentsMargins(0,0,0,0);instruments.setSpacing(12)
+        self.horizon=AttitudeIndicator()
+        self.horizon.setMinimumSize(132,92);self.horizon.setMaximumSize(250,180)
+        self.horizon.setSizePolicy(QtWidgets.QSizePolicy.Expanding,QtWidgets.QSizePolicy.Expanding)
+        instruments.addWidget(self.horizon,1)
+        self.airframe=AirframeStatusWidget(self)
+        instruments.addWidget(self.airframe,4)
+        self.instruments.setMinimumHeight(160)
+        self.instruments.setMaximumHeight(500)
+        layout.addWidget(self.instruments,4)
+
         self.scroll=QtWidgets.QScrollArea();self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        body=QtWidgets.QWidget();grid=QtWidgets.QGridLayout(body)
-        grid.setContentsMargins(0,0,0,0);grid.setHorizontalSpacing(8);grid.setVerticalSpacing(2)
+        self.scroll.setMinimumHeight(100)
+        body=QtWidgets.QWidget();body.setObjectName('stationStatusBody')
+        grid=QtWidgets.QGridLayout(body)
+        grid.setContentsMargins(0,0,0,0);grid.setHorizontalSpacing(0);grid.setVerticalSpacing(2)
         self.values={}
         self._observations={}
+        self._numeric_display={}
+        self._connection_window=StatusWindow()
         self._device=None
         self._transport=None
         self._execution=False
-        rows=[(('pi','온보드 SSH'),('usb','FC USB')), (('fc','MAVLink'),('radio','RF 수신 / 점검')),
-              (('system','FC 상태'),('armed','ARM')), (('mode','비행 모드'),('battery','배터리')),
+        rows=[(('mode','모드'),('armed','ARM')), (('battery','배터리'),('gps','GPS')),
+              (('speed','지상 속도'),('motors','모터 / ESC')), (('system','FC 상태'),),
+              (('fc','MAVLink'),('radio','RF 수신 / 점검')), (('pi','Pi 중계'),('usb','FC 포트')),
               (('attitude','자세 R/P/Y'),), (('position','위치 N/E/D'),),
               (('velocity','속도 N/E/D'),), (('estimate','위치 추정'),)]
         for row, pairs in enumerate(rows):
             for column,(key,label) in enumerate(pairs):
                 name=QtWidgets.QLabel(label);name.setProperty('role','muted')
+                name.setProperty('statusName',True)
                 value=QtWidgets.QLabel('—');value.setTextFormat(QtCore.Qt.PlainText)
+                value.setProperty('role','statusValue')
                 value.setWordWrap(True);value.setSizePolicy(QtWidgets.QSizePolicy.Ignored,QtWidgets.QSizePolicy.Preferred)
                 value.setAccessibleName(label);self.values[key]=value
+                for widget in (name,value):
+                    widget.setProperty('statusBand','even' if row%2==0 else 'odd')
+                    widget.setAlignment(QtCore.Qt.AlignLeft|QtCore.Qt.AlignVCenter)
+                name.setProperty('secondColumn',column==1)
                 grid.addWidget(name,row,column*2)
                 grid.addWidget(value,row,column*2+1,1,3 if len(pairs)==1 else 1)
-        grid.setColumnStretch(1,1);grid.setColumnStretch(3,1);grid.setRowStretch(len(rows),1)
-        self.scroll.setWidget(body);layout.addWidget(self.scroll)
+            grid.setRowStretch(row,1)
+        grid.setColumnStretch(1,1);grid.setColumnStretch(3,1)
+        self.scroll.setWidget(body);layout.addWidget(self.scroll,4)
+
+        self.home_metrics=QtWidgets.QWidget()
+        home_grid=QtWidgets.QGridLayout(self.home_metrics)
+        home_grid.setContentsMargins(0,4,0,0);home_grid.setHorizontalSpacing(8);home_grid.setVerticalSpacing(0)
+        for column,(key,label) in enumerate((('home_distance','HOME 수평거리'),('home_altitude','HOME 상대고도'))):
+            name=QtWidgets.QLabel(label);name.setProperty('role','muted')
+            name.setProperty('statusName',True)
+            value=QtWidgets.QLabel('—');value.setTextFormat(QtCore.Qt.PlainText)
+            value.setProperty('role','homeValue');value.setWordWrap(True)
+            value.setSizePolicy(QtWidgets.QSizePolicy.Ignored,QtWidgets.QSizePolicy.Preferred)
+            value.setAccessibleName(label);self.values[key]=value
+            for widget in (name,value):
+                widget.setProperty('homeColumn','distance' if column==0 else 'altitude')
+                widget.setAlignment(QtCore.Qt.AlignLeft|QtCore.Qt.AlignVCenter)
+            home_grid.addWidget(name,0,column);home_grid.addWidget(value,1,column)
+            home_grid.setColumnStretch(column,1)
+        self.home_metrics.setToolTip('HOME 수평거리: 홈에서 현재 위치까지의 수평 직선거리 (누적 이동거리 아님).\nHOME 상대고도: FC 홈 고도 기준, 위가 +. 카메라 원점과 별개.')
+        self.home_metrics.setMinimumHeight(80);self.home_metrics.setMaximumHeight(180)
+        layout.addWidget(self.home_metrics,1)
+        self._display_font_size=None
+
+    def resizeEvent(self,event):
+        # Resize-only typography; the existing 5 Hz status update stays unchanged.
+        size=max(14,min(23,int(min(self.width()/45.,self.height()/45.))))
+        if size!=self._display_font_size:
+            self._display_font_size=size
+            padding=3 if size>=18 else 2
+            self.setStyleSheet(
+                'QWidget#stationStatusBody { background:#24313d; } '
+                f'QLabel#stationStatusTitle {{ background:#344858; color:#f3f6f8; padding:6px 8px; font-size:{size}px; font-weight:600; }} '
+                f'QLabel[statusName="true"] {{ color:#c8d5df; font-size:{max(13,round(size*.9))}px; font-weight:600; }} '
+                f'QLabel[role="statusValue"] {{ color:#f3f6f8; font-size:{size}px; font-weight:500; }} '
+                f'QLabel[statusBand] {{ padding:{padding}px 8px; }} '
+                'QLabel[statusBand="even"] { background:#2c3b48; } '
+                'QLabel[statusBand="odd"] { background:#24313d; } '
+                'QLabel[secondColumn="true"] { border-left:6px solid #1b2732; } '
+                'QLabel[homeColumn="distance"] { background:#2c3b48; padding:4px 10px; } '
+                'QLabel[homeColumn="altitude"] { background:#344858; padding:4px 10px; } '
+                f'QLabel[role="homeValue"] {{ color:#f3f6f8; font-size:{size*2+4}px; font-weight:600; }} '
+                'QLabel[observationHeld="true"] { color:#aeb9c3; }')
+        super().resizeEvent(event)
+
+    def set_rtl_state(self, enabled, detail):
+        self.rtl_button.setEnabled(enabled is True)
+        self.rtl_detail.setText(str(detail)[:240])
+        self.rtl_button.setToolTip('FC 설정에 따른 복귀를 요청합니다. 모터 정지 버튼이 아닙니다.\n'+str(detail)[:240])
 
     def update_status(self, packet, received_at, *, radio=None, execution=False, detail=''):
         values,tooltip=status_values(packet,received_at,radio=radio,execution=execution)
+        raw_values = dict(values)
         device=packet.get('device') if isinstance(packet,dict) else None
         transport=packet.get('transport') if isinstance(packet,dict) else None
         if (execution != self._execution
                 or device and self._device and device != self._device
                 or transport and self._transport and transport != self._transport):
             self._observations.clear()
+            self._numeric_display.clear()
+            self._connection_window.clear()
+            self.horizon.clear()
+            self.airframe.clear_history()
         self._execution=execution
         if device: self._device=device
         if transport: self._transport=transport
+        connection_display = {} if execution else self._connection_display(packet, received_at, raw_values)
+        self.horizon.update_observation(packet,received_at,not execution and values['attitude']!='—')
+        self.airframe.update_status(None if execution else packet,received_at,live=False if execution else None)
         if not execution:
             self._show_observations(values,packet,received_at)
+        tooltips = dict(values)
+        if not execution:
+            self._interpolate_values(values,raw_values,packet,received_at)
         for key,label in self.values.items():
-            if label.text()!=values[key]: label.setText(values[key])
+            # Numbers remain continuous; link labels summarize 10-second windows.
+            # Source age/history stays in tooltips, never disguised as a live fix.
+            link = key in connection_display
+            value = connection_display[key]['text'] if link else values[key]
+            held = not link and (raw_values[key] == '—' and value != '—' or '이전' in value)
+            text = re.sub(r'\s*·?\s*\d+(?:\.\d+)?초 전', '', value)
+            text = re.sub(r'\s+\d+(?:\.\d+)?초', '', text)
+            text = text.replace('이전 · ', '').replace(' · 이전', '').removeprefix('이전 ')
+            if key == 'gps' and text == '—':
+                text = '미수신 · 위성 — · HDOP —'
+            if label.text()!=text: label.setText(text)
+            if label.property('observationHeld') != held:
+                label.setProperty('observationHeld', held)
+                label.style().unpolish(label);label.style().polish(label)
+            label.setToolTip(('10초 구간 수신 점검 · 정상 응답 1회 이상이면 정상\n' if link else '')+tooltips[key])
         self.title.setText('기체 · 실행기 RF 상태' if execution else
-                          '기체 · MAVLink / '+('RF' if self._transport=='telemetry' else 'SSH')
+                          '기체 · MAVLink / '+('SSH' if self._transport=='ssh' else 'RF')
                           +(' · 조회 종료 대기' if '종료 대기' in detail else ''))
         self.setToolTip('<qt>'+html.escape(tooltip+('\n'+detail if detail else '')).replace('\n','<br>')+'</qt>')
+
+    def _connection_display(self, packet, received_at, raw):
+        now = time.monotonic()
+        p = packet if isinstance(packet, dict) and _number(received_at) and 0 <= now-received_at <= 5. else {}
+        rf = p.get('transport') == 'telemetry'
+        proof = _rf_received(p) and p.get('radio_session_confirmed') is True
+        bridge_failed = p.get('remote_bridge_state') == 'fail'
+        port_failed = p.get('fc_port_state') == 'fail'
+        states = {}
+        for key, ok, failed, normal, waiting in (
+            ('pi', proof if rf else p.get('ssh_state') == 'pass',
+             bridge_failed if rf else p.get('ssh_state') == 'fail', '정상 · 중계 응답', '수신 대기'),
+            ('usb', p.get('fc_port_state') in ('pass','skip'), port_failed, '정상 · 인식', '미확인'),
+            ('fc', raw['fc'].startswith('연결'), bridge_failed or port_failed, '정상 · FC 수신', '수신 대기'),
+            ('radio', proof, bridge_failed, '정상 · RF 수신', 'RF 수신 대기')):
+            state = 'fault' if failed else 'ok' if ok else 'unknown'
+            states[key] = dict(state=state, text='수신 오류' if failed else normal if ok else waiting,
+                               unknown_text=waiting, reason=raw[key])
+        ids = p.get('observation_ids')
+        ids = ids if isinstance(ids, dict) else {}
+        ping = p.get('radio_observation_id', received_at)
+        observation_ids = dict(pi=ping if rf else received_at,
+                               usb=ids.get('HEARTBEAT', received_at) if rf else received_at,
+                               fc=ids.get('HEARTBEAT', received_at), radio=ping)
+        return self._connection_window.update(states, now=now, observation_ids=observation_ids)
+
+    def _interpolate_values(self, values, raw, packet, received_at):
+        """Only presentation values; no predictions go back into FC/path state."""
+        from .station_display_filter import LinearDisplayValue
+        p = packet if isinstance(packet, dict) else {}
+        now = time.monotonic()
+        specs = {
+            'attitude': ('attitude', ('roll_deg','pitch_deg','yaw_deg'), '.1f', '°'),
+            'position': ('position', ('xyz_m',), '.2f', 'm'),
+            'velocity': ('position', ('velocity_m_s',), '.2f', 'm/s'),
+            'home_distance': ('home_relative', ('horizontal_distance_m',), '.1f', 'm'),
+            'home_altitude': ('home_relative', ('altitude_m',), '+.1f', 'm'),
+            'speed': ('global_position', ('ground_speed_m_s',), '.1f', 'm/s'),
+        }
+        for key, (source, fields, fmt, unit) in specs.items():
+            item = p.get(source)
+            item = item if isinstance(item, dict) else {}
+            sample = [item.get(field) for field in fields]
+            if len(sample) == 1 and isinstance(sample[0], (list, tuple)):
+                sample = list(sample[0])
+            age = item.get('age_sec')
+            fresh = raw[key] != '—' and all(_number(v) for v in sample)
+            if fresh and _number(age) and _number(received_at) and 0 <= age <= 5.:
+                axes = self._numeric_display.setdefault(key, [
+                    LinearDisplayValue(angular=key == 'attitude' and index != 1)
+                    for index in range(len(sample))])
+                for axis, value in zip(axes, sample):
+                    axis.observe(value, received_at-age, now=now)
+            axes = self._numeric_display.get(key)
+            if not axes:
+                continue
+            shown = [axis.sample(now)['value'] for axis in axes]
+            if any(value is None for value in shown):
+                continue
+            text = ' / '.join(format(value, fmt) for value in shown)+' '+unit
+            values[key] = text if fresh else '이전 · '+text
 
     def _show_observations(self, values, packet, received_at):
         """Keep display-only history; never put it back into monitor/flight data."""
@@ -176,6 +501,8 @@ class StationStatusPanel(QtWidgets.QFrame):
             'pi':{'pass':'SSH 응답','fail':'SSH 조회 실패'}.get(ssh),
             'usb':{'pass':'USB 확인','skip':'USB 확인 · 사용 중',
                    'fail':'FC 확인 실패'}.get(current.get('fc_port_state'))}
+        if current.get('transport') == 'telemetry' and ssh == 'disabled':
+            link_results['pi'] = 'RF 중계 응답' if current.get('radio_session_confirmed') is True else None
         for key,result in link_results.items():
             if result:
                 self._observations[key]=(result,received_at)
@@ -192,7 +519,9 @@ class StationStatusPanel(QtWidgets.QFrame):
                 values['radio']=history+(' · '+values['radio'] if values['radio']!='미점검' else '')
         ages={key:p.get('heartbeat_age_sec') for key in ('system','armed','mode')}
         for key,source in (('battery','battery'),('attitude','attitude'),
-                           ('position','position'),('velocity','position')):
+                           ('position','position'),('velocity','position'),('gps','gps'),
+                           ('home_distance','home_relative'),('home_altitude','home_relative'),
+                           ('speed','global_position')):
             item=p.get(source)
             ages[key]=item.get('age_sec') if isinstance(item,dict) else None
         for key,age in ages.items():
@@ -203,7 +532,7 @@ class StationStatusPanel(QtWidgets.QFrame):
                 age=now-previous[1]
                 if values[key]=='—':
                     values[key]=f'{previous[0]} · 이전 {age:.1f}초 전'
-                elif key in ('battery','attitude','position','velocity'):
+                elif key in ('battery','attitude','position','velocity','gps','speed'):
                     values[key]+=f' · {age:.1f}초 전'
         hb=p.get('heartbeat_age_sec')
         if ((p.get('transport')=='ssh' or _rf_received(p) and p.get('radio_session_confirmed') is True)
@@ -221,7 +550,7 @@ class StationStatusPanel(QtWidgets.QFrame):
 
 
 class LiveStatusMonitor(QtCore.QObject):
-    """One bounded child at a time; handoff runs only after successful close."""
+    """One RF reader; a watch yields its port before any queued command."""
     changed=QtCore.pyqtSignal()
     stopped=QtCore.pyqtSignal()
 
@@ -233,6 +562,7 @@ class LiveStatusMonitor(QtCore.QObject):
         self.next_poll=0.
         self._buffer=b'';self._pending=None;self._closed=False;self._failed=False
         self._received_current=False
+        self._handoff_stopping=False
         self.process=QtCore.QProcess(self)
         self.process.readyReadStandardOutput.connect(self._read)
         self.process.readyReadStandardError.connect(lambda:self.process.readAllStandardError())
@@ -251,11 +581,14 @@ class LiveStatusMonitor(QtCore.QObject):
     @property
     def pending(self): return self._pending is not None
 
+    @property
+    def continuous(self): return bool(self.command and '--watch' in self.command)
+
     def advance(self, blocked):
         if not self.command or self._closed or blocked or self.running or self.pending or time.monotonic()<self.next_poll:
             return False
-        self._buffer=b'';self._failed=False;self._received_current=False
-        self.detail='FC 순수 수신 조회 중'
+        self._buffer=b'';self._failed=False;self._received_current=False;self._handoff_stopping=False
+        self.detail='FC 연속 수신 중' if self.continuous else 'FC 순수 수신 조회 중'
         self.deadline.start(10000)
         self.process.start(self.command[0],self.command[1:])
         return True
@@ -263,7 +596,7 @@ class LiveStatusMonitor(QtCore.QObject):
     def accept(self, packet):
         if (self._closed or self._failed or not isinstance(packet,dict) or packet.get('event')!='fc_status'
                 or packet.get('transport') not in ('ssh','telemetry') or type(packet.get('tx_bytes')) is not int
-                or packet['tx_bytes']!=0 or packet.get('fc_port_state') not in ('pass','skip','fail')
+                or packet['tx_bytes']!=0 or packet.get('fc_port_state') not in ('pass','skip','fail','unknown')
                 or type(packet.get('rx_bytes')) is not int or not 0<=packet['rx_bytes']<=10**12):
             return
         if packet['transport']=='telemetry' and (type(packet.get('radio_rx_bytes')) is not int
@@ -272,6 +605,10 @@ class LiveStatusMonitor(QtCore.QObject):
                 or packet.get('remote_bridge_state') not in ('ready','closed','fail','unknown')):
             return
         self.packet=dict(packet);self.received_at=time.monotonic();self._received_current=True
+        if self.continuous and self.running and not self.pending:
+            self.deadline.start(10000)  # Child progress watchdog, not a session limit.
+        if self.continuous and self.pending:
+            self._stop_for_handoff()
         self.detail=_text(packet.get('detail'));self.changed.emit()
 
     def feed(self, data):
@@ -291,9 +628,21 @@ class LiveStatusMonitor(QtCore.QObject):
     def wait_for_idle(self, callback):
         if self._closed or self.pending or not self.running: return False
         self._pending=callback;self.detail='FC 조회 종료 대기 · 포트 반납 후 진행'
-        # The remote read takes 3 s itself; SSH startup must fit the existing
-        # whole-query deadline too. A click never extends that deadline.
-        self.wait_deadline.start(max(1,self.deadline.remainingTime()));self.changed.emit();return True
+        # Finite legacy queries finish naturally. A watch closes explicitly, and
+        # its finished signal (after serial close) alone may dispatch the action.
+        self.wait_deadline.start(max(1,self.deadline.remainingTime()))
+        if self.continuous and self._received_current:
+            self._stop_for_handoff()
+        self.changed.emit();return True
+
+    def _stop_for_handoff(self):
+        if self._handoff_stopping or not self.running:
+            return
+        self._handoff_stopping=True
+        self.deadline.stop()
+        self.wait_deadline.start(3000)
+        self.process.terminate()
+        self.kill_timer.start(2000)
 
     def cancel_pending(self):
         self._pending=None;self.wait_deadline.stop()
@@ -318,7 +667,7 @@ class LiveStatusMonitor(QtCore.QObject):
         normal=code==0 and status==QtCore.QProcess.NormalExit and not self._failed and self._received_current
         if not normal:
             # Preserve only this query's explicit failure, never stale successful
-            # measurements, so a local SSH error remains visible after exit.
+            # measurements, so a local serial error remains visible after exit.
             if not (self._received_current and isinstance(self.packet,dict)
                     and self.packet.get('fc_port_state')=='fail'):
                 self.packet=self.received_at=None

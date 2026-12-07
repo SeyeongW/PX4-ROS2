@@ -535,7 +535,7 @@ def read_remote_ready(proc, timeout=5.):
     raise TimeoutError('Pi 응답기 시작 시간 초과')
 
 
-def probe_radio(port, nonce):
+def probe_radio(port, nonce, *, observe=None):
     parser = codec(port, LOCAL_ID)
     delays = []
     for seq in range(PROBES):
@@ -543,7 +543,10 @@ def probe_radio(port, nonce):
         parser.ping_send(nonce, seq, REMOTE_ID, COMPONENT)
         matched = False
         while time.monotonic() - start < 1.2 and not matched:
-            for message in parser.parse_buffer(port.read(512)) or ():
+            payload = port.read(512)
+            if observe is not None:
+                observe(payload, time.monotonic())
+            for message in parser.parse_buffer(payload) or ():
                 if ping_matches(message, nonce, seq):
                     delays.append((time.monotonic() - start) * 1000.)
                     matched = True
@@ -580,7 +583,82 @@ def check_telemetry(args, remote, remote_args=None):
             proc.stdout.close()
 
 
+def check_relay(args, settings):
+    """One local RF owner receives both RTT probes and raw FC status."""
+    from .station_live_status import TelemetryReceiver
+    state, detail, metrics = port_readiness(args.telemetry_device)
+    if state != 'pass':
+        return (state, detail, metrics), ('skip', 'RF 포트 연결 후 확인', {})
+    nonce = secrets.randbits(63) or 1
+    receiver = TelemetryReceiver(settings, nonce, sequences=range(PROBES))
+    with open_radio(args.telemetry_device, args.telemetry_baud) as port:
+        port.reset_input_buffer()
+        started = time.monotonic()
+        metrics = probe_radio(port, nonce, observe=receiver.feed)
+        while time.monotonic()-started < 3.:
+            receiver.feed(port.read(4096), time.monotonic())
+    status = receiver.status.snapshot(time.monotonic(), settings['device'])
+    status.update(transport='telemetry', ssh_state='disabled',
+        radio_session_confirmed=receiver.session_confirmed, radio_rx_bytes=receiver.rx_bytes,
+        radio_fc_messages=receiver.fc_messages)
+    ok = metrics['received'] == PROBES
+    radio_result = ('pass' if ok else 'fail',
+        f'RF 왕복 {metrics["received"]}/{PROBES}', metrics)
+    fc_result = ('pass' if status['connected'] else 'fail',
+        'FC heartbeat 수신 · 비행 승인 아님' if status['connected'] else 'RF에서 FC heartbeat 미수신',
+        dict(connected=status['connected'], fc_ready=False, flight_ready=False,
+            tx_bytes=0, fc_status=status))
+    return radio_result, fc_result
+
+
 def run(args):
+    """Local camera and persistent RF relay checks; no SSH/Wi-Fi dependency."""
+    config_sha256 = None
+    settings = dict(device=None, baud=115200, system_id=1, component_id=1)
+    config_path = getattr(args, 'execution_config', None)
+    if config_path is not None:
+        try:
+            from .station_execution import load_config
+            from .station_prepare import digest
+            config = load_config(config_path)
+            config_sha256 = digest(config)
+            settings = {key: config['fc'][key] for key in settings}
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, ImportError) as error:
+            emit('telemetry', 'fail', '실행 설정 확인 필요 · '+type(error).__name__)
+            print(json.dumps(dict(event='complete', connection_ready=False, flight_ready=False,
+                config_sha256=None)), flush=True)
+            return 1
+    states = {}
+    emit('video', 'running', '점검 중')
+    try:
+        state, detail, metrics = check_video(args.status_topic, getattr(args, 'image_topic', None))
+    except (OSError, RuntimeError, ValueError, ImportError) as error:
+        state, detail, metrics = 'fail', '영상 점검 실패 · '+type(error).__name__, {}
+    states['video'] = state
+    emit('video', state, detail, **metrics)
+    for check, detail in (('wifi', 'RF 통신 사용 · Wi-Fi 불필요'),
+                          ('ssh', '사용 안 함 · Pi 상시 중계'),
+                          ('clock', 'RF 수신시각 사용 · 기기간 시계 동기화 미검증')):
+        emit(check, 'skip', detail, required=False)
+    emit('telemetry', 'running', 'Pi 상시 RF 중계 확인 중')
+    emit('fc', 'running', '같은 RF 포트에서 FC 상태 수신 중')
+    try:
+        radio_result, fc_result = check_relay(args, settings)
+    except (OSError, RuntimeError, ValueError, ImportError) as error:
+        radio_result = 'fail', 'RF 점검 실패 · '+type(error).__name__, {}
+        fc_result = 'skip', 'RF 연결 후 FC 확인', {}
+    for check, result in (('telemetry', radio_result), ('fc', fc_result)):
+        state, detail, metrics = result
+        states[check] = state
+        emit(check, state, detail, **metrics)
+    ready = all(value == 'pass' for value in states.values())
+    print(json.dumps(dict(event='complete', connection_ready=ready, flight_ready=False,
+        config_sha256=config_sha256)), flush=True)
+    return 0 if ready else 1
+
+
+def run_ssh(args):
+    """Legacy explicit API retained for old diagnostics, never the UI/default."""
     remote_args = argparse.Namespace(**vars(args))
     config_sha256 = None
     config_path = getattr(args, 'execution_config', None)

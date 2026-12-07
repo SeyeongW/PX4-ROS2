@@ -379,18 +379,9 @@ def run(args):
     nonce = secrets.randbits(63) or 1
     progress('connect', 'Pi 모의 경로 응답기 연결')
     with preflight.open_radio(args.telemetry_device, args.telemetry_baud) as port:
-        process = subprocess.Popen(preflight.ssh_args(args.pi_host, args.telemetry_device,
-            args.telemetry_baud, '--remote-respond', nonce), stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
         try:
-            process.stdin.write(bootstrap())
-            process.stdin.close()
-            preflight.read_remote_ready(process)
             result = exchange(Client(port, f'{nonce:016x}'),
                               await_start=wait_for_start if args.wait_for_start else None)
-            # Let the remote responder release its radio itself after final ACK.
-            if process.wait(timeout=4) != 0:
-                raise RuntimeError('Pi 모의 응답기 종료 오류')
             return result
         except BaseException:
             # One best-effort application cancellation; no wait during shutdown.
@@ -401,10 +392,6 @@ def run(args):
             except (OSError, ValueError):
                 pass
             raise
-        finally:
-            preflight.stop_process(process)
-            process.stdin.close()
-            process.stdout.close()
 
 
 def main(argv=None):

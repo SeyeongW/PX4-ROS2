@@ -283,7 +283,7 @@ def test_bootstrap_imports_without_remote_package(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_run_cancellation_reaps_ssh_and_closes_radio(monkeypatch):
+def test_rf_only_run_cancellation_sends_only_cancel_and_closes_radio(monkeypatch):
     events = []
     class Port:
         def __enter__(self):
@@ -299,27 +299,39 @@ def test_run_cancellation_reaps_ssh_and_closes_radio(monkeypatch):
             events.append('cancel_sent')
             return len(data)
 
-    class Stream:
-        def write(self, data):
-            assert '<rehearsal>' in data and 'station_preflight' in data
-
-        def close(self):
-            events.append('stream_closed')
-
-    process = SimpleNamespace(stdin=Stream(), stdout=Stream())
     monkeypatch.setattr(rehearsal.preflight, 'port_readiness', lambda device: ('pass', '', {}))
     monkeypatch.setattr(rehearsal.preflight, 'open_radio', lambda *args: Port())
-    monkeypatch.setattr(rehearsal.subprocess, 'Popen', lambda *a, **k: process)
-    monkeypatch.setattr(rehearsal.preflight, 'stop_process', lambda proc: events.append('ssh_reaped'))
-    def cancel(proc):
+    monkeypatch.setattr(rehearsal.subprocess, 'Popen', lambda *a, **k: pytest.fail('SSH/process started'))
+    monkeypatch.setattr(rehearsal.preflight, 'read_remote_ready', lambda *a: pytest.fail('SSH handshake attempted'))
+    def cancel(*a, **k):
         raise KeyboardInterrupt()
-    monkeypatch.setattr(rehearsal.preflight, 'read_remote_ready', cancel)
+    monkeypatch.setattr(rehearsal, 'exchange', cancel)
     args = SimpleNamespace(pi_host='balloon-pi', telemetry_device=rehearsal.preflight.DEFAULT_DEVICE,
-                           telemetry_baud=57600)
+                           telemetry_baud=57600, wait_for_start=False)
     with pytest.raises(KeyboardInterrupt):
         rehearsal.run(args)
-    assert 'ssh_reaped' in events and events[-1] == 'port_closed'
-    assert events.index('cancel_sent') < events.index('ssh_reaped')
+    assert events == ['cancel_sent', 'port_closed']
+
+
+def test_rf_only_run_success_uses_existing_relay_and_closes_radio(monkeypatch, capsys):
+    class Radio(Loopback):
+        closed = False
+        def __enter__(self): return self
+        def __exit__(self, *args): self.closed = True
+    radio = Radio()
+    monkeypatch.setattr(rehearsal.secrets, 'randbits', lambda bits: int(NONCE, 16))
+    monkeypatch.setattr(rehearsal.preflight, 'port_readiness', lambda *a: ('pass', '', {}))
+    monkeypatch.setattr(rehearsal.preflight, 'open_radio', lambda *a: radio)
+    monkeypatch.setattr(rehearsal.subprocess, 'Popen', lambda *a, **k: pytest.fail('SSH/process started'))
+    monkeypatch.setattr(rehearsal.preflight, 'read_remote_ready', lambda *a: pytest.fail('SSH handshake attempted'))
+    result = rehearsal.run(SimpleNamespace(pi_host='unused', telemetry_device='/dev/ttyUSB99',
+        telemetry_baud=57600, wait_for_start=False))
+    assert result['success'] and result['start_acknowledged'] and radio.closed
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    ready = next(row for row in rows if row.get('event') == 'ready')
+    assert ready['test_only'] and ready['flight_ready'] is False
+    assert ready['actual_fc_position_observed'] is False
+    assert set(radio.sent_types) == {'TUNNEL'} and radio.receiver.finished
 
 
 def test_cli_failure_has_explicit_synthetic_contract_and_cancellation_no_success(monkeypatch, capsys):

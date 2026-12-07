@@ -218,7 +218,7 @@ def test_dashboard_path_start_and_stop_reaches_detached_fc_loop(ground_rig, seri
         pump_until(lambda: not window.execution.running, timeout=8.)
         assert window.execution.exit_confirmed, window.execution.detail
         assert not rig['peer'].armed and rig['peer'].landed
-        pump_until(lambda: not process_alive(pid), timeout=5.)
+        assert process_alive(pid), 'persistent relay must survive session completion'
         assert not rig['peer'].errors
     finally:
         pulse.stop()

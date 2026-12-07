@@ -76,6 +76,25 @@ def test_field_profile_owns_capture_size_without_launcher_override(tmp_path, sel
     assert '--rough-path-preview' not in args and '--balloon-diameter-m' not in args
 
 
+@pytest.mark.parametrize('setting', [None, '0', '1'])
+def test_field_launcher_disables_ssh_preview_even_with_legacy_environment(tmp_path, setting):
+    launcher = tmp_path / 'tools/run_field_station.sh'
+    launcher.parent.mkdir()
+    shutil.copyfile(LAUNCHER.with_name(launcher.name), launcher)
+    wrapper = launcher.with_name('run_usb_balloon_yolo.sh')
+    wrapper.write_text(f'#!{sys.executable}\nimport os\n'
+                       'print(os.environ["BALLOON_ONBOARD_PREVIEW"])\n')
+    wrapper.chmod(0o700)
+    env = dict(os.environ)
+    env.pop('BALLOON_ONBOARD_PREVIEW', None)
+    if setting is not None:
+        env['BALLOON_ONBOARD_PREVIEW'] = setting
+    result = subprocess.run(['bash', str(launcher), '--help'], env=env,
+                            text=True, capture_output=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == '0'
+
+
 @pytest.mark.parametrize('selection', ['default', 'absent', 'disabled', 'explicit', 'profile'])
 def test_field_station_loads_only_local_preview_reference(tmp_path, selection):
     tools = tmp_path / 'tools'

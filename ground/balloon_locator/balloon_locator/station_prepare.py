@@ -1,8 +1,8 @@
 """Transfer one exact local preview to Pi memory; never issue a flight command.
 
 The complete Bezier geometry and time laws are hashed, not display samples.
-The temporary SSH responder validates RF delivery and evaluates finite PVAJ and
-C2 joins, then discards its memory on exit. This is not an executable mission,
+The persistent Pi relay validates RF delivery and evaluates finite PVAJ and
+C2 joins, then clears the session memory. This is not an executable mission,
 a continuous dynamics certification, or an observation of live FC position.
 """
 import argparse
@@ -309,6 +309,10 @@ class Client:
                                   attempts=2, cancellable=False)
         return response.get('s') == 'cleared'
 
+    def read_messages(self):
+        """One bounded read from the existing RF owner/parser."""
+        return self.parser.parse_buffer(self.port.read(512)) or ()
+
     def _exchange(self, packet, *, attempts=3, cancellable=True):
         for attempt in range(attempts):
             if cancellable:
@@ -320,7 +324,7 @@ class Client:
             while time.monotonic() < deadline:
                 if cancellable:
                     self.check_cancel()
-                for message in self.parser.parse_buffer(self.port.read(512)) or ():
+                for message in self.read_messages():
                     response = decode(message, payload_type=self.payload_type)
                     if (response is None or response.get('n') != self.nonce
                             or type(response.get('q')) is not int or response['q'] != packet['q']):
@@ -366,12 +370,12 @@ def exchange(client, request):
                 detail='Pi 곡선 수신·PVAJ·구간 연결 확인 · 비행 실행 없음')
 
 
-def wait_held(client, result, process):
+def wait_held(client, result, process=None):
     """Keep only this acknowledged path in memory; there is no start operation."""
     deadline = time.monotonic() + HOLD_SECONDS
     for heartbeat in range(1, int(HOLD_SECONDS / KEEPALIVE_SECONDS)+1):
         client.check_cancel()
-        if process.poll() is not None:
+        if process is not None and process.poll() is not None:
             raise ConnectionError('Pi 준비본 응답기 연결 종료')
         started = time.monotonic()
         if started >= deadline:
@@ -393,7 +397,7 @@ def wait_held(client, result, process):
         next_request = min(deadline, started + KEEPALIVE_SECONDS)
         while time.monotonic() < next_request:
             client.check_cancel()
-            if process.poll() is not None:
+            if process is not None and process.poll() is not None:
                 raise ConnectionError('Pi 준비본 응답기 연결 종료')
             time.sleep(min(.05, max(0., next_request-time.monotonic())))
     return 'hold_expired'
@@ -516,7 +520,7 @@ class Input:
 
 
 def run(args, request, *, check_cancel=None):
-    request = normalize(request)  # Validate before opening a device or SSH.
+    request = normalize(request)  # Validate before opening the local radio.
     state, detail, _ = preflight.port_readiness(args.telemetry_device)
     if state != 'pass':
         raise RuntimeError(detail)
@@ -524,27 +528,14 @@ def run(args, request, *, check_cancel=None):
     hold = getattr(args, 'hold', False)
     emit(dict(metadata(request), event='progress', stage='connect', detail='Pi 준비본 검증 연결'))
     with preflight.open_radio(args.telemetry_device, args.telemetry_baud) as port:
-        argv = preflight.ssh_args(args.pi_host, args.telemetry_device,
-                                  args.telemetry_baud, '--remote-respond', nonce)
-        if hold:
-            argv[-1] += ' --hold'
-        process = subprocess.Popen(argv, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
         client = None
         result, reason, error_detail = None, 'failed', ''
         try:
             client = Client(port, f'{nonce:016x}', check_cancel=check_cancel)
-            process.stdin.write(bootstrap())
-            process.stdin.close()
-            preflight.read_remote_ready(process)
             result = exchange(client, request)
             if hold:
-                reason = wait_held(client, result, process)
+                reason = wait_held(client, result)
             else:
-                if check_cancel:
-                    check_cancel()
-                if process.wait(timeout=4) != 0:
-                    raise RuntimeError('Pi 준비본 응답기 종료 오류')
                 if check_cancel:
                     check_cancel()
                 return result
@@ -560,21 +551,16 @@ def run(args, request, *, check_cancel=None):
                       'link_lost' if isinstance(error, OSError) else 'failed')
             error_detail = str(error)
         finally:
-            try:
-                if hold:
-                    try:
-                        remote_cleared = client.cancel() if client is not None else False
-                    except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
-                        remote_cleared = False
-                    result = dict(result or metadata(request), success=reason == 'hold_expired',
-                                  state='released', held=False, plan_sha256=digest(request),
-                                  remote_cleared=remote_cleared, reason=reason,
-                                  detail=error_detail or 'Pi 경로 대기 종료 · 비행 실행 없음')
-                    emit(dict(result, event='released'))
-            finally:
-                preflight.stop_process(process)
-                process.stdin.close()
-                process.stdout.close()
+            if hold:
+                try:
+                    remote_cleared = client.cancel() if client is not None else False
+                except (OSError, ValueError, RuntimeError, KeyboardInterrupt):
+                    remote_cleared = False
+                result = dict(result or metadata(request), success=reason == 'hold_expired',
+                              state='released', held=False, plan_sha256=digest(request),
+                              remote_cleared=remote_cleared, reason=reason,
+                              detail=error_detail or 'Pi 경로 대기 종료 · 비행 실행 없음')
+                emit(dict(result, event='released'))
         return result
 
 

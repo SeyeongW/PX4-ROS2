@@ -82,10 +82,42 @@ def _nonce(value):
 
 class ExecutionClient(prepare.Client):
     """Low-rate RF client; STOP acknowledgement never means landing completed."""
-    def __init__(self, port, nonce, *, timeout=.7, check_cancel=None):
+    def __init__(self, port, nonce, *, timeout=.7, check_cancel=None, fc_source=(1, 1)):
+        from .station_live_status import FCStatus
         super().__init__(port, _nonce(nonce), timeout=timeout, check_cancel=check_cancel,
                          payload_type=PAYLOAD_TYPE)
         self._staged = False
+        self._fc_status = FCStatus(*fc_source)
+        self._fc_session_confirmed = False
+        self._radio_rx_bytes = self._fc_messages = 0
+
+    def read_messages(self):
+        payload = self.port.read(512)
+        self._radio_rx_bytes += len(payload)
+        messages = self.parser.parse_buffer(payload) or ()
+        if self._fc_session_confirmed:
+            now = time.monotonic()
+            for message in messages:
+                self._fc_messages += len(self._fc_status.feed(bytes(message.get_msgbuf()), now))
+        return messages
+
+    def _exchange(self, packet, **kwargs):
+        # Only a nonce/sequence/source-matched TUNNEL reply proves this RF session.
+        try:
+            response = super()._exchange(packet, **kwargs)
+        except prepare.RemoteRejection:
+            self._fc_session_confirmed = True
+            raise
+        self._fc_session_confirmed = True
+        return response
+
+    def fc_status(self):
+        packet = self._fc_status.snapshot(time.monotonic(), None,
+            detail='실행 RF 소유자의 FC 수신 · 비행 승인 아님')
+        packet.update(transport='telemetry', ssh_state='disabled',
+            radio_session_confirmed=self._fc_session_confirmed,
+            radio_rx_bytes=self._radio_rx_bytes, fc_messages=self._fc_messages)
+        return packet
 
     def request(self, operation, **values):
         try:
@@ -101,6 +133,15 @@ class ExecutionClient(prepare.Client):
         result = prepare.exchange(self, request)
         self._staged, self.sequence = True, 0
         return result
+
+    def open(self, config_hash):
+        """Bind the persistent Pi RF owner to this nonce and exact local config."""
+        if not isinstance(config_hash, str) or re.fullmatch('[0-9a-f]{64}', config_hash) is None:
+            raise ValueError('execution_config_SHA256_required')
+        reply = self._exchange(dict(n=self.nonce, q=-3, o='hello', c=config_hash))
+        if reply.get('c') != config_hash:
+            raise ValueError('Pi_execution_config_mismatch')
+        return reply
 
     def approval(self):
         return self.request('approval')
@@ -122,6 +163,9 @@ class ExecutionClient(prepare.Client):
 
     def keep(self):
         return self.request('keep')
+
+    def rtl(self):
+        return self._exchange(dict(n=self.nonce, q=-2, o='rtl'), attempts=2, cancellable=False)
 
     def stop(self):
         return self._exchange(dict(n=self.nonce, q=-1, o='stop'), attempts=2, cancellable=False)
@@ -151,6 +195,42 @@ class _RadioOutput:
             if count <= 0:
                 raise OSError('radio_write_failed')
             del self.pending[:count]
+
+
+class _ExecutionTelemetry:
+    """Latest FC display frames only; command responses own the RF queue first."""
+    def __init__(self, output, config):
+        from .station_live_status import FCStatus, TelemetryForwarder
+        self.output = output
+        self.status = FCStatus(config['fc']['system_id'], config['fc']['component_id'])
+        self.forwarder = TelemetryForwarder(output, config['radio']['baud'])
+        self.forwarder.budget = min(self.forwarder.budget, 768)
+        self.latest = {}
+
+    def observe(self, message, now):
+        epoch = self.status.epoch
+        messages = self.status.feed(bytes(message.get_msgbuf()), now)
+        if self.status.epoch != epoch or self.status.restart_pending:
+            self.latest.clear()
+        for accepted in messages:
+            kind = accepted.get_type()
+            # The execution pose reply already supplies local position. Avoid heavy duplicates.
+            if kind not in ('ODOMETRY', 'LOCAL_POSITION_NED'):
+                self.latest[kind] = (accepted, now)
+
+    def forward(self, now):
+        if self.output.pending:
+            return  # Never queue display data behind pending command acknowledgements.
+        for kind in sorted(self.latest, key=lambda value: value not in ('HEARTBEAT', 'ESTIMATOR_STATUS')):
+            message, received = self.latest[kind]
+            if now-received > 1.:
+                del self.latest[kind]
+                continue
+            sent = self.forwarder.tx_bytes
+            self.forwarder.forward([message], now)
+            if self.forwarder.tx_bytes > sent:
+                del self.latest[kind]
+                break  # At most one small frame per control tick, no display backlog.
 
 
 def _open_fc(config):
@@ -223,6 +303,8 @@ def serve(config, nonce):
         session = ExecutionSession(nonce, link, config['reference'], config['limits'],
                                    profile_revision=config['field_profile_revision'])
         output = _RadioOutput(radio)
+        telemetry = _ExecutionTelemetry(output, config)
+        link.message_observer = telemetry.observe
         parser = prepare.codec(output, prepare.preflight.REMOTE_ID)
         signals = []
 
@@ -243,7 +325,7 @@ def serve(config, nonce):
                 session.shutdown('signal_' + str(signals[0]))
             try:
                 session.tick()
-                if session.feedback.get('connected') is True:
+                if session.feedback.get('connected') is True and not link.native_rtl.active:
                     now = time.monotonic()
                     if not link.request_observations(now) and link.feedback(now).get('observation_error'):
                         session.shutdown('FC_stream_request_failed')
@@ -262,6 +344,8 @@ def serve(config, nonce):
                             if response is not None:
                                 prepare.send(parser, response, prepare.preflight.LOCAL_ID,
                                              payload_type=PAYLOAD_TYPE)
+                    output.flush()
+                    telemetry.forward(time.monotonic())
                     output.flush()
                 except Exception as error:
                     radio_failed = True
