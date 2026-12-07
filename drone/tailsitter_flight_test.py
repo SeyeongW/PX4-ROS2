@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""PX4 쿼드 인터셉터(테일시터) 자동 센서·파라미터 점검 승인 및 90° 천이 단독 비행 테스트.
+"""PX4 쿼드 인터셉터(테일시터) 자동 센서·파라미터 점검 승인 및 3D 대각선(x=40m, z=30m, 변위 50m) 비행 테스트.
 
 지상국(ground) 표적 수신 없이 파이썬 MAVLink만으로 PX4 센서·EKF2·GPS·배터리·수직 기립 자세 및
-90° 기동 필수 파라미터(FD_FAIL_P/R, 피토관 비활성)를 자동 검증한 뒤, 이상이 없으면 아래 순서로 비행합니다.
+기동 필수 파라미터(FD_FAIL_P/R, 피토관 비활성, MPC_THR_HOVER)를 자동 검증한 뒤 아래 순서로 비행합니다.
 
 동작 단계 (State Machine):
-  0) PREFLIGHT        : PX4 센서/EKF2/GPS/배터리/Pre-Arm/기립각 + FD_FAIL_P·R 파라미터 검증 -> 자동 승인
-  1) TAKEOFF          : 수직 자세(0°) 스트리밍 -> OFFBOARD 진입 -> ARM(시동) -> 10m 수직 이륙
-  2) TRANSITION       : 속도·고도 폐루프 가속으로 고도 침하 없이 최대 90° 수평 자세까지 점진 천이
-  3) CRUISE           : 고도 10m 유지 + 속도·양력 연동 폐루프(최대 90°)로 100m 고속 직선 순항
-  4) TS_BRAKE_TO_HOVER: 100m 도달 후 폐루프 수평 감속 + 고도 유지로 급상승(Ballooning) 없이 수직 호버 복귀
+  0) PREFLIGHT        : PX4 센서/EKF2/GPS/배터리/Pre-Arm/기립각 + 필수 파라미터 검증 -> 자동 승인
+  1) TAKEOFF          : 수직 자세(0°) 스트리밍 -> OFFBOARD 진입 -> ARM(시동) -> 초기 이륙고도(기본 5m) 수직 상승
+  2) TRANSITION       : 이륙 완료점(0, 5m) -> 목표점(수평 40m, 고도 30m) 3D 직선 경로로 가속 천이 (최대 90° 허용)
+  3) CRUISE           : 3D 직선 회랑 폐루프 유도로 목표점(x=40m, z=30m, 총 변위 50m)까지 100Hz 고속 상승 순항
+  4) TS_BRAKE_TO_HOVER: 목표점(변위 50m) 도달 후 3차원 속도 감속 + 고도 유지로 수직 호버링 복귀
   5) RTL_MONITOR      : 정지 호버 안정화 후 Offboard 중단 -> PX4 AUTO.RTL 인계 확인 및 착륙 관측
 """
 import argparse
@@ -53,28 +53,29 @@ PREFLIGHT_HOLD = 2.0          # 모든 점검 항목이 연속 정상으로 유�
 MIN_SATELLITES = 6            # 최소 요구 GPS 위성 수 [개]
 MAX_HDOP = 2.5                # 최대 허용 수평 위치 정밀도 저하율 (HDOP = eph / 100)
 MIN_BATTERY_PCT = 20          # 최소 요구 배터리 잔량 [%]
-MIN_BATTERY_V = 0.0           # 최소 요구 배터리 전압 [V] (0.0이면 비활성, 예: 6S 운용 시 21.6 권장)
+MIN_BATTERY_V = 0.0           # 최소 요구 배터리 전압 [V] (0.0이면 비활성, 예: 4S 운용 시 14.4 지정 가능)
 MAX_PAD_TILT_DEG = 15.0       # 이륙 패드 수직 기립 허용 기울기 [deg] (전도 및 SENS_BOARD_ROT 오설정 감지)
 MAX_HOME_OFFSET_M = 5.0       # 현재 GPS와 HOME_POSITION 간 허용 수평 거리 [m]
 MAX_GROUND_DRIFT_MPS = 0.5    # 지상 정지 상태에서 허용하는 최대 EKF 속도 드리프트 [m/s]
 
-# 인터셉터 비행 프로파일 및 90° 폐루프 제어 파라미터
-TAKEOFF_ALT = 10.0            # 수직 이륙 및 순항 유지 목표 상대고도 [m]
-ALT_TOL = 0.8                 # 이륙 완료 판정 고도 허용 오차 [m]
-TAKEOFF_TIMEOUT = 25.0        # 수직 이륙 제한 시간 [s]
-TRANSITION_TIME = 2.0         # 전방 가속 명령 램프업 천이 시간 [s] (실제 기울기는 속도·고도 폐루프가 결정)
-CRUISE_DIST = 100.0           # 천이 완료 후 전진 직선 순항 목표 거리 [m]
-CRUISE_SPEED = 15.0           # 인터셉터 전진 순항 목표 속도 [m/s]
-LIFT_CRUISE_SPEED = 14.2      # 동체/핀 양력이 중력을 지지하는 기준 속도 [m/s] (시뮬 tailsitter_guidance.py 동일 기준)
-MAX_TILT_DEG = 90.0           # 최대 허용 기수 숙임 각도 [deg] (90° = 노즈콘 수평 정면 지향)
+# 인터셉터 3D 비행 프로파일 (기본: 5m 수직 이륙 -> 수평 40m · 고도 30m 목표점 직선 비행, 총 변위 50m)
+TAKEOFF_ALT = 5.0             # 초기 지면 이탈 수직 이륙 상대고도 [m]
+ALT_TOL = 0.6                 # 수직 이륙 완료 판정 고도 허용 오차 [m]
+TAKEOFF_TIMEOUT = 20.0        # 수직 이륙 제한 시간 [s]
+TARGET_HORIZ_M = 40.0         # 이륙점 기준 목표 수평 거리 x [m]
+TARGET_ALT_M = 30.0           # 이륙점 기준 목표 수직 고도 z [m] (x=40, z=30 -> 원점 기준 총 변위 50m)
+TRANSITION_TIME = 1.8         # 수직 호버 -> 3D 대각선 가속 명령 램프업 천이 시간 [s]
+CRUISE_SPEED = 14.0           # 3D 직선 경로 목표 비행 속도 [m/s]
+LIFT_CRUISE_SPEED = 14.2      # 동체/핀 양력이 중력을 지지하는 기준 수평속도 [m/s]
+MAX_TILT_DEG = 90.0           # 최대 허용 기수 숙임 각도 [deg] (90° = 수평 정면까지 제한 없음)
 HOVER_THRUST = None           # None이면 이륙 전 PX4의 MPC_THR_HOVER 파라미터를 자동으로 읽어 사용
-BRAKE_MIN_TIME = 2.5          # 역천이 최소 감속 시간 [s]
-BRAKE_MAX_SPEED = 2.0         # AUTO.RTL 인계 허용 최대 잔여 수평 속도 [m/s]
+BRAKE_MIN_TIME = 2.5          # 목표점 도달 후 역천이 최소 감속 시간 [s]
+BRAKE_MAX_SPEED = 2.2         # AUTO.RTL 인계 허용 최대 잔여 3D 속도 [m/s]
 
 # 안전 한계(지오펜스·고도 범위) 파라미터
-MIN_SAFE_ALT = 3.0            # 순항/감속 중 최소 안전 고도 하한 [m]
-MAX_ALT = 40.0                # 비행 중 최대 고도 상한 [m]
-MAX_DIST = 250.0              # 이륙점 기준 최대 수평 비행 반경 지오펜스 [m]
+MIN_SAFE_ALT = 2.5            # 천이/순항/감속 중 최소 안전 고도 하한 [m]
+MAX_ALT = 60.0                # 비행 중 최대 고도 상한 [m] (목표 30m + 감속 여유 포함)
+MAX_DIST = 150.0              # 이륙점 기준 최대 수평 비행 반경 지오펜스 [m]
 RTL_TIMEOUT = 180.0           # AUTO.RTL 전환 후 착륙/DISARM 확인 대기 한계 [s]
 PX4_AUTO_RTL = 5              # PX4 custom submode 번호 (4=AUTO, 5=AUTO.RTL)
 
@@ -116,49 +117,60 @@ def decode_px4_param(msg) -> float:
     return float(struct.unpack(fmt, packed[:struct.calcsize(fmt)])[0])
 
 
-def compute_interceptor_cmd(
-    pos_ned, vel_ned, origin, dir_xy, yaw, alt_des, speed_des,
-    hover_thrust, lift_speed, max_tilt_deg, trans_alpha, alt_int,
+def compute_interceptor_3d_cmd(
+    pos_ned, vel_ned, start_p0, u_path, path_len, yaw,
+    speed_des, hover_thrust, lift_speed, max_tilt_deg, trans_alpha, perp_int,
 ):
-    """인터셉터 속도·고도 폐루프 SO(3) 쿼터니언 및 추력 산출 (시뮬 tailsitter_guidance.py 원리 기반, 최대 90°).
+    """3차원 대각선/수평 직선 회랑 추종 SO(3) 쿼터니언 및 추력 산출 (최대 90° 허용).
 
-    - 저속 구간에서는 중력 보상(a_up ≈ 9.81)이 유지되어 고도 침하 없이 ~50° 대각선 가속 수행
-    - 전진 속도가 붙어 동체/핀 양력(lift_frac)이 커질수록 a_up이 감소하여 최대 90° 수평 자세로 자연 진입
-    - 실기체 양력이 부족해 고도가 내려가려 하면 고도 PID(alt_err, alt_int)가 즉시 기수를 필요한 각도만큼만
-      살짝 들어 올려(예: 75°~85°) 10m 저고도에서도 바닥 침하를 방지
-    - 요구 비추력 벡터 f_cmd의 방향(쿼터니언)과 크기(추력)를 정확히 일치시켜 0°~90° 전 구간 가속도 정합 보장
+    - 이륙 완료점(start_p0)에서 목표점(target_ned)을 잇는 3D 직선(u_path)에 대해 축방향 가속도(a_along)와
+      수직 복원 가속도(a_perp, PID)를 분리 계산한 뒤 중력·양력 보상(-g_eff_ned)을 합성
+    - 요구 비추력 벡터 f_cmd의 방향(코 지향 쿼터니언)과 크기(정규화 추력)를 정확히 일치시켜
+      대각선 상승(x=40m, z=30m) 및 수평 순항(0°~90°) 전 영역에서 경로 이탈/침하 없이 직선 비행
     """
-    alt = float(origin[2] - pos_ned[2])
-    vz = -float(vel_ned[2])
-    v_fwd = float(vel_ned[0] * dir_xy[0] + vel_ned[1] * dir_xy[1])
+    rel = pos_ned - start_p0
+    prog = float(np.dot(rel, u_path))
+    closest_pt = start_p0 + float(np.clip(prog, 0.0, path_len)) * u_path
 
-    # 1) 횡방향 직선 회랑 복원 가속도 (이륙점 기준 dir_xy 직선 유지)
-    along = max(0.0, float(np.dot(pos_ned[:2] - origin[:2], dir_xy)))
-    lat_pos_err = (origin[:2] + along * dir_xy) - pos_ned[:2]
-    lat_vel = vel_ned[:2] - v_fwd * dir_xy
-    a_lat_xy = np.clip(1.8 * lat_pos_err - 2.0 * lat_vel, -6.0, 6.0)
+    # 1) 3D 직선 경로 이탈(횡방향 + 수직 법선) 복원 PID 가속도 (천이 초반부터 경로 구속 유지)
+    e_perp = closest_pt - pos_ned
+    v_along = float(np.dot(vel_ned, u_path))
+    v_perp = vel_ned - v_along * u_path
+    a_perp = np.clip(6.0 * e_perp + 4.0 * perp_int - 4.5 * v_perp, -14.0, 14.0)
 
-    # 2) 전방 가속도 요구량: 공기저항 피드포워드 + 목표 순항속도 추종
-    a_drag_ff = 3.5 * ((max(0.0, v_fwd) / max(speed_des, 1.0)) ** 2) + 1.2
-    a_fwd = float(np.clip(a_drag_ff + 1.8 * (speed_des - v_fwd), 1.2, 12.0)) * trans_alpha
+    # 2) 경로 진행 방향(u_path) 가속도: 공기저항 피드포워드 + 목표 속도 비례 추종
+    a_drag_ff = 3.2 * ((max(0.0, v_along) / max(speed_des, 1.0)) ** 2) + 1.2
+    a_along = float(np.clip(a_drag_ff + 2.0 * (speed_des - v_along), 1.0, 12.0)) * trans_alpha
 
-    # 3) 상방(-D) 지지 가속도: 속도 제곱 양력 감산 + 고도 PID 피드백 (무양력 실기체에서도 1g 전량 적분 보상 가능)
-    lift_frac = min(1.0, (max(0.0, v_fwd) / max(lift_speed, 1.0)) ** 2) if lift_speed > 0 else 0.0
-    a_up = 9.81 * (1.0 - 0.94 * lift_frac) + 4.5 * (alt_des - alt) + 2.8 * alt_int - 3.4 * vz
-    horiz_mag = math.hypot(a_fwd, float(np.linalg.norm(a_lat_xy * trans_alpha)))
+    # 3) 보수적 동체/핀 양력 감산 및 중력 보상 벡터 합성 + 모터 추력 포화(4S 배터리 등) 시 경로·고도 우선 할당
+    horiz_spd = math.hypot(float(vel_ned[0]), float(vel_ned[1]))
+    lift_frac = min(1.0, (horiz_spd / max(lift_speed, 1.0)) ** 2) if lift_speed > 0 else 0.0
+    g_eff_ned = np.array([0.0, 0.0, 9.81 * (1.0 - 0.45 * lift_frac)], dtype=float)
+
+    f_base = a_perp - g_eff_ned
+    f_max = 9.81 * (0.94 / max(hover_thrust, 0.12))
+    b_proj = float(np.dot(f_base, u_path))
+    disc = b_proj * b_proj - (float(np.dot(f_base, f_base)) - f_max * f_max)
+    if disc > 0.0:
+        a_along = min(a_along, max(0.5, 0.95 * (-b_proj + math.sqrt(disc))))
+    else:
+        a_along = 0.5
+
+    f_cmd = a_along * u_path + f_base
+
+    # 4) 최대 기수 숙임 각도(max_tilt_deg) 상한 클램프 (90°일 때는 수평까지 허용, 수평 아래 다이브 차단)
+    horiz_mag = math.hypot(float(f_cmd[0]), float(f_cmd[1]))
     min_a_up = 0.0 if max_tilt_deg >= 90.0 else horiz_mag / max(math.tan(math.radians(max_tilt_deg)), 1e-3)
-    a_up = float(np.clip(a_up, min_a_up, 15.0))
+    if -f_cmd[2] < min_a_up:
+        f_cmd[2] = -min_a_up
 
-    # 4) 3차원 비추력 벡터 f_cmd -> Wings-Level(Roll=0°) 쿼터니언 및 크기 비례 추력
-    a_horiz_xy = a_fwd * dir_xy + a_lat_xy * trans_alpha
-    f_cmd = np.array([a_horiz_xy[0], a_horiz_xy[1], -a_up], dtype=float)
     f_mag = float(np.linalg.norm(f_cmd))
     nose_ned = f_cmd / f_mag if f_mag > 1e-3 else np.array([0.0, 0.0, -1.0])
 
     q_cmd = nose_dir_to_quat_frd(nose_ned, yaw_fallback=yaw)
     thrust = float(np.clip(hover_thrust * (f_mag / 9.81), 0.08, 0.94))
     tilt_deg = math.degrees(math.acos(float(np.clip(-nose_ned[2], -1.0, 1.0))))
-    return q_cmd, thrust, tilt_deg
+    return q_cmd, thrust, tilt_deg, e_perp
 
 
 def parse_args(argv=None):
@@ -181,19 +193,21 @@ def parse_args(argv=None):
     ap.add_argument('--min-battery-v', type=float, default=MIN_BATTERY_V)
     ap.add_argument('--max-pad-tilt-deg', type=float, default=MAX_PAD_TILT_DEG)
 
-    # 인터셉터 비행 프로파일 옵션
-    ap.add_argument('--takeoff-alt', type=float, default=TAKEOFF_ALT, help='수직 이륙 및 순항 고도 [m]')
+    # 인터셉터 3D 비행 프로파일 옵션
+    ap.add_argument('--takeoff-alt', type=float, default=TAKEOFF_ALT, help='초기 수직 이륙 고도 [m] (기본 5.0m)')
     ap.add_argument('--alt-tol', type=float, default=ALT_TOL)
+    ap.add_argument('--target-horiz', '--cruise-dist', dest='target_horiz', type=float, default=TARGET_HORIZ_M,
+                    help='이륙점 기준 목표 수평 거리 x [m] (기본 40.0m)')
+    ap.add_argument('--target-alt', type=float, default=TARGET_ALT_M,
+                    help='이륙점 기준 목표 수직 고도 z [m] (기본 30.0m; x=40, z=30 -> 변위 50m)')
     ap.add_argument('--transition-time', type=float, default=TRANSITION_TIME)
-    ap.add_argument('--cruise-dist', type=float, default=CRUISE_DIST, help='천이 후 순항 거리 [m]')
-    ap.add_argument('--cruise-speed', type=float, default=CRUISE_SPEED, help='순항 목표 속도 [m/s]')
-    ap.add_argument('--lift-cruise-speed', type=float, default=LIFT_CRUISE_SPEED,
-                    help='양력이 중력을 지지하는 기준 속도 [m/s] (양력 미확인 기체는 크게 주면 보수적 비행)')
+    ap.add_argument('--cruise-speed', type=float, default=CRUISE_SPEED, help='3D 직선 경로 목표 속도 [m/s]')
+    ap.add_argument('--lift-cruise-speed', type=float, default=LIFT_CRUISE_SPEED)
     ap.add_argument('--max-tilt-deg', type=float, default=MAX_TILT_DEG, help='최대 기수 숙임 각도 [deg] (기본 90°)')
     ap.add_argument('--hover-thrust', type=float, default=HOVER_THRUST,
                     help='수동 지정 호버링 추력 [0.12~0.90]. 생략 시 PX4 MPC_THR_HOVER 자동 적용')
     ap.add_argument('--brake-time', type=float, default=BRAKE_MIN_TIME)
-    ap.add_argument('--heading-deg', type=float, default=None, help='순항 방위각 [deg]. 미지정 시 패드 정면(+X_b) 유지')
+    ap.add_argument('--heading-deg', type=float, default=None, help='비행 방위각 [deg]. 미지정 시 패드 정면(+X_b) 유지')
     ap.add_argument('--min-safe-alt', type=float, default=MIN_SAFE_ALT)
     ap.add_argument('--max-alt', type=float, default=MAX_ALT)
     ap.add_argument('--max-dist', type=float, default=MAX_DIST)
@@ -202,13 +216,16 @@ def parse_args(argv=None):
     a = ap.parse_args(argv)
     if a.execute and a.preflight_only:
         ap.error('cannot combine --execute and --preflight-only')
-    if not (25.0 <= a.max_tilt_deg <= 90.0) or (a.hover_thrust is not None and not (0.12 <= a.hover_thrust <= 0.90)):
-        ap.error('max_tilt_deg must be in [25, 90] and hover_thrust in [0.12, 0.90]')
+    if (not (25.0 <= a.max_tilt_deg <= 90.0)
+            or (a.hover_thrust is not None and not (0.12 <= a.hover_thrust <= 0.90))
+            or not (a.min_safe_alt < a.takeoff_alt <= a.target_alt < a.max_alt - 5.0)
+            or not (5.0 <= a.target_horiz <= a.max_dist - 15.0)):
+        ap.error('invalid altitude/distance/tilt/thrust flight configuration')
     return a
 
 
 def check_px4_preflight(now, a, rx_t, sens, params, pos_g, vel_ned, R_bn, home, landed):
-    """PX4 발진 전 센서·EKF2·GPS·자세·90° 기동 파라미터 점검 -> 이상 항목 리스트 반환(빈 리스트면 승인)."""
+    """PX4 발진 전 센서·EKF2·GPS·자세·필수 파라미터 점검 -> 이상 항목 리스트 반환(빈 리스트면 승인)."""
     errs = []
     hb, ss, est, gps = (sens.get(k) for k in ('HEARTBEAT', 'SYS_STATUS', 'ESTIMATOR_STATUS', 'GPS_RAW_INT'))
 
@@ -259,7 +276,7 @@ def check_px4_preflight(now, a, rx_t, sens, params, pos_g, vel_ned, R_bn, home, 
         if gps.fix_type < 3 or gps.satellites_visible < a.min_satellites or hdop_bad:
             errs.append(f'GPS 불량(fix={gps.fix_type}, sats={gps.satellites_visible})')
 
-    # 5) 90° 인터셉터 기동 필수 PX4 파라미터 확인 (전복 오판 차단 & 피토관 비활성 확인)
+    # 5) 인터셉터 기동 필수 PX4 파라미터 확인 (전복 오판 차단, 피토관 비활성, MPC_THR_HOVER)
     missing_p = [p for p in REQ_PARAMS if p not in params]
     if missing_p:
         errs.append(f'PX4 파라미터 조회 중({",".join(missing_p)})')
@@ -272,7 +289,6 @@ def check_px4_preflight(now, a, rx_t, sens, params, pos_g, vel_ned, R_bn, home, 
             errs.append(f'PX4 MPC_THR_HOVER 범위 비정상({fc_hover:.3f})')
         if a.max_tilt_deg >= 60.0 and not (fd_p == 0.0 or fd_p > a.max_tilt_deg + 5.0):
             errs.append(f'전복 감지 피치 제한 걸림(FD_FAIL_P={fd_p:.0f}° -> 0으로 비활성화 필요)')
-        # Pitch -90° 부근에서는 ZYX 오일러 각 특이점으로 Roll 값도 ±180°로 튈 수 있으므로 FD_FAIL_R=0 필수
         if a.max_tilt_deg >= 80.0 and fd_r != 0.0:
             errs.append(f'90° 오일러 특이점 롤 오판 방지 필요(FD_FAIL_R={fd_r:.0f}° -> 0으로 비활성화 필요)')
 
@@ -323,11 +339,12 @@ def run(a, resources):
 
     cmds = CommandWatchdog(takeoff_timeout=TAKEOFF_TIMEOUT)
     rx_t, boot_t, sens, params = {}, {}, {'n_loc': 0}, {}
-    pos_g = home = landed = origin = cruise_p0 = stream_t0 = pass_t0 = None
+    pos_g = home = landed = origin = start_p0 = target_ned = stream_t0 = pass_t0 = prev_ctrl_t = None
     pos_ned, vel_ned, R_bn = np.zeros(3), np.zeros(3), np.eye(3)
+    u_path, perp_int = np.array([1.0, 0.0, 0.0]), np.zeros(3)
+    path_len = brake_hold_alt = 0.0
     armed = was_offboard = offboard_req = False
-    yaw = vz_int = alt_int = t_next = t_cmd = t_hb = t_log = 0.0
-    prev_ctrl_t = None
+    yaw = vz_int = t_next = t_cmd = t_hb = t_log = 0.0
     hover_thr = a.hover_thrust or 0.50
     stage, stage_t0 = 'PREFLIGHT', time.monotonic()
 
@@ -344,8 +361,8 @@ def run(a, resources):
                 if typ == 'COMMAND_ACK':
                     cmds.receive(msg)
                 elif typ == 'PARAM_VALUE':
-                     raw_id = msg.param_id.decode('ascii', 'ignore') if isinstance(msg.param_id, bytes) else str(msg.param_id)
-                     params[raw_id.rstrip('\x00')] = decode_px4_param(msg)
+                    raw_id = msg.param_id.decode('ascii', 'ignore') if isinstance(msg.param_id, bytes) else str(msg.param_id)
+                    params[raw_id.rstrip('\x00')] = decode_px4_param(msg)
                 elif record_telemetry(msg, rx_t, boot_t, now):
                     cmds.observe(msg)
                     sens[typ], sens[f'{typ}_t'] = msg, now
@@ -412,14 +429,21 @@ def run(a, resources):
                                else (math.atan2(R_bn[1, 0], R_bn[0, 0]) if math.hypot(R_bn[0, 0], R_bn[1, 0]) > 0.2 else 0.0))
                         hover_thr = float(a.hover_thrust if a.hover_thrust is not None else params['MPC_THR_HOVER'])
                         thr_src = 'CLI' if a.hover_thrust is not None else 'PX4 MPC_THR_HOVER'
+                        disp_total = math.hypot(a.target_horiz, a.target_alt)
                         gps, ss = sens['GPS_RAW_INT'], sens['SYS_STATUS']
                         log(f'[PREFLIGHT APPROVED] 승인 완료! (위성={gps.satellites_visible}기, 배터리={ss.battery_remaining}%, '
-                            f'호버추력={hover_thr:.3f}[{thr_src}], FD_FAIL_P/R={params["FD_FAIL_P"]:.0f}/{params["FD_FAIL_R"]:.0f}, '
-                            f'최대천이각={a.max_tilt_deg:.0f}°, 방위각={(math.degrees(yaw) % 360):.1f}°)')
+                            f'호버추력={hover_thr:.3f}[{thr_src}], 목표=(수평 {a.target_horiz:.0f}m, 고도 {a.target_alt:.0f}m, '
+                            f'총변위 {disp_total:.1f}m), 방위각={(math.degrees(yaw) % 360):.1f}°)')
                         if a.preflight_only:
                             return 0
-                        origin, stage, stage_t0 = pos_ned.copy(), 'TAKEOFF', now
-                        log(f'[STAGE -> TAKEOFF] 수직 자세 스트리밍 시작 -> 시동 및 {a.takeoff_alt:.1f}m 이륙 개시')
+                        origin = pos_ned.copy()
+                        target_ned = np.array([
+                            origin[0] + a.target_horiz * math.cos(yaw),
+                            origin[1] + a.target_horiz * math.sin(yaw),
+                            origin[2] - a.target_alt,
+                        ], dtype=float)
+                        stage, stage_t0 = 'TAKEOFF', now
+                        log(f'[STAGE -> TAKEOFF] 수직 자세 스트리밍 시작 -> 시동 및 {a.takeoff_alt:.1f}m 초기 수직 이륙 개시')
                 else:
                     pass_t0 = None
                     if now - t_log >= 1.0:
@@ -443,6 +467,7 @@ def run(a, resources):
             # ── 비행 중 공통 안전 감시 (명령 타임아웃, 텔레메트리 신선도, 지오펜스/고도) ──
             alt = float(origin[2] - pos_ned[2])
             hdist = math.hypot(float(pos_ned[0] - origin[0]), float(pos_ned[1] - origin[1]))
+            disp_3d = float(np.linalg.norm(pos_ned - origin))
             err = cmds.failure(now)
             if (err or not telemetry_fresh(rx_t, now, a.telemetry_timeout, attitude=True, local_position=True)
                     or hdist > a.max_dist or alt > a.max_alt
@@ -453,9 +478,7 @@ def run(a, resources):
                         confirm_auto_mode(mav, PX4_AUTO_LOITER, log)
                 return 1
 
-            dir_xy = np.array([math.cos(yaw), math.sin(yaw)], dtype=float)
-
-            # ── STAGE 1: OFFBOARD 진입, 시동(ARM) 및 10m 수직 이륙 ─────────────
+            # ── STAGE 1: OFFBOARD 진입, 시동(ARM) 및 초기 수직 이륙(기본 5m) ────
             if stage == 'TAKEOFF':
                 if not armed:
                     send_attitude_target(mav, nose_dir_to_quat_frd(np.array([0., 0., -1.]), yaw), 0.15)
@@ -464,7 +487,7 @@ def run(a, resources):
                 else:
                     kx = float(np.clip(-0.08 * (pos_ned[0] - origin[0]) - 0.12 * vel_ned[0], -0.15, 0.15))
                     ky = float(np.clip(-0.08 * (pos_ned[1] - origin[1]) - 0.12 * vel_ned[1], -0.15, 0.15))
-                    vz_err = float(np.clip(0.8 * (a.takeoff_alt - alt), -1.5, 3.0)) - (-float(vel_ned[2]))
+                    vz_err = float(np.clip(0.9 * (a.takeoff_alt - alt), -1.5, 3.0)) - (-float(vel_ned[2]))
                     if landed == M.MAV_LANDED_STATE_IN_AIR:
                         vz_int = float(np.clip(vz_int + vz_err * dt_loop, -2.0, 2.0))
                     thr = float(np.clip(hover_thr + 0.06 * vz_err + 0.025 * vz_int,
@@ -482,67 +505,75 @@ def run(a, resources):
                             log('ARM 시동 요청 (쿼드 인터셉터 수직 이륙)')
 
                 if armed and alt >= a.takeoff_alt - a.alt_tol:
-                    stage, stage_t0, alt_int = 'TRANSITION', now, 0.0
-                    log(f'[STAGE -> TRANSITION] 고도 {alt:.1f}m 도달 -> 폐루프 가속 천이 개시 (최대 {a.max_tilt_deg:.0f}°)')
+                    start_p0 = pos_ned.copy()
+                    p_vec = target_ned - start_p0
+                    path_len = max(float(np.linalg.norm(p_vec)), 1.0)
+                    u_path = p_vec / path_len
+                    perp_int = np.zeros(3)
+                    climb_deg = math.degrees(math.asin(float(np.clip(-u_path[2], -1.0, 1.0))))
+                    stage, stage_t0 = 'TRANSITION', now
+                    log(f'[STAGE -> TRANSITION] 초기 이륙고도 {alt:.1f}m 확보 -> 목표(x={a.target_horiz:.0f}m, '
+                        f'z={a.target_alt:.0f}m, 상승각={climb_deg:.1f}°) 3D 직선 천이 개시')
 
-            # ── STAGE 2: 속도·고도 폐루프 가속 천이 (0° -> 최대 90° 점진 전환) ──
+            # ── STAGE 2: 3D 대각선 직선 경로 가속 천이 ─────────────────────────
             elif stage == 'TRANSITION':
                 dt = now - stage_t0
                 trans_alpha = min(1.0, dt / a.transition_time)
-                alt_int = float(np.clip(alt_int + (a.takeoff_alt - alt) * dt_loop, -4.0, 4.5))
-                q_cmd, thr, tilt_deg = compute_interceptor_cmd(
-                    pos_ned, vel_ned, origin, dir_xy, yaw, a.takeoff_alt, a.cruise_speed,
-                    hover_thr, a.lift_cruise_speed, a.max_tilt_deg, trans_alpha, alt_int,
+                q_cmd, thr, tilt_deg, e_perp = compute_interceptor_3d_cmd(
+                    pos_ned, vel_ned, start_p0, u_path, path_len, yaw,
+                    a.cruise_speed, hover_thr, a.lift_cruise_speed, a.max_tilt_deg, trans_alpha, perp_int,
                 )
+                perp_int = np.clip(perp_int + e_perp * dt_loop, -4.0, 4.0)
                 send_attitude_target(mav, q_cmd, thr)
 
                 if dt >= a.transition_time:
-                    cruise_p0, stage, stage_t0 = pos_ned.copy(), 'CRUISE', now
-                    spd = math.hypot(float(vel_ned[0]), float(vel_ned[1]))
-                    log(f'[STAGE -> CRUISE] 천이 완료(속도={spd:.1f}m/s, 기울기={tilt_deg:.1f}°) '
-                        f'-> {a.cruise_dist:.1f}m 직선 순항 시작')
+                    stage, stage_t0 = 'CRUISE', now
+                    spd = float(np.linalg.norm(vel_ned))
+                    log(f'[STAGE -> CRUISE] 천이 완료(3D속도={spd:.1f}m/s, 기울기={tilt_deg:.1f}°) '
+                        f'-> 목표점(변위 {math.hypot(a.target_horiz, a.target_alt):.0f}m) 직선 상승 순항')
 
-            # ── STAGE 3: 고도 10m 유지 100m 고속 수평 순항 (최대 90° 허용) ──────
+            # ── STAGE 3: 목표점(x=40m, z=30m, 총 변위 50m)까지 3D 직선 비행 ────
             elif stage == 'CRUISE':
-                prog = float(np.dot(pos_ned[:2] - cruise_p0[:2], dir_xy))
-                if prog >= a.cruise_dist:
+                prog = float(np.dot(pos_ned - start_p0, u_path))
+                if prog >= path_len:
+                    brake_hold_alt = max(a.target_alt, alt)
                     stage, stage_t0 = 'TS_BRAKE_TO_HOVER', now
-                    log(f'[STAGE -> TS_BRAKE_TO_HOVER] {prog:.1f}m 순항 완료(고도={alt:.2f}m) -> 폐루프 역천이 감속 개시')
+                    log(f'[STAGE -> TS_BRAKE_TO_HOVER] 목표점 도달! (수평={hdist:.1f}m, 고도={alt:.1f}m, '
+                        f'총변위={disp_3d:.1f}m) -> 역천이 감속 개시')
                     continue
 
-                alt_int = float(np.clip(alt_int + (a.takeoff_alt - alt) * dt_loop, -4.0, 4.5))
-                q_cmd, thr, tilt_deg = compute_interceptor_cmd(
-                    pos_ned, vel_ned, origin, dir_xy, yaw, a.takeoff_alt, a.cruise_speed,
-                    hover_thr, a.lift_cruise_speed, a.max_tilt_deg, 1.0, alt_int,
+                q_cmd, thr, tilt_deg, e_perp = compute_interceptor_3d_cmd(
+                    pos_ned, vel_ned, start_p0, u_path, path_len, yaw,
+                    a.cruise_speed, hover_thr, a.lift_cruise_speed, a.max_tilt_deg, 1.0, perp_int,
                 )
+                perp_int = np.clip(perp_int + e_perp * dt_loop, -4.0, 4.0)
                 send_attitude_target(mav, q_cmd, thr)
 
-                if now - t_log >= 1.0:
+                if now - t_log >= 0.8:
                     t_log = now
-                    spd = math.hypot(float(vel_ned[0]), float(vel_ned[1]))
-                    log(f'[CRUISE] 거리={prog:5.1f}/{a.cruise_dist:.1f}m | 속도={spd:4.1f}m/s | '
-                        f'고도={alt:4.2f}m | 기울기={tilt_deg:4.1f}°')
+                    spd = float(np.linalg.norm(vel_ned))
+                    log(f'[CRUISE] 수평={hdist:4.1f}/{a.target_horiz:.0f}m | 고도={alt:4.1f}/{a.target_alt:.0f}m | '
+                        f'변위={disp_3d:4.1f}m | 속도={spd:4.1f}m/s | 경로오차={float(np.linalg.norm(e_perp)):.2f}m')
 
-            # ── STAGE 4: 폐루프 역천이 감속(Ballooning 억제) -> AUTO.RTL 인계 ───
+            # ── STAGE 4: 목표점 상공 3D 감속(호버링 복귀) -> AUTO.RTL 인계 ─────
             elif stage == 'TS_BRAKE_TO_HOVER':
                 dt = now - stage_t0
-                v_fwd = float(vel_ned[0] * dir_xy[0] + vel_ned[1] * dir_xy[1])
-                spd_horiz = math.hypot(float(vel_ned[0]), float(vel_ned[1]))
+                horiz_spd = math.hypot(float(vel_ned[0]), float(vel_ned[1]))
+                spd_3d = float(np.linalg.norm(vel_ned))
                 vz = -float(vel_ned[2])
 
-                # 잔여 전진 속도에 비례한 역방향 감속 가속도 + 급상승(Ballooning) 억제 고도 PD 제어
+                # 수평 잔여 속도 역제동 + 상승 관성 감쇠로 목표 고도 근처에서 부드럽게 정지 호버 복귀
                 a_brake_xy = -np.clip(2.2 * vel_ned[:2], -6.5, 6.5)
-                lift_frac = min(1.0, (max(0.0, v_fwd) / max(a.lift_cruise_speed, 1.0)) ** 2)
-                a_up = float(np.clip(9.81 * (1.0 - 0.85 * lift_frac) + 3.0 * (a.takeoff_alt - alt) - 2.8 * vz, 2.5, 14.0))
+                lift_frac = min(1.0, (horiz_spd / max(a.lift_cruise_speed, 1.0)) ** 2)
+                a_up = float(np.clip(9.81 * (1.0 - 0.85 * lift_frac) + 2.5 * (brake_hold_alt - alt) - 3.0 * vz, 2.0, 14.0))
                 f_brake = np.array([a_brake_xy[0], a_brake_xy[1], -a_up], dtype=float)
                 f_mag = float(np.linalg.norm(f_brake))
                 q_brake = nose_dir_to_quat_frd(f_brake / f_mag, yaw_fallback=yaw)
                 thr = float(np.clip(hover_thr * (f_mag / 9.81), 0.10, 0.88))
                 send_attitude_target(mav, q_brake, thr)
 
-                # 최소 감속 시간 경과 & 수평 속도 안정화(또는 최대 +2초 경과) 시 AUTO.RTL 인계
-                if (dt >= a.brake_time and spd_horiz <= BRAKE_MAX_SPEED) or dt >= a.brake_time + 2.0:
-                    log(f'[STAGE -> RTL] 감속 완료(잔여속도={spd_horiz:.2f}m/s, 고도={alt:.2f}m) -> PX4 AUTO.RTL 인계')
+                if (dt >= a.brake_time and spd_3d <= BRAKE_MAX_SPEED) or dt >= a.brake_time + 2.5:
+                    log(f'[STAGE -> RTL] 감속 완료(잔여속도={spd_3d:.2f}m/s, 수평={hdist:.1f}m, 고도={alt:.1f}m) -> AUTO.RTL 인계')
                     if not confirm_auto_mode(mav, PX4_AUTO_RTL, log):
                         confirm_auto_mode(mav, PX4_AUTO_LOITER, log)
                         return 1
@@ -559,8 +590,9 @@ def run(a, resources):
 def main(argv=None):
     a = parse_args(argv)
     if not a.execute and not a.preflight_only:
-        print(f'오프라인 설정검사 통과 ({a.takeoff_alt:.0f}m 이륙 -> 최대 {a.max_tilt_deg:.0f}° 천이 '
-              f'-> {a.cruise_dist:.0f}m 순항 -> RTL). 센서·파라미터 점검: --preflight-only / 실행: --execute')
+        disp = math.hypot(a.target_horiz, a.target_alt)
+        print(f'오프라인 설정검사 통과 ({a.takeoff_alt:.0f}m 수직 이륙 -> (x={a.target_horiz:.0f}m, z={a.target_alt:.0f}m, '
+              f'변위 {disp:.0f}m) 대각선 비행 -> RTL). 점검: --preflight-only / 실행: --execute')
         return 0
     with ExitStack() as resources:
         return run(a, resources)

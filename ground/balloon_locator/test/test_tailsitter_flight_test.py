@@ -1,4 +1,4 @@
-"""Unit and fake-FCU tests for drone/tailsitter_flight_test.py (90-deg interceptor mode)."""
+"""Unit and fake-FCU tests for drone/tailsitter_flight_test.py (3D x=40m, z=30m, 50m flight)."""
 import importlib.util
 import math
 from pathlib import Path
@@ -27,7 +27,6 @@ def msg(kind, **kw):
 
 
 def px4_int32_param(name: str, val: int):
-    """Encode INT32 parameter using PX4's byte-wise IEEE-754 float union."""
     fval = struct.unpack('<f', struct.pack('<i', int(val)))[0]
     return msg('PARAM_VALUE', param_id=name.encode('ascii'), param_value=fval, param_type=6)
 
@@ -79,7 +78,7 @@ def test_preflight_sensor_and_param_gate(monkeypatch, fault):
         if s == 1:
             return msg('SYS_STATUS', onboard_control_sensors_present=base,
                        onboard_control_sensors_enabled=base, onboard_control_sensors_health=health,
-                       voltage_battery=24200, battery_remaining=10 if fault == 'batt_low' else 85)
+                       voltage_battery=16200, battery_remaining=10 if fault == 'batt_low' else 85)
         if s == 2:
             return msg('ESTIMATOR_STATUS', flags=ekf,
                        vel_ratio=1.2 if fault == 'ekf_ratio' else 0.1, pos_horiz_ratio=0.1, pos_vert_ratio=0.1)
@@ -111,15 +110,15 @@ def test_preflight_sensor_and_param_gate(monkeypatch, fault):
 
 @pytest.mark.parametrize('fc_hover_thr', [0.62, 0.283])
 @pytest.mark.parametrize('aero_lift_scale', [1.0, 0.0])
-def test_interceptor_90deg_flight_with_and_without_wing_lift(monkeypatch, aero_lift_scale, fc_hover_thr):
+def test_diagonal_40m_30m_50m_interceptor_flight(monkeypatch, aero_lift_scale, fc_hover_thr):
     mod = load_mod()
     st = {'t': 0., 'pt': 0., 'pos': np.zeros(3), 'vel': np.zeros(3), 'q': np.array([1., 0., 0., 0.]),
           'armed': False, 'mode': 0, 'land': common.M.MAV_LANDED_STATE_ON_GROUND, 'slot': 0, 'rtl_t': None,
-          'max_tilt_deg': 0., 'min_cruise_alt': 999., 'in_cruise': False}
+          'arrival_pos': None}
     acks, param_q, logs, atts, modes = [], [], [], [], []
 
     def now():
-        st['t'] += 0.004
+        st['t'] += 0.002
         dt = st['t'] - st['pt']
         if dt >= 0.01:
             st['pt'] = st['t']
@@ -127,10 +126,9 @@ def test_interceptor_90deg_flight_with_and_without_wing_lift(monkeypatch, aero_l
             if st['armed'] and mm == common.PX4_OFFBOARD and atts:
                 st['q'] = np.array(atts[-1][1], dtype=float)
                 nose = -mod.quat_to_rot(*st['q'])[:, 2]
-                tilt = math.degrees(math.acos(float(np.clip(-nose[2], -1.0, 1.0))))
-                st['max_tilt_deg'] = max(st['max_tilt_deg'], tilt)
                 spd = float(np.linalg.norm(st['vel']))
-                lift = aero_lift_scale * min(1.0, (max(0.0, st['vel'][0]) / 14.2) ** 2)
+                horiz_spd = math.hypot(float(st['vel'][0]), float(st['vel'][1]))
+                lift = aero_lift_scale * min(1.0, (horiz_spd / 14.2) ** 2)
                 a_rot = (9.81 / fc_hover_thr) * atts[-1][2] * nose
                 st['vel'] += (a_rot + [0., 0., 9.81 * (1.0 - 0.94 * lift)] - 0.022 * spd * st['vel']) * dt
                 st['pos'] += st['vel'] * dt
@@ -138,8 +136,6 @@ def test_interceptor_90deg_flight_with_and_without_wing_lift(monkeypatch, aero_l
                     st['pos'][2], st['vel'][2] = 0., min(0., st['vel'][2])
                 if -st['pos'][2] > 0.2:
                     st['land'] = common.M.MAV_LANDED_STATE_IN_AIR
-                if st['in_cruise']:
-                    st['min_cruise_alt'] = min(st['min_cruise_alt'], -float(st['pos'][2]))
             elif mm == common.PX4_AUTO and sm == mod.PX4_AUTO_RTL and st['t'] - st['rtl_t'] > 1.0:
                 st['pos'][:], st['vel'][:] = 0., 0.
                 st['land'], st['armed'] = common.M.MAV_LANDED_STATE_ON_GROUND, False
@@ -147,10 +143,8 @@ def test_interceptor_90deg_flight_with_and_without_wing_lift(monkeypatch, aero_l
 
     def capture_log(s, **_):
         logs.append(s)
-        if '[STAGE -> CRUISE]' in s:
-            st['in_cruise'] = True
-        elif '[STAGE -> TS_BRAKE_TO_HOVER]' in s:
-            st['in_cruise'] = False
+        if '[STAGE -> TS_BRAKE_TO_HOVER]' in s:
+            st['arrival_pos'] = st['pos'].copy()
 
     monkeypatch.setattr(mod, 'time', SimpleNamespace(monotonic=now, sleep=lambda _: None))
     monkeypatch.setattr(mod, 'print', capture_log, raising=False)
@@ -169,14 +163,16 @@ def test_interceptor_90deg_flight_with_and_without_wing_lift(monkeypatch, aero_l
         if acks:
             return acks.pop(0)
         st['slot'] += 1
-        s, tm = st['slot'] % 9, int(st['t'] * 1000) + st['slot']
+        s, tm = st['slot'] % 10, int(st['t'] * 1000) + st['slot']
+        if s == 9:
+            return None
         if s == 0:
             return msg('HEARTBEAT', autopilot=common.M.MAV_AUTOPILOT_PX4,
                        base_mode=common.M.MAV_MODE_FLAG_SAFETY_ARMED if st['armed'] else 0, custom_mode=st['mode'],
                        system_status=common.M.MAV_STATE_ACTIVE if st['armed'] else common.M.MAV_STATE_STANDBY)
         if s == 1:
             return msg('SYS_STATUS', onboard_control_sensors_present=base, onboard_control_sensors_enabled=base,
-                       onboard_control_sensors_health=base, voltage_battery=24800, battery_remaining=92)
+                       onboard_control_sensors_health=base, voltage_battery=16400, battery_remaining=92)
         if s == 2:
             return msg('ESTIMATOR_STATUS', flags=mod.REQ_EKF, vel_ratio=0.1, pos_horiz_ratio=0.1, pos_vert_ratio=0.1)
         if s == 3:
@@ -222,6 +218,11 @@ def test_interceptor_90deg_flight_with_and_without_wing_lift(monkeypatch, aero_l
     for tag in ('[PREFLIGHT APPROVED]', '[STAGE -> TAKEOFF]', '[STAGE -> TRANSITION]',
                 '[STAGE -> CRUISE]', '[STAGE -> TS_BRAKE_TO_HOVER]', '[STAGE -> RTL]', '[MISSION COMPLETE]'):
         assert tag in joined
-    if aero_lift_scale == 1.0:
-        assert 85.0 <= st['max_tilt_deg'] <= 90.001, f'expected near-90deg cruise tilt, got {st["max_tilt_deg"]:.2f}'
-    assert st['min_cruise_alt'] >= 8.0, f'excessive altitude loss in cruise: min_alt={st["min_cruise_alt"]:.2f}m'
+
+    assert st['arrival_pos'] is not None
+    arr_x = float(st['arrival_pos'][0])
+    arr_z = -float(st['arrival_pos'][2])
+    arr_disp = float(np.linalg.norm(st['arrival_pos']))
+    assert abs(arr_x - 40.0) <= 1.5, f'expected x≈40m, got {arr_x:.2f}m'
+    assert abs(arr_z - 30.0) <= 1.5, f'expected z≈30m, got {arr_z:.2f}m'
+    assert abs(arr_disp - 50.0) <= 1.5, f'expected 50m displacement, got {arr_disp:.2f}m'
