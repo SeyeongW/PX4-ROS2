@@ -107,12 +107,45 @@ def test_video_observer_uses_its_own_ros_context_and_cleans_up(monkeypatch):
     assert calls[-3:] == ['executor shutdown', 'node destroyed', 'context shutdown']
 
 
-def test_wifi_requires_connected_interface_and_routable_address(monkeypatch):
-    responses = iter([(0, 'wlan0:wifi:connected\n', ''),
+@pytest.mark.parametrize('device,kind', [('wlan0', 'wifi'), ('enp3s0', 'ethernet')])
+def test_network_accepts_connected_wifi_or_ethernet_with_usable_address(monkeypatch, device, kind):
+    responses = iter([(0, f'{device}:{kind}:connected\n', ''),
                       (0, 'fe80\\:\\:1234/64\n192.168.1.4/24\n', '')])
-    monkeypatch.setattr(check, 'command', lambda *a, **k: next(responses))
+    calls = []
+    monkeypatch.setattr(check, 'command', lambda argv, **k: calls.append(argv) or next(responses))
     state, _, metrics = check.check_wifi()
-    assert state == 'pass' and metrics['addresses'] == ['192.168.1.4']
+    assert state == 'pass' and metrics == dict(interface=device, addresses=['192.168.1.4'])
+    assert calls[-1][-1] == device
+
+
+@pytest.mark.parametrize('status_rc,row,address_rc,addresses', [
+    (1, 'enp3s0:ethernet:connected', 0, '192.168.1.4/24'),
+    (0, 'enp3s0:ethernet:disconnected', 0, '192.168.1.4/24'),
+    (0, 'docker0:bridge:connected', 0, '172.17.0.1/16'),
+    (0, 'enp3s0:ethernet:connected', 1, '192.168.1.4/24'),
+    (0, 'enp3s0:ethernet:connected', 0, ''),
+    (0, 'enp3s0:ethernet:connected', 0, '127.0.0.1/8\n169.254.1.4/16\n0.0.0.0/0\nbad'),
+])
+def test_network_rejects_disconnected_virtual_or_addressless_links(
+        monkeypatch, status_rc, row, address_rc, addresses):
+    responses = iter([(status_rc, row + '\n', ''), (address_rc, addresses, '')])
+    monkeypatch.setattr(check, 'command', lambda *a, **k: next(responses))
+    assert check.check_wifi()[0] == 'fail'
+
+
+@pytest.mark.parametrize('failed_check', [None, 'ssh', 'fc'])
+def test_ethernet_keeps_preflight_protocol_and_independent_ssh_fc_checks(monkeypatch, capsys, failed_check):
+    responses = iter([(0, 'enp3s0:ethernet:connected\n', ''), (0, '192.168.1.4/24\n', '')])
+    monkeypatch.setattr(check, 'command', lambda *a, **k: next(responses))
+    for name in ('video', 'ssh', 'clock', 'fc', 'telemetry'):
+        state = 'fail' if name == failed_check else 'pass'
+        monkeypatch.setattr(check, 'check_' + name, lambda *a, state=state: (state, 'mock', {}))
+    assert check.run(args()) == (1 if failed_check else 0)
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    network = next(event for event in events if event.get('check') == 'wifi' and event['state'] != 'running')
+    assert network['state'] == 'pass' and network['metrics']['interface'] == 'enp3s0'
+    assert events[-1] == dict(event='complete', connection_ready=failed_check is None,
+                             flight_ready=False, config_sha256=None)
 
 
 @pytest.mark.parametrize('host,device', [('-oProxyCommand=bad', check.DEFAULT_DEVICE),

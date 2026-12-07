@@ -1,19 +1,26 @@
-"""Three seconds of FC receive-only status over trusted SSH; never flight approval.
+"""Bounded FC receive-only status over SSH or an explicitly selected RF relay.
 
-No radio is opened, no MAVLink writer is attached, and no remote file is installed.
-The UI schedules subsequent observations after this process releases the FC port.
+SSH starts the temporary relay; telemetry observations come only from RF bytes.
+Neither mode writes to the FC or grants flight approval.
 """
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 import re
+import secrets
+import select
 import shlex
 import signal
 import subprocess
 import time
 
 from . import station_preflight as preflight
+
+RF_RATES = dict(HEARTBEAT=2., SYS_STATUS=1., BATTERY_STATUS=1., ATTITUDE=3.,
+    ODOMETRY=5., LOCAL_POSITION_NED=5., ESTIMATOR_STATUS=2., GPS_RAW_INT=1.,
+    GLOBAL_POSITION_INT=1.)
 
 
 def emit(packet):
@@ -28,8 +35,19 @@ def vector(values):
     return list(values) if all(number(value) is not None for value in values) else None
 
 
-def empty_status(device=None, *, state='pass', detail='FC 수신 관측 · 비행 승인 아님'):
-    return dict(event='fc_status', transport='ssh', fc_port_state=state, device=device,
+def usable_odometry(message):
+    from pymavlink.dialects.v20 import common as M
+    return ((message.frame_id, message.child_frame_id) == (M.MAV_FRAME_LOCAL_NED, M.MAV_FRAME_LOCAL_NED)
+        and 0 < message.time_usec < 10**15 and message.estimator_type == M.MAV_ESTIMATOR_TYPE_AUTOPILOT
+        and 0 <= message.quality <= 100 and vector(message.q) is not None
+        and abs(sum(value*value for value in message.q)-1.) <= .01
+        and vector((message.x, message.y, message.z, message.vx, message.vy, message.vz)) is not None)
+
+
+def empty_status(device=None, *, state='pass', detail='FC 수신 관측 · 비행 승인 아님',
+                 ssh_state='unknown'):
+    return dict(event='fc_status', transport='ssh', ssh_state=ssh_state,
+        fc_port_state=state, device=device,
         detail=detail, rx_bytes=0, tx_bytes=0, heartbeat_age_sec=None, connected=False,
         firmware=None, mavtype=None, armed=None, mode=None, system_status=None,
         battery=None, attitude=None, position=None, horizontal_valid=None,
@@ -50,12 +68,12 @@ class FCStatus:
 
     def feed(self, payload, now):
         self.rx_bytes += len(payload)
+        accepted = []
         for message in self.parser.parse_buffer(payload) or ():
             if (message.get_srcSystem(), message.get_srcComponent()) != self.source:
                 continue
             kind = message.get_type()
-            if kind not in ('HEARTBEAT', 'SYS_STATUS', 'BATTERY_STATUS', 'ATTITUDE',
-                            'ODOMETRY', 'LOCAL_POSITION_NED', 'ESTIMATOR_STATUS'):
+            if kind not in RF_RATES:
                 continue
             if kind == 'BATTERY_STATUS' and message.id != 0:
                 continue  # The display describes the primary battery, not a sum of packs.
@@ -72,6 +90,8 @@ class FCStatus:
                 self.stamps[kind] = stamp
                 self.advances[kind] = self.advances.get(kind, 0) + 1
             self.last[kind], self.received[kind] = message, now
+            accepted.append(message)
+        return accepted
 
     def age(self, kind, now):
         return max(0., now-self.received[kind]) if kind in self.received else None
@@ -85,7 +105,7 @@ class FCStatus:
         mode = mavutil.mode_string_v10(hb) if hb else None
         if mode == 'UNKNOWN' or isinstance(mode, str) and mode.startswith('Mode('):
             mode = None
-        packet = empty_status(device, state=state, detail=detail)
+        packet = empty_status(device, state=state, detail=detail, ssh_state='pass')
         packet.update(rx_bytes=self.rx_bytes,
             heartbeat_age_sec=hb_age, connected=hb_age is not None and hb_age <= 2.,
             firmware=name('MAV_AUTOPILOT', hb.autopilot) if hb else None,
@@ -136,13 +156,217 @@ class FCStatus:
                 if not frame_ok:
                     xyz = velocity = None  # Never label another coordinate frame as NED.
                 reset = position.reset_counter
-                valid = (valid and frame_ok and 0 < position.time_usec < 10**15
-                         and position.estimator_type == M.MAV_ESTIMATOR_TYPE_AUTOPILOT
-                         and 0 <= position.quality <= 100 and vector(position.q) is not None
-                         and abs(sum(value*value for value in position.q)-1.) <= .01)
+                valid = valid and usable_odometry(position)
             packet['position'] = dict(frame='LOCAL_NED', xyz_m=xyz, velocity_m_s=velocity,
                                       age_sec=age, valid=bool(valid), reset_counter=reset)
         return packet
+
+
+class TelemetryForwarder:
+    """Forward validated original frames with no queue or reverse FC channel."""
+    def __init__(self, radio, baud):
+        self.radio = radio
+        self.budget = min(2048, baud//20)  # At most half of an 8N1 UART's capacity.
+        self.window_at = None
+        self.window_bytes = self.tx_bytes = self.budget_dropped_messages = 0
+        self.sent = {}
+        self.odometry_at = -math.inf
+
+    def write(self, payload, now, *, priority=False):
+        if self.window_at is None or now-self.window_at >= 1.:
+            self.window_at, self.window_bytes = now, 0
+        limit = self.budget if priority else self.budget-96
+        if self.window_bytes+len(payload) > limit:
+            self.budget_dropped_messages += 1
+            return False
+        written = self.radio.write(payload)
+        if written != len(payload):
+            raise OSError('partial_radio_write')
+        self.window_bytes += written
+        self.tx_bytes += written
+        return True
+
+    def forward(self, messages, now):
+        # An unusable ODOM must neither suppress LOCAL_NED nor shadow it at RX.
+        messages = [m for m in messages if m.get_type() != 'ODOMETRY' or usable_odometry(m)]
+        if any(m.get_type() == 'ODOMETRY' for m in messages):
+            self.odometry_at = now
+        for message in sorted(messages, key=lambda m: m.get_type() not in ('HEARTBEAT', 'ESTIMATOR_STATUS')):
+            kind = message.get_type()
+            if (kind not in RF_RATES or now-self.sent.get(kind, -math.inf) < 1./RF_RATES[kind]
+                    or kind == 'LOCAL_POSITION_NED' and now-self.odometry_at <= .4):
+                continue
+            if self.write(bytes(message.get_msgbuf()), now, priority=kind in ('HEARTBEAT', 'ESTIMATOR_STATUS')):
+                self.sent[kind] = now
+
+
+class TelemetryReceiver:
+    """A query nonce gates RF data; no SSH observation enters this parser."""
+    def __init__(self, settings, nonce):
+        from pymavlink.dialects.v20 import common as M
+        self.parser = M.MAVLink(None)
+        self.parser.robust_parsing = True
+        self.status = FCStatus(settings['system_id'], settings['component_id'])
+        self.nonce, self.session_confirmed = nonce, False
+        self.rx_bytes = self.fc_messages = 0
+
+    def feed(self, payload, now):
+        self.rx_bytes += len(payload)
+        for message in self.parser.parse_buffer(payload) or ():
+            if preflight.ping_matches(message, self.nonce, 0):
+                self.session_confirmed = True
+            elif (self.session_confirmed and message.get_type() in RF_RATES
+                    and (message.get_srcSystem(), message.get_srcComponent()) == self.status.source):
+                self.fc_messages += len(self.status.feed(bytes(message.get_msgbuf()), now))
+
+
+def remote_telemetry(settings, device, baud, nonce):
+    validate_fc(settings)
+    preflight.validate_inputs('balloon-pi', device, baud)
+    if type(nonce) is not int or not 0 < nonce < 2**63:
+        raise ValueError('invalid_relay_nonce')
+    fc_device = settings['device']
+    try:
+        state, detail, metrics = preflight.fc_port_readiness(fc_device)
+        fc_state = state
+        fc_device = metrics.get('device', fc_device)
+        if state == 'pass':
+            state, detail, _ = preflight.port_readiness(device)
+        if state != 'pass':
+            emit(dict(event='rf_bridge', state=state, fc_port_state=fc_state, device=fc_device, detail=detail))
+            return 0
+        if os.path.realpath(fc_device) == os.path.realpath(device):
+            raise ValueError('separate_FC_and_radio_ports_required')
+        status = FCStatus(settings['system_id'], settings['component_id'])
+        with preflight.open_fc_readonly(fc_device, settings['baud']) as fc:
+            with preflight.open_radio(device, baud) as radio:
+                forwarder = TelemetryForwarder(radio, baud)
+                started = time.monotonic()
+                marker = status.M.MAVLink_ping_message(nonce, 0, preflight.LOCAL_ID, preflight.COMPONENT)
+                codec = status.M.MAVLink(None, srcSystem=preflight.REMOTE_ID, srcComponent=preflight.COMPONENT)
+                emit(dict(event='rf_bridge', state='ready', fc_port_state='pass', device=fc_device,
+                          detail='FC 순수 수신 · RF 단방향 중계'))
+                forwarder.write(marker.pack(codec), started, priority=True)
+                while time.monotonic()-started < 3.:
+                    payload = fc.read(4096)
+                    now = time.monotonic()
+                    forwarder.forward(status.feed(payload, now), now)
+        # Report completion only AFTER both remote descriptors are released.
+        emit(dict(event='rf_bridge', state='closed', device=fc_device,
+                  radio_tx_bytes=forwarder.tx_bytes, budget_dropped_messages=forwarder.budget_dropped_messages))
+    except (OSError, ImportError, RuntimeError, ValueError) as error:
+        emit(dict(event='rf_bridge', state='fail', device=fc_device,
+                  detail='Pi RF 중계 실패 · '+type(error).__name__))
+    return 0
+
+
+def remote_radio_settings(args):
+    values = dict(device=preflight.DEFAULT_DEVICE, baud=57600)
+    if args.execution_config is not None:
+        with Path(args.execution_config).open('rb') as stream:
+            data = stream.read(16385)
+        if len(data) > 16384:
+            raise ValueError('execution_config_too_large')
+        config = json.loads(data)
+        if not isinstance(config, dict) or not isinstance(config.get('radio'), dict):
+            raise ValueError('missing_remote_radio_settings')
+        values = {key: config['radio'][key] for key in values}
+    else:
+        values['device'] = getattr(args, 'pi_telemetry_device', None) or values['device']
+        values['baud'] = getattr(args, 'pi_telemetry_baud', None) or values['baud']
+    preflight.validate_inputs(args.pi_host, values['device'], values['baud'])
+    return values
+
+
+def bridge_reply(process, *, timeout=4.5):
+    deadline, data = time.monotonic()+timeout, b''
+    while time.monotonic() < deadline:
+        if select.select([process.stdout], [], [], .05)[0]:
+            chunk = os.read(process.stdout.fileno(), 4096)
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > 4096:
+                raise ValueError('bridge_response_too_large')
+            if b'\n' in data:
+                packet = json.loads(data.split(b'\n', 1)[0])
+                if not isinstance(packet, dict) or packet.get('event') != 'rf_bridge' or packet.get('state') not in ('ready', 'skip', 'fail'):
+                    raise ValueError('invalid_bridge_response')
+                return packet, data.split(b'\n', 1)[1]
+        if process.poll() is not None:
+            break
+    raise TimeoutError('RF_bridge_start_timeout')
+
+
+def run_telemetry(args):
+    settings, remote_radio = fc_settings(args.execution_config), remote_radio_settings(args)
+    receiver = TelemetryReceiver(settings, secrets.randbits(63) or 1)
+    device, ssh_state, bridge_state = settings['device'], 'unknown', 'unknown'
+
+    def report(state='pass', detail='FC → Pi → RF 순수 수신 · 비행 승인 아님', **extra):
+        packet = receiver.status.snapshot(time.monotonic(), device, state=state, detail=detail)
+        packet.update(transport='telemetry', ssh_state=ssh_state, remote_bridge_state=bridge_state,
+            telemetry_device=args.telemetry_device, telemetry_baud=args.telemetry_baud,
+            radio_rx_bytes=receiver.rx_bytes, radio_tx_bytes=0, radio_fc_messages=receiver.fc_messages,
+            radio_session_confirmed=receiver.session_confirmed,
+            age_basis='local_radio_receipt_not_fc_capture', **extra)
+        emit(packet)
+
+    process = None
+    try:
+        state, detail, _ = preflight.port_readiness(args.telemetry_device)
+        if state != 'pass':
+            report('fail', detail)  # Local RF ownership says nothing about Pi FC USB.
+            return 0
+        with preflight.open_radio(args.telemetry_device, args.telemetry_baud) as radio:
+            radio.reset_input_buffer()
+            argv = preflight.ssh_args(args.pi_host, remote_radio['device'], remote_radio['baud'],
+                                      '--remote-telemetry', receiver.nonce)
+            argv[-1] += ' '+shlex.join(['--fc-settings', json.dumps(settings, separators=(',', ':'))])
+            process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, start_new_session=True)
+            process.stdin.write(bootstrap().encode())
+            process.stdin.close()
+            ready, pending_reply = bridge_reply(process)
+            ssh_state = 'pass'
+            bridge_state = 'ready' if ready['state'] == 'ready' else 'fail'
+            device = ready.get('device', device)
+            if ready['state'] != 'ready':
+                report(ready.get('fc_port_state', 'fail'), str(ready.get('detail', 'Pi 중계 준비 실패')))
+                process.wait(timeout=1.)
+                return 0
+            started, next_emit = time.monotonic(), 0.
+            while time.monotonic()-started < 3.:
+                payload = radio.read(4096)
+                now = time.monotonic()
+                receiver.feed(payload, now)
+                if now >= next_emit:
+                    report()
+                    next_emit = now+.5
+            result = process.wait(timeout=1.)
+            closed = pending_reply+process.stdout.read(4097)
+            replies = [json.loads(line) for line in closed.splitlines()]
+            finish = replies[-1] if replies else {}
+            if (result or len(closed) > 4096 or finish.get('event') != 'rf_bridge'
+                    or finish.get('state') != 'closed'):
+                raise RuntimeError('remote_bridge_close_unconfirmed')
+            bridge_state = 'closed'
+            report(detail=('FC → Pi → RF 수신 완료 · 비행 승인 아님' if receiver.fc_messages
+                           else 'RF FC 상태 미수신 · SSH 관리 연결 확인'),
+                   remote_radio_tx_bytes=finish.get('radio_tx_bytes'),
+                   remote_budget_dropped_messages=finish.get('budget_dropped_messages'))
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError, subprocess.TimeoutExpired) as error:
+        bridge_state = 'fail'
+        if ssh_state == 'unknown' and process is not None:
+            ssh_state = 'fail'
+        report('fail', 'RF 상태 조회 실패 · '+type(error).__name__)
+        return 1
+    finally:
+        if process is not None:
+            preflight.stop_process(process)
+            process.stdin.close()
+            process.stdout.close()
 
 
 def validate_fc(settings):
@@ -172,23 +396,31 @@ def fc_settings(path=None):
 
 def remote(settings):
     validate_fc(settings)
-    status = FCStatus(settings['system_id'], settings['component_id'])
-    state, detail, metrics = preflight.fc_port_readiness(settings['device'])
-    device = metrics.get('device', settings['device'])
-    if state != 'pass':
-        emit(status.snapshot(time.monotonic(), device, state=state, detail=detail))
-        return 0
-    with preflight.open_fc_readonly(device, settings['baud']) as port:
-        started = time.monotonic()
-        next_emit = started
-        while time.monotonic()-started < 3.:
-            payload = port.read(4096)
-            now = time.monotonic()
-            status.feed(payload, now)
-            if now >= next_emit:
-                emit(status.snapshot(now, device))
-                next_emit = now+.5
-        emit(status.snapshot(time.monotonic(), device))
+    device = settings['device']
+    try:
+        status = FCStatus(settings['system_id'], settings['component_id'])
+        state, detail, metrics = preflight.fc_port_readiness(device)
+        device = metrics.get('device', device)
+        if state != 'pass':
+            emit(status.snapshot(time.monotonic(), device, state=state, detail=detail))
+            return 0
+        with preflight.open_fc_readonly(device, settings['baud']) as port:
+            started = time.monotonic()
+            next_emit = started
+            while time.monotonic()-started < 3.:
+                payload = port.read(4096)
+                now = time.monotonic()
+                status.feed(payload, now)
+                if now >= next_emit:
+                    emit(status.snapshot(now, device))
+                    next_emit = now+.5
+            emit(status.snapshot(time.monotonic(), device))
+    except (OSError, ImportError, RuntimeError) as error:
+        # A handled FC problem still proves that the Pi answered over SSH.
+        # Exit normally after this protocol response so the laptop does not
+        # overwrite it with a second, misleading SSH failure.
+        emit(empty_status(device, state='fail', ssh_state='pass',
+                          detail='Pi 연결됨 · FC 조회 실패 · '+type(error).__name__))
     return 0
 
 
@@ -206,6 +438,8 @@ def bootstrap():
 
 
 def run(args):
+    if getattr(args, 'transport', 'ssh') == 'telemetry':
+        return run_telemetry(args)
     settings = fc_settings(args.execution_config)
     argv = preflight.ssh_args(args.pi_host, args.telemetry_device, args.telemetry_baud, '--remote-status')
     argv[-1] += ' ' + shlex.join(['--fc-settings', json.dumps(settings, separators=(',', ':'))])
@@ -229,13 +463,19 @@ def main(argv=None):
     parser.add_argument('--pi-host', default='balloon-pi')
     parser.add_argument('--telemetry-device', default=preflight.DEFAULT_DEVICE)
     parser.add_argument('--telemetry-baud', type=int, default=57600)
+    parser.add_argument('--transport', choices=('ssh', 'telemetry'), default='ssh')
+    parser.add_argument('--pi-telemetry-device')
+    parser.add_argument('--pi-telemetry-baud', type=int)
     parser.add_argument('--execution-config')
-    parser.add_argument('--remote-status', action='store_true', help=argparse.SUPPRESS)
+    remote_mode = parser.add_mutually_exclusive_group()
+    remote_mode.add_argument('--remote-status', action='store_true', help=argparse.SUPPRESS)
+    remote_mode.add_argument('--remote-telemetry', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--fc-settings', help=argparse.SUPPRESS)
     parser.add_argument('--nonce', type=int, default=0, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     preflight.validate_inputs(args.pi_host, args.telemetry_device, args.telemetry_baud)
-    if args.remote_status and args.execution_config or args.fc_settings and not args.remote_status:
+    remote_requested = args.remote_status or args.remote_telemetry
+    if remote_requested and args.execution_config or args.fc_settings and not remote_requested:
         parser.error('FC settings are remote-only; execution config is local-only')
 
     def cancel(signum, frame):
@@ -243,16 +483,28 @@ def main(argv=None):
 
     previous = {sig: signal.signal(sig, cancel) for sig in
                 (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGALRM)}
-    signal.alarm(6 if args.remote_status else 10)
+    signal.alarm(6 if remote_requested else 10)
     try:
-        if args.remote_status:
+        if remote_requested:
             settings = validate_fc(json.loads(args.fc_settings)) if args.fc_settings else fc_settings()
+            if args.remote_telemetry:
+                return remote_telemetry(settings, args.telemetry_device, args.telemetry_baud, args.nonce)
             return remote(settings)
         return run(args)
     except KeyboardInterrupt:
         return 130
     except (OSError, ValueError, KeyError, TypeError, ImportError, RuntimeError, subprocess.TimeoutExpired) as error:
-        emit(empty_status(state='fail', detail='FC 상태 수신 실패 · '+type(error).__name__))
+        if args.remote_telemetry:
+            emit(dict(event='rf_bridge', state='fail', detail='RF 중계 실패 · '+type(error).__name__))
+        else:
+            packet = empty_status(state='fail', ssh_state='pass' if args.remote_status else 'fail',
+                                  detail='FC 상태 수신 실패 · '+type(error).__name__)
+            if args.transport == 'telemetry':
+                packet.update(transport='telemetry', remote_bridge_state='fail',
+                    telemetry_device=args.telemetry_device, telemetry_baud=args.telemetry_baud,
+                    radio_rx_bytes=0, radio_tx_bytes=0, radio_fc_messages=0, radio_session_confirmed=False,
+                    age_basis='local_radio_receipt_not_fc_capture')
+            emit(packet)
         return 1
     finally:
         signal.alarm(0)

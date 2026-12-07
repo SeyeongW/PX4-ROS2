@@ -158,12 +158,13 @@ def check_video(topic, image_topic=None):
 
 
 def check_wifi():
+    """Keep the existing check key; Pi SSH can use Wi-Fi or wired LAN."""
     rc, text, _ = command(['nmcli', '-t', '--escape', 'no', '-f', 'DEVICE,TYPE,STATE',
                            'device', 'status'])
     if rc:
-        return 'fail', 'Wi-Fi 상태 조회 실패', {}
+        return 'fail', '네트워크 상태 조회 실패', {}
     devices = [row.split(':')[0] for row in text.splitlines()
-               if row.endswith(':wifi:connected')]
+               if row.endswith((':wifi:connected', ':ethernet:connected'))]
     for device in devices:
         rc, addresses, _ = command(['nmcli', '-g', 'IP4.ADDRESS,IP6.ADDRESS', 'device', 'show', device])
         usable = []
@@ -175,8 +176,8 @@ def check_wifi():
             except ValueError:
                 pass
         if rc == 0 and usable:
-            return 'pass', 'Wi-Fi 연결됨', dict(interface=device, addresses=usable)
-    return 'fail', 'Wi-Fi 연결 또는 IP 확인 필요', {}
+            return 'pass', '네트워크 연결됨', dict(interface=device, addresses=usable)
+    return 'fail', 'Wi-Fi/LAN 연결 또는 IP 확인 필요', {}
 
 
 def validate_inputs(host, device, baud):

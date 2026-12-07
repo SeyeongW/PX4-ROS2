@@ -22,12 +22,17 @@ def _text(value):
     return value[:96] if isinstance(value, str) and value else '—'
 
 
+def _rf_received(packet):
+    count = packet.get('radio_rx_bytes')
+    return packet.get('transport') == 'telemetry' and type(count) is int and 0 < count <= 10**12
+
+
 def status_values(packet, received_at, *, now=None, radio=None, execution=False):
     """Age remote durations with LOCAL receipt time; never compare host clocks."""
     now = time.monotonic() if now is None else now
     elapsed = now-received_at if _number(received_at) else math.inf
     p = packet if isinstance(packet, dict) and 0 <= elapsed <= 5. else {}
-    values = {key: '—' for key in ('pi', 'fc', 'radio', 'system', 'armed', 'mode',
+    values = {key: '—' for key in ('pi', 'usb', 'fc', 'radio', 'system', 'armed', 'mode',
                                   'battery', 'attitude', 'position', 'velocity', 'estimate')}
     def fresh(age, limit):
         return _number(age) and 0 <= age and age+elapsed <= limit
@@ -43,16 +48,29 @@ def status_values(packet, received_at, *, now=None, radio=None, execution=False)
             values['position'] = vector_text(p['position_ned'])+' m'
             values['estimate'] = '실행기 위치 유효 · '+_text(p.get('phase'))
     else:
-        live = (p.get('transport') == 'ssh' and p.get('fc_port_state') == 'pass'
+        rf = p.get('transport') == 'telemetry'
+        if rf:
+            detail = 'FC → Pi → RF 수신 · SSH는 중계 관리 · 비행 승인 아님'
+        live = ((p.get('transport') == 'ssh' or _rf_received(p) and p.get('radio_session_confirmed') is True)
+                and p.get('fc_port_state') == 'pass'
                 and p.get('connected') is True and fresh(p.get('heartbeat_age_sec'), 2.))
-        values['pi'] = ('SSH/FC 조회 실패' if p.get('fc_port_state') == 'fail' else
-                        f'SSH 수신 {elapsed:.1f}초' if p.get('fc_port_state') in ('pass', 'skip') else '수신 대기')
-        values['fc'] = ('연결 · HB '+f"{p['heartbeat_age_sec']+elapsed:.1f}초" if live else
+        # FC absence/busy/error is independent of reaching the onboard computer.
+        ssh = p.get('ssh_state')
+        if ssh is None and p.get('transport') == 'ssh' and p.get('fc_port_state') in ('pass', 'skip'):
+            ssh = 'pass'  # Older successful remote protocol packets.
+        values['pi'] = (f"연결 · SSH {'관리' if rf else '수신'} {elapsed:.1f}초" if ssh == 'pass' else
+                        'SSH 조회 실패' if ssh == 'fail' else '수신 대기')
+        values['usb'] = ('인식 · 사용 중' if p.get('fc_port_state') == 'skip' else
+                         '인식됨' if p.get('fc_port_state') == 'pass' else '미확인')
+        values['fc'] = ('연결 · '+('RF ' if rf else '')+'HB '+f"{p['heartbeat_age_sec']+elapsed:.1f}초" if live else
                         '포트 점유 / 조회 대기' if p.get('fc_port_state') == 'skip' else '미수신 / 오래됨')
         if p:
             detail += '\n'+_text(p.get('detail'))+'\n'+_text(p.get('device'))
             detail += '\n'+_text(p.get('firmware'))+' / '+_text(p.get('mavtype'))
             detail += f" · RX {p.get('rx_bytes', 0)} B / TX 0 B"
+            if rf:
+                detail += '\nRF '+_text(p.get('telemetry_device'))+f" / {p.get('telemetry_baud')} baud"
+                detail += ' · 중계 '+_text(p.get('remote_bridge_state'))
         if live:
             values['armed'] = 'ARMED' if p.get('armed') is True else 'DISARMED' if p.get('armed') is False else '—'
             values['system'] = _text(p.get('system_status')).removeprefix('MAV_STATE_')
@@ -87,6 +105,10 @@ def status_values(packet, received_at, *, now=None, radio=None, execution=False)
     if 0 <= age < math.inf and radio.get('state') in ('pass','fail'):
         values['radio'] = ('마지막 점검 확인' if radio['state']=='pass' else '마지막 점검 실패')+f' · {age:.0f}초 전'
     else: values['radio'] = '미점검'
+    if not execution and p.get('transport') == 'telemetry':
+        current = (f"RF 조회 수신 {p['radio_rx_bytes']} B · {elapsed:.1f}초 전" if _rf_received(p) else
+                   'RF 중계 실패' if p.get('remote_bridge_state') == 'fail' else 'RF 수신 대기')
+        values['radio'] = current + (' · '+values['radio'] if values['radio'] != '미점검' else '')
     return values, detail
 
 
@@ -102,7 +124,11 @@ class StationStatusPanel(QtWidgets.QFrame):
         body=QtWidgets.QWidget();grid=QtWidgets.QGridLayout(body)
         grid.setContentsMargins(0,0,0,0);grid.setHorizontalSpacing(8);grid.setVerticalSpacing(2)
         self.values={}
-        rows=[(('pi','온보드'),('fc','FC MAVLink')), (('radio','RF 점검'),),
+        self._observations={}
+        self._device=None
+        self._transport=None
+        self._execution=False
+        rows=[(('pi','온보드 SSH'),('usb','FC USB')), (('fc','MAVLink'),('radio','RF 수신 / 점검')),
               (('system','FC 상태'),('armed','ARM')), (('mode','비행 모드'),('battery','배터리')),
               (('attitude','자세 R/P/Y'),), (('position','위치 N/E/D'),),
               (('velocity','속도 N/E/D'),), (('estimate','위치 추정'),)]
@@ -119,11 +145,79 @@ class StationStatusPanel(QtWidgets.QFrame):
 
     def update_status(self, packet, received_at, *, radio=None, execution=False, detail=''):
         values,tooltip=status_values(packet,received_at,radio=radio,execution=execution)
+        device=packet.get('device') if isinstance(packet,dict) else None
+        transport=packet.get('transport') if isinstance(packet,dict) else None
+        if (execution != self._execution
+                or device and self._device and device != self._device
+                or transport and self._transport and transport != self._transport):
+            self._observations.clear()
+        self._execution=execution
+        if device: self._device=device
+        if transport: self._transport=transport
+        if not execution:
+            self._show_observations(values,packet,received_at)
         for key,label in self.values.items():
             if label.text()!=values[key]: label.setText(values[key])
         self.title.setText('기체 · 실행기 RF 상태' if execution else
-                          '기체 · MAVLink / SSH'+(' · 조회 종료 대기' if '종료 대기' in detail else ''))
+                          '기체 · MAVLink / '+('RF' if self._transport=='telemetry' else 'SSH')
+                          +(' · 조회 종료 대기' if '종료 대기' in detail else ''))
         self.setToolTip('<qt>'+html.escape(tooltip+('\n'+detail if detail else '')).replace('\n','<br>')+'</qt>')
+
+    def _show_observations(self, values, packet, received_at):
+        """Keep display-only history; never put it back into monitor/flight data."""
+        now=time.monotonic()
+        p=packet if isinstance(packet,dict) else {}
+        elapsed=now-received_at if _number(received_at) else math.inf
+        current=p if 0<=elapsed<=5. else {}
+        ssh=current.get('ssh_state')
+        if ssh is None and current.get('transport')=='ssh' and current.get('fc_port_state') in ('pass','skip'):
+            ssh='pass'
+        link_results={
+            'pi':{'pass':'SSH 응답','fail':'SSH 조회 실패'}.get(ssh),
+            'usb':{'pass':'USB 확인','skip':'USB 확인 · 사용 중',
+                   'fail':'FC 확인 실패'}.get(current.get('fc_port_state'))}
+        for key,result in link_results.items():
+            if result:
+                self._observations[key]=(result,received_at)
+            else:
+                previous=self._observations.get(key)
+                if previous and now>=previous[1]:
+                    values[key]=f'이전 {previous[0]} · {now-previous[1]:.1f}초 전'
+        if _rf_received(current):
+            self._observations['radio']=(f"RF 조회 수신 {current['radio_rx_bytes']} B",received_at)
+        elif not current and self._transport=='telemetry':
+            previous=self._observations.get('radio')
+            if previous and now>=previous[1]:
+                history=f'이전 {previous[0]} · {now-previous[1]:.1f}초 전'
+                values['radio']=history+(' · '+values['radio'] if values['radio']!='미점검' else '')
+        ages={key:p.get('heartbeat_age_sec') for key in ('system','armed','mode')}
+        for key,source in (('battery','battery'),('attitude','attitude'),
+                           ('position','position'),('velocity','position')):
+            item=p.get(source)
+            ages[key]=item.get('age_sec') if isinstance(item,dict) else None
+        for key,age in ages.items():
+            if values[key]!='—' and _number(age) and age>=0 and 0<=elapsed<=5.:
+                self._observations[key]=(values[key],received_at-age)
+            previous=self._observations.get(key)
+            if previous and 0<=now-previous[1]:
+                age=now-previous[1]
+                if values[key]=='—':
+                    values[key]=f'{previous[0]} · 이전 {age:.1f}초 전'
+                elif key in ('battery','attitude','position','velocity'):
+                    values[key]+=f' · {age:.1f}초 전'
+        hb=p.get('heartbeat_age_sec')
+        if ((p.get('transport')=='ssh' or _rf_received(p) and p.get('radio_session_confirmed') is True)
+                and p.get('fc_port_state')=='pass'
+                and p.get('connected') is True and _number(hb) and hb>=0
+                and 0<=elapsed and hb+elapsed<=2.):
+            self._observations['heartbeat']=('',received_at-hb)
+        previous=self._observations.get('heartbeat')
+        if previous and not values['fc'].startswith('연결') and now>=previous[1]:
+            recent=f'최근 HB {now-previous[1]:.1f}초 전'
+            if ssh=='fail' or current.get('fc_port_state')=='fail':
+                values['fc']+=' · '+recent
+            else:
+                values['fc']=recent+' · 재조회 대기'
 
 
 class LiveStatusMonitor(QtCore.QObject):
@@ -168,9 +262,14 @@ class LiveStatusMonitor(QtCore.QObject):
 
     def accept(self, packet):
         if (self._closed or self._failed or not isinstance(packet,dict) or packet.get('event')!='fc_status'
-                or packet.get('transport')!='ssh' or type(packet.get('tx_bytes')) is not int
+                or packet.get('transport') not in ('ssh','telemetry') or type(packet.get('tx_bytes')) is not int
                 or packet['tx_bytes']!=0 or packet.get('fc_port_state') not in ('pass','skip','fail')
                 or type(packet.get('rx_bytes')) is not int or not 0<=packet['rx_bytes']<=10**12):
+            return
+        if packet['transport']=='telemetry' and (type(packet.get('radio_rx_bytes')) is not int
+                or not 0<=packet['radio_rx_bytes']<=10**12
+                or type(packet.get('radio_session_confirmed')) is not bool
+                or packet.get('remote_bridge_state') not in ('ready','closed','fail','unknown')):
             return
         self.packet=dict(packet);self.received_at=time.monotonic();self._received_current=True
         self.detail=_text(packet.get('detail'));self.changed.emit()

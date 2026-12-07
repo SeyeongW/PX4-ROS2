@@ -9,8 +9,8 @@ import pytest
 from PyQt5 import QtCore, QtWidgets
 
 
-def packet():
-    return dict(event='fc_status', transport='ssh', fc_port_state='pass', device='/dev/test',
+def packet(transport='ssh'):
+    result = dict(event='fc_status', transport=transport, fc_port_state='pass', device='/dev/test',
         detail='FC 순수 수신', rx_bytes=2345, tx_bytes=0, connected=True,
         heartbeat_age_sec=.1, firmware='MAV_AUTOPILOT_PX4', mavtype='MAV_TYPE_VTOL_DUOROTOR',
         armed=False, mode='MANUAL', system_status='MAV_STATE_UNINIT',
@@ -19,6 +19,11 @@ def packet():
         position=dict(frame='LOCAL_NED', xyz_m=[1.,2.,-3.], velocity_m_s=[.1,.2,.3],
             age_sec=.1, valid=True, reset_counter=4), horizontal_valid=True,
         estimator_age_sec=.1, reset_changed=True)
+    if transport == 'telemetry':
+        result.update(ssh_state='pass', radio_rx_bytes=2345, telemetry_device='/dev/radio',
+                      telemetry_baud=57600, remote_bridge_state='ready',
+                      radio_session_confirmed=True, radio_fc_messages=5, radio_tx_bytes=0)
+    return result
 
 
 @pytest.fixture
@@ -47,11 +52,12 @@ def test_real_values_and_rf_check_are_distinct(app):
     assert 'SSH' in detail and 'RF' in detail and '비행 승인' in detail
 
 
+@pytest.mark.parametrize('transport', ['ssh', 'telemetry'])
 @pytest.mark.parametrize('case', ['empty','stale','future_receipt','invalid_horizontal','old_estimator',
     'old_position','invalid_position','bad_frame','nonfinite','missing_battery','old_battery','old_attitude'])
-def test_unknown_invalid_and_old_values_are_not_live(app, case):
+def test_unknown_invalid_and_old_values_are_not_live(app, case, transport):
     from balloon_locator.station_status_ui import status_values
-    p=packet(); now=10.2
+    p=packet(transport); now=10.2
     if case=='empty': p=None
     if case=='stale': now=15.
     if case=='future_receipt': now=9.
@@ -71,7 +77,108 @@ def test_unknown_invalid_and_old_values_are_not_live(app, case):
         assert values['battery']=='—'
     if case in ('empty','stale','future_receipt','old_attitude'):
         assert values['attitude']=='—'
-    assert '확인' not in values['radio']
+    assert '점검 확인' not in values['radio']
+
+
+def test_telemetry_observation_separates_rf_data_from_ssh_management(app):
+    from balloon_locator.station_status_ui import status_values
+    p = packet('telemetry')
+    values, detail = status_values(p, 10., now=10.2,
+        radio=dict(state='fail', checked_at=8.))
+    assert 'SSH 관리' in values['pi']
+    assert '연결' in values['fc'] and 'RF' in values['fc']
+    assert 'RF 조회 수신 2345 B' in values['radio']
+    assert '마지막 점검 실패' in values['radio']
+    assert values['position'] == '1.00 / 2.00 / -3.00 m'
+    assert 'FC → Pi → RF' in detail and 'SSH는 중계 관리' in detail
+    assert '/dev/radio' in detail and '57600' in detail
+    # Reaching the remote bridge says nothing about receiving FC packets over RF.
+    p.update(radio_rx_bytes=0, connected=False, heartbeat_age_sec=None)
+    waiting, _ = status_values(p, 10., now=10.2)
+    assert 'SSH 관리' in waiting['pi'] and waiting['radio'] == 'RF 수신 대기'
+    assert '연결' not in waiting['fc'] and waiting['position'] == '—'
+
+
+@pytest.mark.parametrize('ssh_state', [None, 'fail'])
+def test_rf_fc_data_does_not_infer_ssh_management_success(app, ssh_state):
+    from balloon_locator.station_status_ui import status_values
+    p = dict(packet('telemetry'), ssh_state=ssh_state)
+    values, _ = status_values(p, 10., now=10.2)
+    assert '연결' in values['fc'] and values['armed'] == 'DISARMED'
+    assert '연결' not in values['pi']
+    assert values['pi'] == ('수신 대기' if ssh_state is None else 'SSH 조회 실패')
+
+
+def test_monitor_accepts_rf_protocol_but_requires_zero_fc_transmission_and_real_rx_count(app):
+    from balloon_locator.station_status_ui import LiveStatusMonitor
+    m = LiveStatusMonitor()
+    for values in ({'radio_rx_bytes': True}, {'radio_rx_bytes': -1}, {'radio_rx_bytes': None},
+                   {'radio_rx_bytes': 10**13}, {'tx_bytes': 1}, {'remote_bridge_state': 'invented'},
+                   {'radio_session_confirmed': 1}, {'radio_session_confirmed': None}):
+        m.accept(dict(packet('telemetry'), **values))
+        assert m.packet is None
+    p = packet('telemetry')
+    m.accept(p)
+    assert m.packet == p and m.packet is not p
+    m.shutdown_after_event_loop()
+
+
+def test_rf_history_is_marked_and_never_promotes_ssh_or_stale_position(app, monkeypatch):
+    from balloon_locator import station_status_ui as ui
+    now = [10.2]
+    monkeypatch.setattr(ui.time, 'monotonic', lambda: now[0])
+    panel = ui.StationStatusPanel()
+    p = packet('telemetry')
+    panel.update_status(p, 10.)
+    assert panel.title.text() == '기체 · MAVLink / RF'
+    now[0] = 16.
+    panel.update_status(None, None)
+    assert panel.values['radio'].text() == '이전 RF 조회 수신 2345 B · 6.0초 전'
+    assert '이전' in panel.values['position'].text()
+    assert '연결' not in panel.values['pi'].text() and '연결' not in panel.values['fc'].text()
+    empty = dict(p, radio_rx_bytes=0, connected=False, heartbeat_age_sec=None,
+                 position=None, ssh_state=None)
+    panel.update_status(empty, 16.)
+    assert panel.values['radio'].text() == 'RF 수신 대기'
+    assert panel.values['pi'].text() == '이전 SSH 응답 · 6.0초 전'
+    assert '6.1초' in panel.values['position'].text()
+    # Switching to another transport must not relabel the old measurements.
+    panel.update_status(dict(packet(), connected=False, heartbeat_age_sec=None), 16.)
+    assert panel.values['position'].text() == '—' and panel.values['radio'].text() == '미점검'
+    assert panel.title.text() == '기체 · MAVLink / SSH'
+
+
+@pytest.mark.parametrize('radio_bytes', [0, None, -1, True])
+def test_no_rf_bytes_cannot_claim_fc_live_even_if_other_fields_look_valid(app, radio_bytes):
+    from balloon_locator.station_status_ui import status_values
+    values, _ = status_values(dict(packet('telemetry'), radio_rx_bytes=radio_bytes), 10., now=10.1)
+    assert '연결' not in values['fc']
+    assert values['position'] == values['armed'] == values['battery'] == '—'
+
+
+@pytest.mark.parametrize('confirmed', [None, False, 1])
+def test_rf_session_confirmation_is_required_for_live_fc_values(app, confirmed):
+    from balloon_locator.station_status_ui import status_values
+    values, _ = status_values(dict(packet('telemetry'), radio_session_confirmed=confirmed), 10., now=10.1)
+    assert 'RF 조회 수신 2345 B' in values['radio']
+    assert '연결' not in values['fc']
+    assert values['position'] == values['armed'] == values['battery'] == '—'
+
+
+def test_rf_final_closed_packet_is_retained_and_handoff_waits_for_child_exit(app):
+    from balloon_locator.station_status_ui import LiveStatusMonitor
+    p = dict(packet('telemetry'), remote_bridge_state='closed', remote_radio_tx_bytes=2800)
+    code = 'import time; print('+repr(json.dumps(p))+',flush=True); time.sleep(.15)'
+    monitor = LiveStatusMonitor(command=[sys.executable, '-c', code])
+    called = []
+    assert monitor.advance(False)
+    assert monitor.wait_for_idle(lambda: called.append(monitor.running))
+    wait(app, lambda: monitor.packet is not None)
+    assert monitor.packet['remote_bridge_state'] == 'closed'
+    assert monitor.running and not called
+    wait(app, lambda: bool(called))
+    assert called == [False] and monitor.packet['remote_radio_tx_bytes'] == 2800
+    monitor.shutdown_after_event_loop()
 
 
 def test_execution_packet_only_uses_fields_it_really_has(app):
@@ -98,9 +205,10 @@ def test_monitor_is_disabled_by_default_and_rejects_foreign_or_oversized_data(ap
     m.shutdown_after_event_loop()
 
 
-def test_monitor_waits_for_process_exit_before_queued_action(app):
+@pytest.mark.parametrize('transport', ['ssh', 'telemetry'])
+def test_monitor_waits_for_process_exit_before_queued_action(app, transport):
     from balloon_locator.station_status_ui import LiveStatusMonitor
-    code='import time; print('+repr(json.dumps(packet()))+',flush=True); time.sleep(.12)'
+    code='import time; print('+repr(json.dumps(packet(transport)))+',flush=True); time.sleep(.12)'
     m=LiveStatusMonitor(command=[sys.executable,'-c',code])
     called=[]
     assert m.advance(False)
@@ -245,14 +353,14 @@ def test_html_like_status_is_plain_text_and_does_not_change_start(station,app):
 
 def test_local_ssh_failure_never_claims_connected_and_survives_exit(app):
     from balloon_locator.station_status_ui import LiveStatusMonitor, status_values
-    p=dict(event='fc_status',transport='ssh',fc_port_state='fail',device=None,
+    p=dict(event='fc_status',transport='ssh',ssh_state='fail',fc_port_state='fail',device=None,
         detail='FC 상태 수신 실패 · RuntimeError',rx_bytes=0,tx_bytes=0,connected=False)
     m=LiveStatusMonitor(command=[sys.executable,'-c',
         'import sys; print('+repr(json.dumps(p))+',flush=True); sys.exit(1)'])
     calls=[];m.advance(False);m.wait_for_idle(lambda:calls.append(True))
     wait(app,lambda:not m.running)
     values,_=status_values(m.packet,m.received_at)
-    assert values['pi']=='SSH/FC 조회 실패'
+    assert values['pi']=='SSH 조회 실패'
     assert values['armed']==values['position']==values['battery']=='—'
     assert not calls
     m.shutdown_after_event_loop()
@@ -268,3 +376,105 @@ def test_handoff_allows_three_second_read_plus_ssh_startup(app):
         assert calls==[False]
     finally:
         m.shutdown_after_event_loop()
+
+
+def test_remote_fc_failure_keeps_ssh_connection_distinct(app):
+    from balloon_locator.station_status_ui import status_values
+    p = dict(packet(), ssh_state='pass', fc_port_state='fail', connected=False,
+             heartbeat_age_sec=None, device=None)
+    values, _ = status_values(p, 10., now=10.1)
+    assert '연결' in values['pi'] and '실패' not in values['pi']
+    assert values['usb'] == '미확인'
+    assert '미수신' in values['fc']
+    assert values['radio'] == '미점검'
+
+
+def test_panel_preserves_last_numbers_as_history_during_next_query(app, monkeypatch):
+    from balloon_locator import station_status_ui as ui
+    now = [10.2]
+    monkeypatch.setattr(ui.time, 'monotonic', lambda: now[0])
+    panel = ui.StationStatusPanel()
+    panel.update_status(packet(), 10.)
+    now[0] = 11.5
+    empty = dict(packet(), ssh_state='pass', connected=False, heartbeat_age_sec=None,
+                 battery=None, attitude=None, position=None, horizontal_valid=None,
+                 estimator_age_sec=None, armed=None, mode=None, system_status=None)
+    panel.update_status(empty, 11.5)
+    assert '16.2 V' in panel.values['battery'].text()
+    assert '1.0 / 2.0 / 3.0' in panel.values['attitude'].text()
+    assert '1.00 / 2.00 / -3.00' in panel.values['position'].text()
+    for key in ('battery', 'attitude', 'position', 'armed', 'mode'):
+        assert '이전' in panel.values[key].text() and '1.6초' in panel.values[key].text()
+    assert '연결' not in panel.values['fc'].text()
+    now[0] = 15.5
+    panel.update_status(None, None)
+    assert '5.6초' in panel.values['position'].text()
+    # This visual history never changes the current protocol packet.
+    assert empty['position'] is None and empty['connected'] is False
+
+
+def test_history_cannot_mask_invalid_current_position_or_cross_execution(app, monkeypatch):
+    from balloon_locator import station_status_ui as ui
+    monkeypatch.setattr(ui.time, 'monotonic', lambda: 10.2)
+    panel = ui.StationStatusPanel()
+    panel.update_status(packet(), 10.)
+    invalid = dict(packet(), horizontal_valid=False)
+    panel.update_status(invalid, 10.1)
+    assert '이전' in panel.values['position'].text()
+    assert '무효' in panel.values['estimate'].text()
+    panel.update_status(dict(position_valid=False), 10.2, execution=True)
+    assert panel.values['position'].text() == '—'
+    assert panel.values['battery'].text() == '—'
+    panel.update_status(None, None)
+    assert panel.values['position'].text() == '—'
+
+
+def test_display_history_is_cleared_when_fc_device_changes(app, monkeypatch):
+    from balloon_locator import station_status_ui as ui
+    monkeypatch.setattr(ui.time, 'monotonic', lambda: 10.2)
+    panel = ui.StationStatusPanel()
+    panel.update_status(packet(), 10.)
+    other = dict(packet(), device='/dev/other', connected=False, heartbeat_age_sec=None)
+    panel.update_status(other, 10.1)
+    assert panel.values['battery'].text() == '—'
+
+
+def test_link_history_survives_poll_gap_without_claiming_current_connection(app, monkeypatch):
+    from balloon_locator import station_status_ui as ui
+    now = [10.2]
+    monkeypatch.setattr(ui.time, 'monotonic', lambda: now[0])
+    panel = ui.StationStatusPanel()
+    p = dict(packet(), ssh_state='pass')
+    panel.update_status(p, 10.)
+    now[0] = 16.
+    panel.update_status(p, 10.)
+    assert panel.values['pi'].text() == '이전 SSH 응답 · 6.0초 전'
+    assert panel.values['usb'].text() == '이전 USB 확인 · 6.0초 전'
+    assert panel.values['fc'].text() == '최근 HB 6.1초 전 · 재조회 대기'
+    for key in ('pi', 'usb', 'fc'):
+        assert '연결' not in panel.values[key].text()
+    now[0] = 16.1
+    empty = dict(p, heartbeat_age_sec=None, connected=False)
+    panel.update_status(empty, 16.1)
+    assert '연결' in panel.values['pi'].text()
+    assert panel.values['fc'].text() == '최근 HB 6.2초 전 · 재조회 대기'
+
+
+def test_explicit_link_failure_wins_over_success_history(app, monkeypatch):
+    from balloon_locator import station_status_ui as ui
+    now = [10.2]
+    monkeypatch.setattr(ui.time, 'monotonic', lambda: now[0])
+    panel = ui.StationStatusPanel()
+    panel.update_status(dict(packet(), ssh_state='pass'), 10.)
+    fail = dict(packet(), ssh_state='fail', fc_port_state='fail', connected=False,
+                heartbeat_age_sec=None, device=None)
+    now[0] = 11.
+    panel.update_status(fail, 11.)
+    assert panel.values['pi'].text() == 'SSH 조회 실패'
+    assert panel.values['usb'].text() == '미확인'
+    assert '재조회 대기' not in panel.values['fc'].text()
+    now[0] = 17.
+    panel.update_status(fail, 11.)
+    assert panel.values['pi'].text() == '이전 SSH 조회 실패 · 6.0초 전'
+    assert panel.values['usb'].text() == '이전 FC 확인 실패 · 6.0초 전'
+    assert '연결' not in panel.values['pi'].text()
