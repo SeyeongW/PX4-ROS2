@@ -35,6 +35,8 @@ APP_NAME = 'Hummingbird'   # window / header title
 UI_FONT = 'Pretendard'          # bundled in ../fonts (Hangul + Latin UI text)
 NUMBER_FONT = 'JetBrains Mono'  # bundled in ../fonts (fixed-width live numbers)
 PLOT_FONTS = [UI_FONT, 'Noto Sans CJK KR', 'Noto Sans CJK JP', 'DejaVu Sans']
+XYZ_TICKS = 4       # max tick labels per axis on the 3-D path (labels that would overlap are thinned)
+XYZ_ZOOM = 1.2       # 3-D path box zoom inside its canvas (higher clips markers/labels)
 
 
 def _font_directory():
@@ -190,10 +192,13 @@ class PathOverview(QtWidgets.QWidget):
         self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 6), facecolor='#26292d'))
         self.canvas.setMinimumSize(360, 300)
         self.canvas.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
-        grid = self.canvas.figure.add_gridspec(2, 2, height_ratios=[1, 2])
-        self.xy = self.canvas.figure.add_subplot(grid[0, 0])
-        self.altitude = self.canvas.figure.add_subplot(grid[0, 1])
-        self.xyz = self.canvas.figure.add_subplot(grid[1, :], projection='3d')
+        # The 3-D path fills the canvas. The XY and distance-altitude views are kept
+        # (their data stays updated) but hidden, so the 3-D view gets all the space.
+        self.xy = self.canvas.figure.add_axes([0., 0., 1e-3, 1e-3])
+        self.altitude = self.canvas.figure.add_axes([0., 0., 1e-3, 1e-3])
+        self.xy.set_visible(False)
+        self.altitude.set_visible(False)
+        self.xyz = self.canvas.figure.add_subplot(1, 1, 1, projection='3d')
         self.xy.set(xlabel='X [m]', ylabel='Y [m]')
         self.xy.set_title('위에서 본 경로 · XY', fontproperties=korean_font, loc='left', pad=4, color='#aaaaaa')
         self.xy.set_aspect('equal', adjustable='datalim')
@@ -219,8 +224,9 @@ class PathOverview(QtWidgets.QWidget):
                 axis.get_offset_text().set_color('#aaaaaa')
         self.xyz.zaxis.label.set_color('#aaaaaa')
         self.xyz.zaxis.label.set_fontsize(8)
+        self.xyz.tick_params(labelsize=8)
         for axis in (self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis):
-            axis.set_major_locator(MaxNLocator(nbins=2, steps=[1, 2, 5, 10]))
+            axis.set_major_locator(MaxNLocator(nbins=XYZ_TICKS, steps=[1, 2, 5, 10]))
             axis.pane.set_facecolor('#26292d')
             axis.pane.set_edgecolor('#45484d')
         self.xyz.yaxis.set_tick_params(pad=8)  # Separate X/Y values on nearly vertical paths.
@@ -268,8 +274,7 @@ class PathOverview(QtWidgets.QWidget):
     def _fit_axes(self, event=None):
         # Keep text-sized margins when opening details reduces the plot height.
         height = max(self.canvas.height(), 240)
-        self.canvas.figure.subplots_adjust(left=.13, right=.89, bottom=(60 if height < 300 else 52)/height,
-            top=1-24/height, hspace=130/max(height-150, 1), wspace=.55)
+        self.canvas.figure.subplots_adjust(left=.02, right=.96, bottom=.02, top=1-22/height)
         self._fit_3d_ticks()
 
     def _fit_3d_ticks(self):
@@ -284,7 +289,7 @@ class PathOverview(QtWidgets.QWidget):
         center = [sum(bounds)/2 for bounds in self._xyz_ranges]
         for index, axis in enumerate((self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis)):
             low, high = axis.get_view_interval()
-            values = [value for value in MaxNLocator(nbins=2, steps=[1, 2, 5, 10]).tick_values(low, high)
+            values = [value for value in MaxNLocator(nbins=XYZ_TICKS, steps=[1, 2, 5, 10]).tick_values(low, high)
                       if low <= value <= high]
             if self._xyz_ranges[index][0] == self._xyz_ranges[index][1]:
                 values = [center[index]]
@@ -373,7 +378,7 @@ class PathOverview(QtWidgets.QWidget):
                 center = (high+low)/2
                 setter(center-span/2, center+span/2)
                 spans.append(span)
-            self.xyz.set_box_aspect(spans, zoom=.92)
+            self.xyz.set_box_aspect(spans, zoom=XYZ_ZOOM)
             self._fit_3d_ticks()
             z = [point[2] for point in points]
             summary = f'경로 길이 {distances[-1]:.1f} m · 고도 {min(z):.1f}–{max(z):.1f} m'
@@ -1460,7 +1465,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         # Leave room for all three plot axes and FC instruments on 768px screens.
         path_layout.setContentsMargins(8, 2, 8, 2)
         path_layout.setSpacing(3)
-        path_title = QtWidgets.QLabel('경로 · 2D / 3D')
+        path_title = QtWidgets.QLabel('경로 · 3D')
         path_title.setProperty('role', 'sectionTitle')
         _tracking(path_title, .4)
         path_layout.addWidget(path_title)
