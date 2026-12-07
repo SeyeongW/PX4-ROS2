@@ -37,6 +37,82 @@ def test_default_cli_opens_no_transport(monkeypatch):
     assert mod.main([]) == 0
 
 
+@pytest.fixture
+def offline_cli(monkeypatch):
+    mod = load_mod()
+    monkeypatch.setattr(mod, 'run', lambda *a, **k: pytest.fail('reached transport/log setup'))
+    monkeypatch.setattr(mod.mavutil, 'mavlink_connection', lambda *a, **k: pytest.fail('opened I/O'))
+    return mod
+
+
+@pytest.mark.parametrize('mode', ['--execute', '--preflight-only'])
+@pytest.mark.parametrize('option,value', [
+    ('rate', '0'), ('rate', 'nan'), ('transition-time', '0'),
+    ('telemetry-timeout', 'inf'), ('preflight-hold', '-1'), ('heading-deg', 'nan'),
+])
+def test_invalid_cli_rejected_before_transport_or_log_setup(offline_cli, mode, option, value):
+    with pytest.raises(SystemExit) as error:
+        offline_cli.main([mode, '--log', '/never/open/flight.csv', f'--{option}={value}'])
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize('option', [
+    'rate', 'connect-timeout', 'telemetry-timeout', 'preflight-timeout', 'preflight-hold',
+    'max-hdop', 'min-battery-pct', 'min-battery-v', 'max-pad-tilt-deg', 'takeoff-alt',
+    'alt-tol', 'target-horiz', 'target-alt', 'transition-time', 'cruise-speed',
+    'lift-cruise-speed', 'max-tilt-deg', 'hover-thrust', 'brake-time', 'heading-deg',
+    'min-safe-alt', 'max-alt', 'max-dist', 'rtl-timeout',
+])
+@pytest.mark.parametrize('value', ['nan', 'inf', '-inf'])
+def test_all_numeric_cli_values_must_be_finite(offline_cli, option, value):
+    with pytest.raises(SystemExit) as error:
+        offline_cli.parse_args([f'--{option}={value}'])
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize('option', [
+    'baud', 'rate', 'connect-timeout', 'telemetry-timeout', 'preflight-timeout',
+    'preflight-hold', 'max-hdop', 'takeoff-alt', 'alt-tol', 'target-horiz', 'target-alt',
+    'transition-time', 'cruise-speed', 'lift-cruise-speed', 'brake-time',
+    'min-safe-alt', 'max-alt', 'max-dist', 'rtl-timeout',
+])
+@pytest.mark.parametrize('value', ['0', '-1'])
+def test_required_positive_cli_values(offline_cli, option, value):
+    with pytest.raises(SystemExit) as error:
+        offline_cli.parse_args([f'--{option}={value}'])
+    assert error.value.code == 2
+
+
+@pytest.mark.parametrize('options', [
+    ['--system-id=0'], ['--system-id=256'],
+    ['--min-satellites=0'], ['--min-satellites=255'],
+    ['--min-battery-pct=-1'], ['--min-battery-pct=101'], ['--min-battery-v=-1'],
+    ['--max-pad-tilt-deg=-1'], ['--max-pad-tilt-deg=90'],
+    ['--preflight-hold=21', '--preflight-timeout=20'],
+    ['--alt-tol=2.5'], ['--alt-tol=5'],
+    ['--execute', '--preflight-only'],
+])
+def test_cli_bounds_and_incompatible_thresholds(offline_cli, options):
+    with pytest.raises(SystemExit) as error:
+        offline_cli.parse_args(options)
+    assert error.value.code == 2
+
+
+def test_defaults_and_supported_numeric_boundaries_are_preserved(offline_cli):
+    defaults = offline_cli.parse_args([])
+    assert (defaults.rate, defaults.takeoff_alt, defaults.target_horiz, defaults.target_alt) == (100., 5., 40., 30.)
+    assert defaults.hover_thrust is defaults.heading_deg is None
+    assert defaults.preflight_hold == 2. and defaults.min_battery_v == 0.
+    for options in (['--system-id=255', '--min-satellites=254', '--min-battery-pct=100'],
+                    ['--min-battery-pct=0', '--min-battery-v=0', '--max-pad-tilt-deg=0'],
+                    ['--preflight-hold=20', '--preflight-timeout=20'],
+                    ['--target-alt=5', '--alt-tol=2.49', '--max-tilt-deg=25', '--hover-thrust=.12'],
+                    ['--heading-deg=-450', '--cruise-dist=40', '--hover-thrust=.90'],
+                    ['--heading-deg=720']):
+        offline_cli.parse_args(options)
+    assert offline_cli.main([]) == 0
+
+
 @pytest.mark.parametrize('fault', [
     'none', 'gyro_bad', 'mag_bad', 'prearm_fail', 'ekf_const_pos', 'ekf_ratio',
     'gps_sats', 'gps_fix', 'batt_low', 'tilted_90deg', 'armed',

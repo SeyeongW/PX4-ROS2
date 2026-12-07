@@ -216,9 +216,26 @@ def parse_args(argv=None):
     a = ap.parse_args(argv)
     if a.execute and a.preflight_only:
         ap.error('cannot combine --execute and --preflight-only')
+    for name, value in vars(a).items():
+        if isinstance(value, float) and not math.isfinite(value):
+            ap.error(f'--{name.replace("_", "-")} must be finite')
+    for name in ('baud', 'rate', 'connect_timeout', 'telemetry_timeout', 'preflight_timeout',
+                 'preflight_hold', 'max_hdop', 'takeoff_alt', 'alt_tol', 'target_horiz',
+                 'target_alt', 'transition_time', 'cruise_speed', 'lift_cruise_speed',
+                 'brake_time', 'min_safe_alt', 'max_alt', 'max_dist', 'rtl_timeout'):
+        if getattr(a, name) <= 0:
+            ap.error(f'--{name.replace("_", "-")} must be positive')
+    if not 1 <= a.system_id <= 255:
+        ap.error('--system-id must be in 1..255')
+    if (not 1 <= a.min_satellites <= 254 or not 0.0 <= a.min_battery_pct <= 100.0
+            or a.min_battery_v < 0.0 or not 0.0 <= a.max_pad_tilt_deg < 90.0):
+        ap.error('invalid satellite/battery/upright-pad thresholds')
+    if a.preflight_hold > a.preflight_timeout:
+        ap.error('--preflight-hold must not exceed --preflight-timeout')
     if (not (25.0 <= a.max_tilt_deg <= 90.0)
             or (a.hover_thrust is not None and not (0.12 <= a.hover_thrust <= 0.90))
             or not (a.min_safe_alt < a.takeoff_alt <= a.target_alt < a.max_alt - 5.0)
+            or not a.alt_tol < a.takeoff_alt - a.min_safe_alt
             or not (5.0 <= a.target_horiz <= a.max_dist - 15.0)):
         ap.error('invalid altitude/distance/tilt/thrust flight configuration')
     return a
