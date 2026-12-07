@@ -246,10 +246,17 @@ def remote_telemetry(settings, device, baud, nonce):
                 codec = status.M.MAVLink(None, srcSystem=preflight.REMOTE_ID, srcComponent=preflight.COMPONENT)
                 emit(dict(event='rf_bridge', state='ready', fc_port_state='pass', device=fc_device,
                           detail='FC 순수 수신 · RF 단방향 중계'))
-                forwarder.write(marker.pack(codec), started, priority=True)
+                marker_wire = marker.pack(codec)
+                forwarder.write(marker_wire, started, priority=True)
+                next_marker = started+.5
                 while time.monotonic()-started < 3.:
                     payload = fc.read(4096)
                     now = time.monotonic()
+                    if next_marker <= now < started+3.:
+                        # Recover a lost query marker without replaying FC data.
+                        # Retries share the existing RF budget; no catch-up burst.
+                        forwarder.write(marker_wire, now, priority=True)
+                        next_marker = now+.5
                     forwarder.forward(status.feed(payload, now), now)
         # Report completion only AFTER both remote descriptors are released.
         emit(dict(event='rf_bridge', state='closed', device=fc_device,

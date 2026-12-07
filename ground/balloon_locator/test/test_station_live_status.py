@@ -351,8 +351,11 @@ def test_unusable_odometry_does_not_suppress_valid_local_position(change):
     assert received.snapshot(2., None)['position']['xyz_m'] == [1., 2., 3.]
 
 
-def test_remote_rf_uses_only_radio_writes_and_reports_closed_after_both_ports(monkeypatch):
-    now, packets, payloads = [0.], [], []
+@pytest.mark.parametrize('drop_first_marker', [False, True])
+def test_remote_rf_uses_only_radio_writes_and_reports_closed_after_both_ports(monkeypatch, drop_first_marker):
+    now, packets = [0.], []
+    marker_times, writes = [], []
+    receiver = live.TelemetryReceiver(dict(system_id=1, component_id=1), 123)
     monkeypatch.setattr(live.time, 'monotonic', lambda: now[0])
     class Port:
         def __init__(self, role): self.role, self.closed = role, False
@@ -364,7 +367,16 @@ def test_remote_rf_uses_only_radio_writes_and_reports_closed_after_both_ports(mo
             return packed(heartbeat(), sys_status())
         def write(self, value):
             assert self.role == 'radio', 'FC write attempted'
-            payloads.append(bytes(value)); return len(value)
+            value = bytes(value)
+            writes.append((now[0], len(value)))
+            message = M.MAVLink(None).parse_buffer(value)[0]
+            if message.get_type() == 'PING':
+                marker_times.append(now[0])
+                assert live.preflight.ping_matches(message, 123, 0)
+                if drop_first_marker and len(marker_times) == 1:
+                    return len(value)
+            receiver.feed(value, now[0])
+            return len(value)
     fc, radio = Port('fc'), Port('radio')
     def emit(packet):
         if packet['state'] == 'closed': assert fc.closed and radio.closed
@@ -379,9 +391,32 @@ def test_remote_rf_uses_only_radio_writes_and_reports_closed_after_both_ports(mo
     assert fc.closed and radio.closed and 3. <= now[0] < 3.1
     assert [packet['state'] for packet in packets] == ['ready', 'closed']
     assert all('connected' not in packet and 'battery' not in packet for packet in packets)
-    receiver = live.TelemetryReceiver(dict(device=None, baud=115200, system_id=1, component_id=1), 123)
-    receiver.feed(b''.join(payloads), 5000.)
-    assert receiver.session_confirmed and receiver.status.snapshot(5000., None)['connected']
+    assert receiver.session_confirmed and receiver.status.snapshot(now[0], None)['connected']
+    assert 5 <= len(marker_times) <= 6 and marker_times[0] == 0.
+    assert all(.5 <= b-a < .56 for a, b in zip(marker_times, marker_times[1:]))
+    assert marker_times[-1] < 3.
+    window_start, window_bytes = None, 0
+    for stamp, size in writes:
+        if window_start is None or stamp-window_start >= 1.:
+            window_start, window_bytes = stamp, 0
+        window_bytes += size
+        assert window_bytes <= 2048  # Includes every marker retry.
+    assert packets[-1]['radio_tx_bytes'] == sum(size for _, size in writes)
+
+
+def test_repeated_rf_marker_does_not_refresh_or_replay_fc_observations():
+    receiver = live.TelemetryReceiver(dict(system_id=1, component_id=1), 123)
+    marker = packed(M.MAVLink_ping_message(123, 0, 250, 196), system=251, component=196)
+    receiver.feed(marker+packed(heartbeat(), estimator(), odometry()), 10.)
+    receiver.feed(packed(odometry(2000)), 10.1)
+    assert receiver.status.snapshot(10.1, None)['position']['valid']
+    receiver.feed(marker+packed(odometry(2000)), 10.6)
+    packet = receiver.status.snapshot(10.6, None)
+    assert not packet['position']['valid']
+    assert packet['position']['age_sec'] == pytest.approx(.5)
+    assert packet['heartbeat_age_sec'] == pytest.approx(.6)
+    receiver.feed(marker, 12.1)
+    assert not receiver.status.snapshot(12.1, None)['connected']
 
 
 def test_remote_rf_busy_fc_never_opens_or_writes_any_port(monkeypatch, capsys):
@@ -551,8 +586,8 @@ raise SystemExit(live.main(['--remote-status']))
 
 
 
-@pytest.mark.parametrize('terminate', [False, True])
-def test_pty_rf_bridge_transmits_only_to_radio_and_releases_both_ports(terminate):
+@pytest.mark.parametrize('terminate, drop_first_marker', [(False, False), (True, False), (False, True)])
+def test_pty_rf_bridge_transmits_only_to_radio_and_releases_both_ports(terminate, drop_first_marker):
     import serial
     fc_master, fc_slave = os.openpty()
     rf_master, rf_slave = os.openpty()
@@ -577,7 +612,15 @@ raise SystemExit(live.main(['--remote-telemetry', '--nonce', '123']))
         for path in (fc_path, rf_path):
             with pytest.raises(serial.SerialException):
                 serial.Serial(path, exclusive=True)
+        if drop_first_marker:
+            assert select.select([rf_master], [], [], 1.)[0]
+            marker = packed(M.MAVLink_ping_message(123, 0, 250, 196), system=251, component=196)
+            assert os.read(rf_master, len(marker)) == marker  # Simulated RF loss.
         os.write(fc_master, packed(heartbeat(), sys_status(), estimator(), odometry()))
+        if drop_first_marker:
+            # Fresh FC frames after the retry must recover; old frames are not queued.
+            live.time.sleep(.65)
+            os.write(fc_master, packed(heartbeat(), sys_status(), estimator(2000), odometry(2000)))
         if terminate:
             process.send_signal(signal.SIGTERM)
         output, error = process.communicate(timeout=5.)
@@ -590,7 +633,10 @@ raise SystemExit(live.main(['--remote-telemetry', '--nonce', '123']))
             assert select.select([rf_master], [], [], .1)[0]
             receiver = live.TelemetryReceiver(dict(system_id=1, component_id=1), 123)
             receiver.feed(os.read(rf_master, 4096), 10000.)
-            assert receiver.session_confirmed and receiver.fc_messages >= 4
+            # SYS_STATUS remains rate-limited to 1 Hz; recovery must not replay it.
+            assert receiver.session_confirmed and receiver.fc_messages >= (3 if drop_first_marker else 4)
+            if drop_first_marker:
+                assert receiver.status.stamps['ODOMETRY'] == 2000
             assert receiver.status.snapshot(10000., None)['connected']
         for path in (fc_path, rf_path):
             with serial.Serial(path, exclusive=True):
