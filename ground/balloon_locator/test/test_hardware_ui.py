@@ -94,7 +94,7 @@ def test_field_layout_uses_only_gimbal_video_with_collapsed_details(screen, mode
     topics = {subscription.topic_name for subscription in node.subscriptions}
     assert '/jol/onboard_camera/image_raw' not in topics
     assert '/jol/onboard_camera/annotated' not in topics
-    assert window.windowTitle() == '벌새'
+    assert window.windowTitle() == 'Hummingbird'
     assert not window.field_details.isVisible()
     assert not window.turret_feedback.isVisible()
     assert not window.target_card.isVisible()
@@ -125,8 +125,8 @@ def test_top_view_names_drone_and_balloon_without_hiding_coincident_goal(screen)
     plot = PathOverview()
     points = [[3., 0., -1.], [6.75, -13.46, 3.71]]
     plot.set_path({'samples': [{'position': p} for p in points]}, points[-1])
-    assert '위에서 본 경로' in plot.xy.get_title()
-    assert '입체 경로' in plot.xyz.get_title()
+    assert '위에서 본 경로' in plot.xy.get_title(loc='left')
+    assert '입체 경로' in plot.xyz.get_title(loc='left')
     assert plot.xy.get_aspect() == 1.
     assert list(plot.xy_line.get_xdata()) == [p[0] for p in points]
     labels = plot.xy.get_legend_handles_labels()[1]
@@ -147,7 +147,7 @@ def test_three_path_views_share_samples_and_profile_uses_distance_not_time(scree
     assert list(plot.altitude_line.get_xdata()) == [0., 5., 17.]
     assert list(plot.altitude_line.get_ydata()) == [0., 0., 12.]
     assert plot.altitude.get_ylabel() == 'Z [m]'
-    assert '거리' in plot.altitude.get_xlabel() and '고도' in plot.altitude.get_title()
+    assert '거리' in plot.altitude.get_xlabel() and '고도' in plot.altitude.get_title(loc='left')
     assert list(plot.altitude_markers[1].get_xdata()) == [11.]
     assert list(plot.altitude_markers[1].get_ydata()) == [6.]
     assert '예상 이동 20.0 s' in plot.summary.text()

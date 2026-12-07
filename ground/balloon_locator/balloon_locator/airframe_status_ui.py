@@ -23,9 +23,13 @@ ROWS = (('fc', 'FC'), ('pi', 'Pi'), ('radio', 'RF'), ('gps', 'GPS'),
 # model battery/ESC/FC/Pi occupy different depths and overlap in the top view.
 INTERNAL_BOXES = (('battery', 'BAT'), ('esc', 'ESC'), ('fc', 'FC'),
                   ('pi', 'Pi'), ('radio', 'RF'), ('gps', 'GPS'))
-# Source STL axes -> FC body FRD axes (rows: body x/nose, y/right, z/down in STL coordinates).
-# The STL nose/thrust axis is +Y. Check on the aircraft: a right roll must lower the right side.
-MESH_TO_BODY = ((0., 1., 0.), (1., 0., 0.), (0., 0., -1.))
+# Source STL axes -> FC body FRD axes (rows: FC body x/forward, y/right, z/down in STL coordinates).
+# The FC is mounted pitched 90 deg: in hover it reads level, its yaw (heading) axis is the
+# fuselage axis, and the STL nose (+Y) points along FC -z (up). FC +x is the STL -Z side
+# (the face that leads when the aircraft pitches over into forward flight).
+# Check on the aircraft: roll it right and the right side must go down on screen.
+MESH_TO_BODY = ((0., 0., -1.), (1., 0., 0.), (0., -1., 0.))
+MESH_NOSE = (0., 1., 0.)   # STL nose / thrust direction
 ATTITUDE_MESH_CELLS = 30   # decimation grid for the live 3-D attitude view (higher = finer, slower)
 PODS = {f'M{i}': point for i, point in enumerate(
     ((0., 1049., 120.), (120., 1049., 0.), (0., 1049., -120.), (-120., 1049., 0.)), 1)}

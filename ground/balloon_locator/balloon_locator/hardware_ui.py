@@ -31,7 +31,38 @@ from .station_video_recorder import StationVideoRecorder
 
 USB_ACTIONS = {'static_start_acquisition': 'patrol', 'static_abort': 'stop',
                'static_lock': 'lock', 'static_unlock': 'unlock', 'static_preview': 'prepare'}
-APP_NAME = '벌새'   # window / header title
+APP_NAME = 'Hummingbird'   # window / header title
+UI_FONT = 'Pretendard'          # bundled in ../fonts (Hangul + Latin UI text)
+NUMBER_FONT = 'JetBrains Mono'  # bundled in ../fonts (fixed-width live numbers)
+PLOT_FONTS = [UI_FONT, 'Noto Sans CJK KR', 'Noto Sans CJK JP', 'DejaVu Sans']
+
+
+def _font_directory():
+    relative = Path('share/balloon_locator/fonts')
+    candidates = [Path(__file__).resolve().parent.parent/'fonts']
+    candidates.extend(Path(prefix)/relative for prefix in os.environ.get('AMENT_PREFIX_PATH', '').split(os.pathsep)
+                      if prefix)
+    candidates.append(Path(sys.prefix)/relative)
+    return next((path for path in candidates if path.is_dir()), None)
+
+
+def load_fonts():
+    """Register the bundled UI fonts with Qt and matplotlib; missing files fall back to system fonts."""
+    directory = _font_directory()
+    if directory is None:
+        return []
+    files = sorted(list(directory.glob('*.otf')) + list(directory.glob('*.ttf')))
+    for path in files:
+        QtGui.QFontDatabase.addApplicationFont(str(path))
+    try:
+        import matplotlib
+        from matplotlib import font_manager
+        for path in files:
+            font_manager.fontManager.addfont(str(path))
+        matplotlib.rcParams['font.family'] = PLOT_FONTS
+    except ImportError:
+        pass
+    return files
 
 
 def _tracking(widget, pixels):
@@ -154,7 +185,7 @@ class PathOverview(QtWidgets.QWidget):
         from matplotlib.figure import Figure
         from matplotlib.font_manager import FontProperties
         from matplotlib.ticker import MaxNLocator
-        korean_font = FontProperties(family='Noto Sans CJK JP', size=8)
+        korean_font = FontProperties(family=PLOT_FONTS, size=9)
         self._axis_font = korean_font
         self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 6), facecolor='#26292d'))
         self.canvas.setMinimumSize(360, 300)
@@ -164,32 +195,30 @@ class PathOverview(QtWidgets.QWidget):
         self.altitude = self.canvas.figure.add_subplot(grid[0, 1])
         self.xyz = self.canvas.figure.add_subplot(grid[1, :], projection='3d')
         self.xy.set(xlabel='X [m]', ylabel='Y [m]')
-        self.xy.set_title('위에서 본 경로 · XY', fontproperties=korean_font)
+        self.xy.set_title('위에서 본 경로 · XY', fontproperties=korean_font, loc='left', pad=4, color='#aaaaaa')
         self.xy.set_aspect('equal', adjustable='datalim')
         self.altitude.set_xlabel('경로 거리 [m]', fontproperties=korean_font)
         self.altitude.set_ylabel('Z [m]')
-        self.altitude.set_title('이동거리–고도', fontproperties=korean_font)
+        self.altitude.set_title('이동거리–고도', fontproperties=korean_font, loc='left', pad=4, color='#aaaaaa')
         self.xyz.set(xlabel='X [m]', ylabel='Y [m]', zlabel='Z [m]')
-        self.xyz.set_title('입체 경로 · XYZ', fontproperties=korean_font)
+        self.xyz.set_title('입체 경로 · XYZ', fontproperties=korean_font, loc='left', pad=2, color='#aaaaaa')
         self.xyz.set_proj_type('ortho')
         self.xyz.view_init(elev=24, azim=-60)
         self.xyz.disable_mouse_rotation()
         self._xyz_ranges = None
         for axes in (self.xy, self.altitude, self.xyz):
             axes.set_facecolor('#26292d')
-            axes.tick_params(colors='#aaaaaa', labelsize=8, pad=2)
-            axes.title.set_color('#f5f5f5')
-            axes.title.set_fontsize(10)
+            axes.tick_params(colors='#aaaaaa', labelsize=7, pad=2, length=2)
             for spine in axes.spines.values():
                 spine.set_color('#45484d')
-            axes.grid(alpha=.2)
+            axes.grid(color='#45484d', linewidth=.6, alpha=.6)
             for axis in (axes.xaxis, axes.yaxis):
                 axis.label.set_color('#aaaaaa')
-                axis.label.set_fontsize(9)
+                axis.label.set_fontsize(8)
                 axis.set_major_locator(MaxNLocator(nbins=4))
                 axis.get_offset_text().set_color('#aaaaaa')
         self.xyz.zaxis.label.set_color('#aaaaaa')
-        self.xyz.zaxis.label.set_fontsize(9)
+        self.xyz.zaxis.label.set_fontsize(8)
         for axis in (self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis):
             axis.set_major_locator(MaxNLocator(nbins=2, steps=[1, 2, 5, 10]))
             axis.pane.set_facecolor('#26292d')
@@ -201,18 +230,18 @@ class PathOverview(QtWidgets.QWidget):
         self.markers, self.altitude_markers = [], []
         for marker, color, label in (('o', '#69b1ff', '드론 출발점'), ('x', '#ff8c91', '풍선 목표'),
                                      ('D', '#72d6aa', '경로 끝')):
-            style = dict(color=color, markersize=8, markeredgewidth=1.5,
+            style = dict(color=color, markersize=6, markeredgewidth=1.2,
                          markerfacecolor='none' if marker == 'D' else color,
                          zorder=5 if marker == 'x' else 4)
             self.markers.append((self.xy.plot([], [], marker, label=label, **style)[0],
                                  self.xyz.plot([], [], [], marker, **style)[0]))
             self.altitude_markers.append(self.altitude.plot([], [], marker, **style)[0])
-        camera_style = dict(marker='s', color='#c6a0f6', markersize=8,
-                            markeredgewidth=1.5, linestyle='None', zorder=6)
+        camera_style = dict(marker='s', color='#c6a0f6', markersize=6,
+                            markeredgewidth=1.2, linestyle='None', zorder=6)
         self.camera_markers = (self.xy.plot([], [], label='카메라 원점', **camera_style)[0],
                                self.xyz.plot([], [], [], **camera_style)[0])
-        observation_style = dict(marker='o', color='#68d5df', markersize=9,
-                                  markerfacecolor='none', markeredgewidth=1.5, linestyle='None', zorder=7)
+        observation_style = dict(marker='o', color='#68d5df', markersize=7,
+                                  markerfacecolor='none', markeredgewidth=1.2, linestyle='None', zorder=7)
         self.observation_markers = (self.xy.plot([], [], **observation_style)[0],
                                      self.xyz.plot([], [], [], **observation_style)[0])
         self.canvas.mpl_connect('resize_event', self._fit_axes)
@@ -239,8 +268,8 @@ class PathOverview(QtWidgets.QWidget):
     def _fit_axes(self, event=None):
         # Keep text-sized margins when opening details reduces the plot height.
         height = max(self.canvas.height(), 240)
-        self.canvas.figure.subplots_adjust(left=.13, right=.89, bottom=(72 if height < 300 else 65)/height,
-            top=1-30/height, hspace=110/max(height-150, 1), wspace=.55)
+        self.canvas.figure.subplots_adjust(left=.13, right=.89, bottom=(60 if height < 300 else 52)/height,
+            top=1-24/height, hspace=130/max(height-150, 1), wspace=.55)
         self._fit_3d_ticks()
 
     def _fit_3d_ticks(self):
@@ -1300,7 +1329,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         # Dark operational theme: near-black canvas, gray ladder, hairline rules, small radii.
         # Green only marks a passed check; red only marks failures and stop/return actions.
         self.setStyleSheet(self.styleSheet() + '''
-            QWidget { background:#1e2124; color:#f5f5f5; font-family:"Inter","Noto Sans CJK KR",sans-serif; font-size:14px; }
+            QWidget { background:#1e2124; color:#f5f5f5; font-family:"Pretendard"; font-size:14px; }
             QFrame[role="panel"] { background:#26292d; border:1px solid #45484d; border-radius:2px; }
             QLabel { background:transparent; }
             QLabel[role="muted"] { color:#aaaaaa; }
@@ -2678,6 +2707,7 @@ def main(argv=None):
     clear_opencv_qt_environment()
     rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([sys.argv[0]])
+    load_fonts()
     node = StationNode(args.mode, args.image_topic, args.mirror_view, args.aiming_topic, args.preview_topic)
     command = [sys.executable, '-m', 'balloon_locator.station_preflight',
                '--pi-host', args.pi_host, '--telemetry-device', args.telemetry_device,

@@ -829,3 +829,14 @@ def test_horizon_status_is_windowed_but_angles_keep_updating(app):
     assert indicator.display_live
     indicator.update_observation(None, None, False, now=40.)
     assert not indicator.display_live and indicator.angles == (3., 2.)
+
+
+def test_attitude_view_stands_tailsitter_up_in_level_fc_hover(app):
+    """FC mounted pitched 90 deg: level FC reading = hover, fuselage nose pointing up."""
+    import numpy as np
+    from balloon_locator.airframe_status_ui import MESH_NOSE, MESH_TO_BODY
+    from balloon_locator.station_status_ui import attitude_matrix
+    nose = np.asarray(attitude_matrix(0., 0.)) @ np.asarray(MESH_TO_BODY) @ np.asarray(MESH_NOSE)
+    assert nose == pytest.approx([0., 0., -1.])  # NED up
+    forward = np.asarray(attitude_matrix(0., -90.)) @ np.asarray(MESH_TO_BODY) @ np.asarray(MESH_NOSE)
+    assert forward == pytest.approx([1., 0., 0.], abs=1e-9)  # pitched over: nose along heading

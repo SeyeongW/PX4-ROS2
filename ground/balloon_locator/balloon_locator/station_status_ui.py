@@ -160,7 +160,8 @@ ATTITUDE_FILTER = (200., .5, 360.)   # deg/s², deg, deg/s
 POSITION_FILTER = (4., .3, 40.)      # m/s², m, m/s
 VELOCITY_FILTER = (8., .3, 40.)      # m/s³, m/s, m/s²
 # ── 3-D attitude view ──
-ATTITUDE_PITCH_OFFSET_DEG = 0.       # add 90 if the FC reports hover (nose-up) as pitch 0 for this tailsitter
+ATTITUDE_PITCH_OFFSET_DEG = 0.       # extra display pitch; the 90 deg FC mounting is in airframe_status_ui.MESH_TO_BODY
+NUMBER_FONT = 'JetBrains Mono'       # fixed-width digits for live values (bundled, loaded by hardware_ui)
 ATTITUDE_VIEW_AZIMUTH_DEG = 35.      # chase camera: looking north (heading), rotated right
 ATTITUDE_VIEW_ELEVATION_DEG = 22.    # and looking down from above
 ATTITUDE_REPAINT_MS = 100            # ~10 Hz repaint while tracking/predicting
@@ -328,8 +329,10 @@ class AttitudeIndicator(QtWidgets.QWidget):
                 painter.setBrush(QtGui.QColor(shade, shade+2, shade+5))
                 painter.drawPolygon(QtGui.QPolygonF((QtCore.QPointF(sx[a], sy[a]), QtCore.QPointF(sx[b], sy[b]),
                                                      QtCore.QPointF(sx[c], sy[c]))))
-            # Nose (body +x) marker.
-            nose = np.array([[0., 0., 0.], [.72, 0., 0.]]) @ rotation.T
+            # Fuselage nose (STL +Y) marker.
+            from .airframe_status_ui import MESH_NOSE, MESH_TO_BODY
+            nose_body = np.asarray(MESH_TO_BODY, float) @ np.asarray(MESH_NOSE, float)
+            nose = np.array([[0., 0., 0.], .72*nose_body]) @ rotation.T
             x, y, _ = self._project(nose)
             painter.setPen(QtGui.QPen(QtGui.QColor('#f5f5f5'), 2.))
             painter.drawLine(QtCore.QPointF(cx+x[0]*scale, cy+y[0]*scale), QtCore.QPointF(cx+x[1]*scale, cy+y[1]*scale))
@@ -338,7 +341,7 @@ class AttitudeIndicator(QtWidgets.QWidget):
             painter.drawText(bounds, QtCore.Qt.AlignCenter, '기체 STL 없음')
         if not self.display_live:
             painter.fillRect(bounds, QtGui.QColor(30, 33, 36, 170))
-        font = painter.font(); font.setPixelSize(max(11, min(15, round(bounds.height()/14)))); painter.setFont(font)
+        font = QtGui.QFont(NUMBER_FONT); font.setPixelSize(max(11, min(15, round(bounds.height()/14)))); painter.setFont(font)
         painter.setPen(QtGui.QColor('#aaaaaa'))
         text_box = bounds.adjusted(8, 6, -8, -6)
         painter.drawText(text_box, QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft, 'ATTITUDE')
@@ -459,14 +462,14 @@ class StationStatusPanel(QtWidgets.QFrame):
                 f'QLabel#stationStatusTitle {{ background:transparent; color:#aaaaaa; padding:6px 2px; font-size:{size}px; '
                 'font-weight:600; border-bottom:1px solid #45484d; } '
                 f'QLabel[statusName="true"] {{ color:#aaaaaa; font-size:{max(13,round(size*.9))}px; font-weight:600; }} '
-                f'QLabel[role="statusValue"] {{ color:#f5f5f5; font-size:{size}px; font-weight:500; }} '
+                f'QLabel[role="statusValue"] {{ color:#f5f5f5; font-family:"{NUMBER_FONT}"; font-size:{size}px; font-weight:500; }} '
                 f'QLabel[statusBand] {{ padding:{padding}px 8px; }} '
                 'QLabel[statusBand="even"] { background:#2a2d31; } '
                 'QLabel[statusBand="odd"] { background:#26292d; } '
                 'QLabel[secondColumn="true"] { border-left:6px solid #1e2124; } '
                 'QLabel[homeColumn="distance"] { background:#2a2d31; padding:4px 10px; } '
                 'QLabel[homeColumn="altitude"] { background:#2f3236; padding:4px 10px; } '
-                f'QLabel[role="homeValue"] {{ color:#f5f5f5; font-size:{size*2+4}px; font-weight:400; }} '
+                f'QLabel[role="homeValue"] {{ color:#f5f5f5; font-family:"{NUMBER_FONT}"; font-size:{size*2+4}px; font-weight:400; }} '
                 'QLabel[observationHeld="true"] { color:#8d8d8d; } '
                 'QPushButton#rtlButton { color:#ff4136; border:1px solid #ff4136; } '
                 'QPushButton#rtlButton:hover { background:rgba(255,65,54,0.12); } '

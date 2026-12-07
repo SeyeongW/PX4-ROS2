@@ -15,6 +15,7 @@ setup(
         ('share/' + package_name + '/launch', glob('launch/*.py')),
         ('share/' + package_name + '/config', glob('config/*.yaml') + glob('config/*.json') + glob('config/*.params') + glob('config/*.xml')),
         ('share/' + package_name + '/meshes/stl_airframe', glob('meshes/stl_airframe/*.stl')),
+        ('share/' + package_name + '/fonts', glob('fonts/*.otf') + glob('fonts/*.ttf') + glob('fonts/*.txt')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
