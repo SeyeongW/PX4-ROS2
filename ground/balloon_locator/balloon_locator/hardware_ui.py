@@ -250,24 +250,36 @@ class PathOverview(QtWidgets.QWidget):
         self.altitude_line, = self.altitude.plot([], [], color='#f5f5f5', linewidth=1.6)
         self.xyz_line, = self.xyz.plot([], [], [], color='#f5f5f5', linewidth=1.6)
         self.markers, self.altitude_markers = [], []
-        # Letter marks: H = HOME (drone start), G = goal (balloon target), ring = path end (rings G on arrival).
-        from matplotlib import patheffects
-        outline = patheffects.withStroke(linewidth=2.5, foreground='#1e2124')
-        for marker, color, label in ((r'$\mathbf{H}$', '#69b1ff', '드론 출발점'), (r'$\mathbf{G}$', '#ff8c91', '풍선 목표'),
-                                     ('o', '#72d6aa', '경로 끝')):
-            letter = marker.startswith('$')
-            style = dict(marker=marker, linestyle='None', color=color,
-                         markersize=11 if letter else 15, markeredgewidth=0 if letter else 1.2,
-                         path_effects=[outline] if letter else [],
-                         markerfacecolor=color if letter else 'none',
-                         zorder=5 if label == '풍선 목표' else 4)
-            self.markers.append((self.xy.plot([], [], label=label, **style)[0],
-                                 self.xyz.plot([], [], [], **style)[0]))
-            self.altitude_markers.append(self.altitude.plot([], [], **style)[0])
-        camera_style = dict(marker=r'$\mathbf{C}$', color='#c6a0f6', markersize=11,
-                            markeredgewidth=0, linestyle='None', zorder=6, path_effects=[outline])
-        self.camera_markers = (self.xy.plot([], [], label='카메라 원점', **camera_style)[0],
-                               self.xyz.plot([], [], [], **camera_style)[0])
+        # Small ringed letters like the map: H = HOME (drone start), G = goal, C = camera.
+        # The ring artist holds the data; a letter artist on top follows it (see _sync_letters).
+        self._letters = []
+
+        def ring_style(color, zorder):
+            return dict(marker='o', linestyle='None', color=color, markersize=9, markeredgewidth=1.1,
+                        markerfacecolor='#1e2124', zorder=zorder)
+
+        def lettered(axes, letter, color, zorder, **kwargs):
+            ring = axes.plot(*([[]]*(3 if axes is self.xyz else 2)), **ring_style(color, zorder), **kwargs)[0]
+            if axes is self.xyz:
+                mark = axes.plot([], [], [], marker=f'$\\mathbf{{{letter}}}$', linestyle='None', color=color,
+                                 markersize=4.5, markeredgewidth=0, zorder=zorder+.5)[0]
+                self._letters.append((ring, mark))
+            return ring
+        self.xyz.computed_zorder = False  # markers draw above the path line in a fixed order
+        for letter, color, label in (('H', '#69b1ff', '드론 출발점'), ('G', '#ff8c91', '풍선 목표'), (None, '#72d6aa', '경로 끝')):
+            zorder = 5 if letter == 'G' else 4
+            if letter:
+                self.markers.append((lettered(self.xy, letter, color, zorder, label=label),
+                                     lettered(self.xyz, letter, color, zorder)))
+                self.altitude_markers.append(self.altitude.plot([], [], **ring_style(color, zorder))[0])
+            else:
+                # Path end: a larger thin ring that circles G when the path reaches the goal.
+                style = dict(marker='o', linestyle='None', color=color, markersize=13, markeredgewidth=1.,
+                             markerfacecolor='none', zorder=zorder)
+                self.markers.append((self.xy.plot([], [], label=label, **style)[0], self.xyz.plot([], [], [], **style)[0]))
+                self.altitude_markers.append(self.altitude.plot([], [], **style)[0])
+        self.camera_markers = (lettered(self.xy, 'C', '#c6a0f6', 3, label='카메라 원점'),
+                               lettered(self.xyz, 'C', '#c6a0f6', 3))  # under H when they overlap
         observation_style = dict(marker='o', color='#68d5df', markersize=7,
                                   markerfacecolor='none', markeredgewidth=1.2, linestyle='None', zorder=7)
         self.observation_markers = (self.xy.plot([], [], **observation_style)[0],
@@ -367,6 +379,10 @@ class PathOverview(QtWidgets.QWidget):
             axis.set_major_formatter(FuncFormatter(
                 lambda value, _pos, shown=shown: text(value) if round(value, 6) in shown else ''))
 
+    def _sync_letters(self):
+        for ring, mark in self._letters:
+            mark.set_data_3d(*ring.get_data_3d())
+
     def _reset_view_on_double_click(self, event):
         if event.dblclick and event.inaxes is self.xyz:
             self.xyz.view_init(elev=XYZ_VIEW[0], azim=XYZ_VIEW[1])
@@ -420,6 +436,7 @@ class PathOverview(QtWidgets.QWidget):
         observed_xy, observed_xyz = self.observation_markers
         observed_xy.set_data([observation[0]], [observation[1]]) if observation is not None else observed_xy.set_data([], [])
         observed_xyz.set_data_3d(*[[value] for value in observation]) if observation is not None else observed_xyz.set_data_3d([], [], [])
+        self._sync_letters()
         self.legend.setText(self._path_legend +
             ('　<span style="color:#c6a0f6"><b>C</b> 카메라</span>' if show_camera else '') +
             ('　<span style="color:#68d5df">○ 관측</span>' if observation is not None else ''))
