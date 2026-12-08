@@ -86,6 +86,10 @@ def test_field_layout_uses_only_gimbal_video_with_collapsed_details(screen, mode
     QtWidgets.QApplication.processEvents()
     assert 280 <= window.camera_label.width() < .45 * window.width()
     assert window.camera_label.width() / window.camera_label.height() == pytest.approx(16 / 9, abs=.02)
+    assert window.path_tabs.currentWidget() is window.field_map and window.field_map.isVisible()
+    assert window.station_status.horizon.isVisible() and not window.side_panel.isVisible()
+    window.path_tabs.setCurrentWidget(window.field_path)
+    QtWidgets.QApplication.processEvents()
     assert window.field_path.isVisible()
     assert window.field_splitter.orientation() == QtCore.Qt.Horizontal
     assert window.field_splitter.widget(0).isAncestorOf(window.field_path)
@@ -113,11 +117,11 @@ def test_field_layout_uses_only_gimbal_video_with_collapsed_details(screen, mode
 
 def test_field_video_and_path_splitter_remains_user_resizable(screen):
     _, window = screen()
-    before = window.field_splitter.sizes()
-    window.field_splitter.setSizes([350, 950])
+    before = window.field_media_splitter.sizes()
+    window.field_media_splitter.setSizes([350, 950])
     QtWidgets.QApplication.processEvents()
-    assert window.field_splitter.sizes()[0] < before[0]
-    assert window.field_path.isVisible() and window.camera_label.isVisible()
+    assert window.field_media_splitter.sizes()[0] < before[0]
+    assert window.field_map.isVisible() and window.camera_label.isVisible()
 
 
 def test_top_view_names_drone_and_balloon_without_hiding_coincident_goal(screen):
@@ -663,6 +667,7 @@ def test_visible_xy_and_xyz_axes_fit_laptop_viewport(screen, points, details):
     window.resize(1366, 768)
     window.details_button.setChecked(details)
     window.field_details.setCurrentIndex(window.path_tab)
+    window.path_tabs.setCurrentWidget(window.field_path)
     window.refresh()
     QtWidgets.QApplication.processEvents()
     plot = window.field_path
@@ -697,6 +702,7 @@ def test_projected_3d_tick_labels_do_not_overlap_in_laptop_viewport(screen, size
     window.resize(*size)
     window.details_button.setChecked(details)
     window.field_details.setCurrentIndex(window.path_tab)
+    window.path_tabs.setCurrentWidget(window.field_path)
     window.refresh()
     QtWidgets.QApplication.processEvents()
     plot = window.field_path
@@ -725,6 +731,7 @@ def test_projected_3d_ticks_return_when_more_space_is_available(screen):
     window.resize(1366, 768)
     window.details_button.setChecked(True)
     window.field_details.setCurrentIndex(window.path_tab)
+    window.path_tabs.setCurrentWidget(window.field_path)
     window.refresh()
     QtWidgets.QApplication.processEvents()
     plot = window.field_path
@@ -1329,6 +1336,7 @@ def test_prepare_exact_expired_fixed_path_receipt_never_approves_flight(screen):
     assert not node.static_action_allowed('static_launch') and not window.static_buttons['static_launch'].isEnabled()
     assert window.rehearsal.result is None and window.rehearsal.preview is None
     window.resize(1280, 800)
+    window.path_tabs.setCurrentWidget(window.field_path)
     QtWidgets.QApplication.processEvents()
     for widget in (window.prepare_button, window.prepare_summary, window.world_summary, window.field_path):
         assert widget.isVisible() and widget.parentWidget().rect().contains(widget.geometry())
@@ -1897,6 +1905,7 @@ def test_rough_path_shows_geometry_without_becoming_mission_or_pi_prepare(screen
     assert 'HFOV 81' in window.world_summary.text() and '3×' in window.world_summary.text()
     assert 'FC 위치 아님' in window.world_summary.text()
     assert '카메라 교정' in window.path_requirements.toPlainText()
+    window.path_tabs.setCurrentWidget(window.field_path)
     assert window.field_path.isVisible() and not window.field_details.isVisible()
     assert window._prepare_input() is None and window._current_prepare_binding() is None
     assert not window.prepare_button.isEnabled() and not window.start_prepare()
@@ -2157,6 +2166,7 @@ def test_missing_input_guidance_distinguishes_quality_location_and_aircraft_iden
     assert not window.field_path.planned
     window.details_button.setChecked(True)
     window.field_details.setCurrentIndex(window.path_tab)
+    window.path_tabs.setCurrentWidget(window.field_path)
     window.resize(1280, 800)
     QtWidgets.QApplication.processEvents()
     assert window.world_summary.isVisible() and window.path_requirements.isVisible()
@@ -3166,3 +3176,53 @@ def test_node_destroy_finalizes_video_even_after_session_failure(tmp_path):
         node.destroy_node()
         rclpy.shutdown()
     assert not video.active and video.closes > 0
+
+
+def test_map_projection_round_trips_and_reads_camera_reference(tmp_path):
+    from balloon_locator.hardware_ui import lonlat_to_world_px, map_reference_from_config, world_px_to_lonlat
+    x, y = lonlat_to_world_px(37.5665, 126.978, 17)
+    assert world_px_to_lonlat(x, y, 17) == pytest.approx((37.5665, 126.978), abs=1e-9)
+    config = tmp_path/'locator.yaml'
+    config.write_text('mavlink_bridge_node:\n  ros__parameters:\n    cam_lat_deg: 37.5\n    cam_lon_deg: 127.0\n'
+                      '    declination_deg: -8.5\n')
+    assert map_reference_from_config(config) == dict(lat=37.5, lon=127., declination_deg=-8.5)
+    config.write_text('mavlink_bridge_node:\n  ros__parameters:\n    cam_lat_deg: .nan\n    cam_lon_deg: 127.0\n')
+    assert map_reference_from_config(config) is None  # unsurveyed camera: no estimate track
+    assert map_reference_from_config(tmp_path/'missing.yaml') is None
+
+
+def test_map_shows_fc_position_and_camera_relative_estimate_track(screen):
+    node, window = screen()
+    assert window.path_tabs.currentWidget() is window.field_map
+    window.configure_map(dict(lat=37.5, lon=127., declination_deg=0.))
+    window.monitor.packet = dict(global_position=dict(valid=True, latitude_deg=37.5001, longitude_deg=127.0002),
+                                 home=dict(latitude_deg=37.5, longitude_deg=127.0001), attitude=dict(yaw_deg=30.))
+    window.monitor.received_at = time.monotonic()
+    estimates = iter([[10., 0., -5.], [10., 0., -5.]] + [[10., 20., -5.]]*2)
+    observation = lambda: dict(valid=True, frame_id='local_ned', ned=next(estimates), measurement_stamp=1.,
+                               station_offset_ned=[0., 0., 0.])
+    node.coordinate_status = lambda: (observation(), None)
+    for _ in range(3):
+        window._refresh_map()
+    plot = window.field_map
+    assert plot.drone == dict(lat=37.5001, lon=127.0002, heading_deg=30.) and plot.home['lon'] == 127.0001
+    assert len(plot.track) == 2  # repeated estimate is not appended twice
+    assert plot.track[0][0] > 37.5 and plot.track[0][1] == pytest.approx(127.)  # 10 m north of the camera
+    assert plot.track[1][1] > 127.  # then 20 m east
+    window.monitor.received_at = time.monotonic() - 10.
+    window._refresh_map()
+    assert plot.drone is None and plot.home is None  # stale FC telemetry is not drawn
+
+
+def test_side_panel_buttons_open_one_page_at_a_time(screen):
+    _, window = screen()
+    assert not window.side_panel.isVisible() and window.status_strip.isVisible()
+    window.fc_button.click()
+    assert window.side_panel.isVisible() and window.station_status.isVisible() and not window.field_details.isVisible()
+    window.details_button.click()
+    assert not window.fc_button.isChecked() and window.field_details.isVisible() and not window.station_status.isVisible()
+    window.details_button.click()
+    assert not window.side_panel.isVisible()
+    window.station_status.values['mode'].setText('POSCTL')
+    window._refresh_status_strip()
+    assert window.strip_values['mode'].text() == 'POSCTL'
