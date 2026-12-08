@@ -1402,6 +1402,10 @@ class StationDashboard(camera_dashboard(Dashboard)):
             QTabBar::tab:hover { color:#f5f5f5; }
             QSplitter::handle { background:#45484d; }
             QToolTip { background:#2f3236; color:#f5f5f5; border:1px solid #45484d; padding:4px 6px; }
+            QToolBar#fieldToolbar { background:#26292d; border:1px solid #45484d; border-radius:2px; padding:4px 6px; spacing:6px; }
+            QToolBar#fieldToolbar::separator { background:#45484d; width:1px; margin:4px 8px; }
+            QWidget#toolbarSpacer { background:transparent; }
+            QLabel[role="toolbarGroup"] { color:#767676; font-size:11px; font-weight:600; padding:0 4px 0 2px; }
         ''')
         # Reuse the existing feed widgets and command buttons. The old dashboard
         # remains hidden so its diagnostics/recording and safety gates stay intact.
@@ -1617,11 +1621,25 @@ class StationDashboard(camera_dashboard(Dashboard)):
         status_layout.addWidget(self.field_details)
         self.field_details.hide()
 
-        actions = QtWidgets.QHBoxLayout()
-        actions.setSpacing(8)
+        # All operator actions live in one toolbar under the header, grouped by what they act on.
+        self.field_toolbar = QtWidgets.QToolBar('관제 도구')
+        self.field_toolbar.setObjectName('fieldToolbar')
+        self.field_toolbar.setMovable(False)
+        self.field_toolbar.setFloatable(False)
+
+        def toolbar_group(title, first=False):
+            if not first:
+                self.field_toolbar.addSeparator()
+            label = QtWidgets.QLabel(title)
+            label.setProperty('role', 'toolbarGroup')
+            _tracking(label, 1.)
+            self.field_toolbar.addWidget(label)
+
         self.check_button = QtWidgets.QPushButton('연결 점검')
         self.check_button.clicked.connect(self.start_connection_check)
-        actions.addWidget(self.check_button)
+        toolbar_group('LINK', first=True)
+        self.field_toolbar.addWidget(self.check_button)
+        groups = {'static_start_acquisition': 'GIMBAL', 'static_preview': 'FLIGHT'}
         for action, label in (('static_start_acquisition', '순찰'), ('static_abort', '정지'),
                               ('static_lock', '좌표 락 · 5.5×'), ('static_unlock', '락 해제'),
                               ('static_preview', '경로 준비'), ('static_launch', '드론 출발')):
@@ -1630,19 +1648,34 @@ class StationDashboard(camera_dashboard(Dashboard)):
                 button.setText(label)
             if action == 'static_launch':
                 button.setToolTip('실행 설정과 교정된 경로·FC 검증이 필요합니다.')
-            actions.addWidget(button)
+            if action in groups:
+                toolbar_group(groups[action])
+            self.field_toolbar.addWidget(button)
             button.show()
+        toolbar_group('FC')
+        self.level_button = QtWidgets.QPushButton('수평 교정')
+        self.level_button.setObjectName('levelCalibrationButton')
+        self.level_button.setAccessibleName('FC 가속도계 수평 교정 요청')
+        self.level_button.clicked.connect(lambda: self.request_level())
+        self.field_toolbar.addWidget(self.level_button)
+        self.level_status = QtWidgets.QLabel('')
+        self.level_status.setProperty('role', 'muted')
+        self.level_status.setTextFormat(QtCore.Qt.PlainText)
+        self.field_toolbar.addWidget(self.level_status)
         self.flight_connection = QtWidgets.QLabel('출발 불가 · 실행 설정 없음')
         self.flight_connection.setProperty('role', 'muted')
         self.flight_connection.setTextFormat(QtCore.Qt.PlainText)
         self.flight_connection.setWordWrap(True)
         self.flight_connection.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        actions.addStretch()
+        spacer = QtWidgets.QWidget()
+        spacer.setObjectName('toolbarSpacer')
+        spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+        self.field_toolbar.addWidget(spacer)
         self.details_button = QtWidgets.QPushButton('상세')
         self.details_button.setCheckable(True)
         self.details_button.toggled.connect(self.field_details.setVisible)
-        actions.addWidget(self.details_button)
-        layout.addLayout(actions)
+        self.field_toolbar.addWidget(self.details_button)
+        layout.insertWidget(1, self.field_toolbar)
         footer = QtWidgets.QHBoxLayout()
         self.operation_status = QtWidgets.QLabel('짐벌 대기')
         self.operation_status.setProperty('role', 'muted')
@@ -1694,6 +1727,12 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.rtl.changed.connect(self._refresh_rtl)
         self.rtl.changed.connect(self._record_station_status)
         self.rtl.stopped.connect(self._preflight_stopped)
+        from .station_rtl_ui import LevelCheck
+        self.level = LevelCheck(self)
+        self._level_waiting = False
+        self.level.changed.connect(self._refresh_level)
+        self.level.changed.connect(self._record_station_status)
+        self.level.stopped.connect(self._preflight_stopped)
         self.station_status.rtl_requested.connect(self.request_rtl)
         self._launch_recording_timer = QtCore.QTimer(self)
         self._launch_recording_timer.setInterval(25)
@@ -1731,6 +1770,68 @@ class StationDashboard(camera_dashboard(Dashboard)):
             detail = self._rtl_wait_error or (self.rtl.detail if self.rtl.completed_at is not None
                                               else 'RF · FC 확인 후 RTL 요청')
         self.station_status.set_rtl_state(enabled, detail)
+        self._refresh_level()
+
+    def _fc_armed(self):
+        packet = self.monitor.packet if isinstance(self.monitor.packet, dict) else {}
+        return packet.get('armed') is True
+
+    def _refresh_level(self):
+        if not hasattr(self, 'level'):
+            return
+        execution = getattr(self, 'execution', None)
+        others = [check for check in self._radio_checks() if check is not self.level]
+        if self._level_waiting and not self.monitor.pending and not self.level.running:
+            self._level_waiting = False  # hand-off finished (request sent) or was cancelled
+        if self._close_pending:
+            enabled, detail = False, '관제 종료 중'
+        elif self.level.running:
+            enabled, detail = False, self.level.detail
+        elif self._level_waiting and self.monitor.pending:
+            enabled, detail = False, 'FC 조회 종료 후 수평 교정 요청 대기'
+        elif execution and (execution.running or execution.rtl_requested):
+            enabled, detail = False, '비행 실행 중 · 수평 교정 불가'
+        elif any(check.running for check in others) or self.monitor.pending:
+            enabled, detail = False, '다른 RF 작업 종료 대기'
+        elif self._rtl_settings is None:
+            enabled, detail = False, 'RF 연결 설정 없음'
+        elif self._fc_armed():
+            enabled, detail = False, 'FC ARMED · DISARM 후 가능'
+        else:
+            enabled = True
+            detail = self.level.detail if self.level.completed_at is not None else 'FC DISARMED 확인 후 수평 교정'
+        self.level_button.setEnabled(enabled)
+        self.level_button.setToolTip('FC 가속도계 수평(레벨) 교정. 기체를 기준 자세(호버 자세)로 세워 고정하고, '
+                                     'DISARM 상태에서만 실행됩니다.\n'+detail)
+        shown = detail if (self.level.running or self.level.completed_at is not None or self._level_waiting) else ''
+        if self.level_status.text() != shown:
+            self.level_status.setText(shown)
+
+    def request_level(self, confirmed=False):
+        """Explicit click only: confirm, wait for the RF status reader to yield, then send once."""
+        if self._close_pending or self._rtl_settings is None or self.level.running:
+            return False
+        execution = self.execution
+        if (execution and (execution.running or execution.rtl_requested)
+                or any(check.running for check in self._radio_checks()) or self._fc_armed()):
+            return False
+        if not confirmed:
+            answer = QtWidgets.QMessageBox.question(
+                self, '수평 교정',
+                '기체를 기준 자세(호버 자세)로 세워 고정하고 DISARM 상태인지 확인하세요.\n'
+                '교정 중에는 기체를 움직이지 마세요. FC의 수평 오프셋이 새로 저장됩니다.\n\n수평 교정을 시작할까요?',
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if answer != QtWidgets.QMessageBox.Yes:
+                return False
+        if self.monitor.running:
+            queued = self.monitor.wait_for_idle(lambda: self.request_level(confirmed=True))
+            self._level_waiting = bool(queued)
+            self._refresh_level()
+            return queued
+        self._level_waiting = False
+        result = self.level.start(**self._rtl_settings)
+        self._refresh_level()
+        return result
 
     def request_rtl(self):
         if self._close_pending:
@@ -1785,7 +1886,8 @@ class StationDashboard(camera_dashboard(Dashboard)):
     def _radio_checks(self):
         return ((self.preflight, self.rehearsal, self.prepare)
                 + ((self.execution,) if self.execution else ())
-                + ((self.rtl,) if hasattr(self, 'rtl') else ()))
+                + ((self.rtl,) if hasattr(self, 'rtl') else ())
+                + ((self.level,) if hasattr(self, 'level') else ()))
 
     def apply_diameter(self):
         if ((self.execution and self.execution.running) or self.prepare.running
@@ -2774,6 +2876,7 @@ def main(argv=None):
         app.aboutToQuit.connect(window.prepare.stop)
         app.aboutToQuit.connect(window.monitor.close)
         app.aboutToQuit.connect(window.rtl.stop)
+        app.aboutToQuit.connect(window.level.stop)
         if window.execution:
             app.aboutToQuit.connect(window.execution.stop)
     previous = {sig: signal.signal(sig, lambda *_: window.close()) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -2793,6 +2896,7 @@ def main(argv=None):
             window.prepare.shutdown_after_event_loop()
             window.monitor.shutdown_after_event_loop()
             window.rtl.shutdown_after_event_loop()
+            window.level.shutdown_after_event_loop()
             if window.execution:
                 window.execution.shutdown_after_event_loop()
         window.close()

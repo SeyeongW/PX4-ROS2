@@ -22,6 +22,8 @@ def rtl_detail(state, *, accepted=False, observed=False, reason='', transport='R
 
 class RtlCheck(ConnectionCheck):
     timeout_ms = 22000
+    start_detail = 'RF · Pi 중계·FC 확인 후 RTL 요청'
+    action_args = ()   # extra station_rtl arguments, added before the process starts
 
     def __init__(self, parent=None, command=None):
         super().__init__(parent, command)
@@ -44,7 +46,9 @@ class RtlCheck(ConnectionCheck):
              '--nonce', self.nonce])
         if self._configured_command is None and execution_config:
             self.command += ['--execution-config', str(execution_config)]
-        self.detail = 'RF · Pi 중계·FC 확인 후 RTL 요청'
+        if self._configured_command is None:
+            self.command += list(self.action_args)
+        self.detail = self.start_detail
         return super().start()
 
     def _handle_packet(self, packet):
@@ -77,4 +81,46 @@ class RtlCheck(ConnectionCheck):
 
     def stop(self, detail='RTL 응답 관측 종료 · FC 복귀·착륙 결과 미확인'):
         # This only reaps the RF observer. It does not send cancel/LAND/ARM.
+        return super().stop(detail)
+
+
+def level_detail(state, *, progress=None, reason='', transport='RF'):
+    text = {'requested': '수평 교정 전달 · FC 응답 대기', 'accepted': '수평 교정 중 · 기체를 움직이지 마세요',
+            'confirmed': '수평 교정 완료', 'failed': '수평 교정 실패', 'rejected': 'FC 수평 교정 거절',
+            'armed': 'ARM 상태 · 수평 교정 중단', 'timeout': '수평 교정 응답 시간 초과',
+            'send_failed': '수평 교정 전송 결과 미확인', 'link_lost': 'FC 연결 끊김',
+            'idle': 'FC 확인 중'}.get(state, '수평 교정 결과 미확인')
+    if state == 'accepted' and progress is not None:
+        text += f' · {progress}%'
+    return f'{transport} · {text}'+(' · '+str(reason)[:160] if reason else '')
+
+
+class LevelCheck(RtlCheck):
+    """Explicit-click accelerometer level calibration over the RF relay (FC must be DISARMED)."""
+    timeout_ms = 60000
+    start_detail = 'RF · Pi 중계·FC(DISARMED) 확인 후 수평 교정 요청'
+    action_args = ('--action', 'level')
+
+    def __init__(self, parent=None, command=None):
+        super().__init__(parent, command)
+        self.detail = '수평 교정 대기 · 기체를 기준 자세로 고정'
+
+    def _handle_packet(self, packet):
+        if (packet.get('event') != 'level' or packet.get('nonce') != self.nonce
+                or packet.get('transport') != 'telemetry' or not isinstance(packet.get('state'), str)
+                or any(type(packet.get(key)) is not bool for key in ('accepted', 'terminal', 'confirmed'))):
+            return
+        self.status = dict(packet)
+        progress = packet.get('progress')
+        self.detail = level_detail(packet['state'], progress=progress if type(progress) is int else None,
+                                   reason=packet.get('reason', ''))
+        self.changed.emit()
+
+    def _finished(self, exit_code, exit_status):
+        super()._finished(exit_code, exit_status)
+        if self.status is None or not self.status.get('terminal'):
+            self.detail = 'RF · 수평 교정 결과 미확인'
+            self.changed.emit()
+
+    def stop(self, detail='수평 교정 응답 관측 종료 · 결과 미확인'):
         return super().stop(detail)

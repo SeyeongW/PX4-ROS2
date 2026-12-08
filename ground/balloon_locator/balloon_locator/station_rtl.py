@@ -1,4 +1,6 @@
-"""Explicit native PX4 RTL transaction; no ARM, fallback LAND or path commands.
+"""Explicit native PX4 commands over the RF relay: RTL, and level (horizon) calibration.
+
+RTL: no ARM, fallback LAND or path commands.
 
 Idle commands use RF and the persistent Pi relay. Active execution routes RTL
 through its existing RF owner instead. An accepted ACK and
@@ -98,15 +100,102 @@ The latch remains set after rejection/timeout: the old route must not restart.
                     terminal=self.terminal, landing_verified=False)
 
 
-def run_radio(settings, device, baud, nonce):
+LEVEL_TIMEOUT_SEC = 40.   # PX4 level calibration normally finishes in a few seconds
+
+
+class NativeLevelCalibration:
+    """One PX4 board-level (accelerometer horizon) calibration; only while the FC reports DISARMED.
+
+    MAV_CMD_PREFLIGHT_CALIBRATION param5=2. PX4 acknowledges the command and then reports
+    '[cal] ... progress', '... done' or '... failed' in STATUSTEXT; done/failed are the result.
+    The vehicle must stand still in its reference (hover-level) attitude while it runs.
+    """
+    def __init__(self, link):
+        self.link = link
+        self.heartbeat = None
+        self.started = self.accepted_at = None
+        self.state, self.reason, self.progress = 'idle', '', None
+
+    @property
+    def active(self):
+        return self.started is not None
+
+    @property
+    def terminal(self):
+        return self.state in ('confirmed', 'failed', 'rejected', 'timeout', 'send_failed', 'link_lost', 'armed')
+
+    def ready(self, now):
+        return (not self.active and self.heartbeat is not None and not self.heartbeat['armed']
+                and 0. <= now-self.heartbeat['received'] <= 2.
+                and not getattr(self.link.mav, 'portdead', False))
+
+    def request(self, now):
+        if self.active:
+            return True
+        if not self.ready(now):
+            return False
+        self.started, self.state = now, 'requested'
+        try:
+            self.link._address()
+            self.link._encoder.command_long_send(self.link.system_id, self.link.component_id,
+                M.MAV_CMD_PREFLIGHT_CALIBRATION, 0, 0., 0., 0., 0., 2., 0., 0.)
+        except Exception as error:
+            self.state, self.reason = 'send_failed', type(error).__name__
+        return True
+
+    def receive(self, message, now):
+        if (message.get_srcSystem(), message.get_srcComponent()) != (self.link.system_id, self.link.component_id):
+            return
+        kind = message.get_type()
+        if kind == 'HEARTBEAT':
+            if (message.autopilot != M.MAV_AUTOPILOT_PX4 or message.type not in _VEHICLES
+                    or type(message.base_mode) is not int or not 0 <= message.base_mode <= 255):
+                self.heartbeat = None
+                if self.active and not self.terminal:
+                    self.state, self.reason = 'link_lost', 'FC_identity_changed'
+                return
+            armed = bool(message.base_mode & M.MAV_MODE_FLAG_SAFETY_ARMED)
+            self.heartbeat = dict(received=now, armed=armed)
+            if armed and self.active and not self.terminal:
+                self.state, self.reason = 'armed', 'FC_armed_during_calibration'
+        elif (kind == 'COMMAND_ACK' and self.active and not self.terminal
+                and message.command == M.MAV_CMD_PREFLIGHT_CALIBRATION
+                and now > self.started and _ack_addressed_to(message, *self.link.sender)
+                and type(message.result) is int and 0 <= message.result < M.MAV_RESULT_ENUM_END):
+            if message.result in (M.MAV_RESULT_ACCEPTED, M.MAV_RESULT_IN_PROGRESS):
+                if self.accepted_at is None:
+                    self.accepted_at, self.state = now, 'accepted'
+            else:
+                self.state, self.reason = 'rejected', 'FC_result_'+str(message.result)
+        elif kind == 'STATUSTEXT' and self.active and not self.terminal and now > self.started:
+            text = str(getattr(message, 'text', '')).strip().lower()
+            if '[cal]' not in text and 'calibration' not in text:
+                return
+            if 'progress' in text:
+                digits = ''.join(ch for ch in text.split('progress', 1)[1] if ch.isdigit())[:3]
+                if digits:
+                    self.progress = max(0, min(100, int(digits)))
+            elif 'done' in text or 'success' in text:
+                self.state, self.progress = 'confirmed', 100
+            elif 'fail' in text or 'cancel' in text:
+                self.state, self.reason = 'failed', text[:120]
+
+    def status(self, now):
+        if self.active and not self.terminal and now-self.started > LEVEL_TIMEOUT_SEC:
+            self.state, self.reason = 'timeout', ('result_unconfirmed' if self.accepted_at is not None else 'ACK_unconfirmed')
+        return dict(state=self.state, accepted=self.accepted_at is not None, progress=self.progress,
+                    reason=self.reason, terminal=self.terminal, confirmed=self.state == 'confirmed')
+
+
+def run_radio(settings, device, baud, nonce, action='rtl'):
     """Use the existing persistent Pi relay; no SSH startup or second FC owner."""
     from .station_execution import _open_fc
     from .field_fc_link import FieldFCLink
     from . import station_preflight as preflight
     from .station_prepare import emit
-    connection = link = None
+    connection = link = command = None
     def report(**value):
-        emit(dict(event='rtl', nonce=nonce, transport='telemetry', **value))
+        emit(dict(event=action, nonce=nonce, transport='telemetry', **value))
     try:
         state, detail, _ = preflight.port_readiness(device)
         if state != 'pass':
@@ -117,6 +206,7 @@ def run_radio(settings, device, baud, nonce):
         connection = _open_fc(config)
         connection.port.reset_input_buffer()
         link = FieldFCLink(connection, system_id=settings['system_id'], component_id=settings['component_id'])
+        command = link.native_rtl if action == 'rtl' else NativeLevelCalibration(link)
         challenge = int(nonce, 16)
         deadline, next_ping, last = time.monotonic()+4., 0., None
         confirmed = False
@@ -133,23 +223,31 @@ def run_radio(settings, device, baud, nonce):
                     confirmed = True
                 elif confirmed:
                     link.receive(message, now)
+                    if command is not link.native_rtl:
+                        command.receive(message, now)
             else:
                 raise RuntimeError('RF_receive_backlog_exceeded')
-            if not link.native_rtl.active:
-                if confirmed and link.native_rtl.ready(now):
-                    link.native_rtl.request(now)
+            if not command.active:
+                if confirmed and command.ready(now):
+                    command.request(now)
                 elif now >= deadline:
+                    if action == 'level' and command.heartbeat is not None and command.heartbeat['armed']:
+                        raise RuntimeError('FC_armed_level_calibration_refused')
                     raise TimeoutError('fresh_relay_nonce_and_PX4_heartbeat_missing')
-            result = link.native_rtl.status(now)
+            result = command.status(now)
             if result != last:
                 report(**result)
                 last = result
             if result['terminal']:
-                return 0 if result['mode_observed'] else 2
+                return 0 if result.get('mode_observed') or result.get('confirmed') else 2
             time.sleep(.02)
     except Exception as error:
-        result = (link.native_rtl.status(time.monotonic()) if link is not None else
-                  dict(accepted=False, mode_observed=False, landing_verified=False))
+        if command is not None:
+            result = command.status(time.monotonic())
+        elif action == 'rtl':
+            result = dict(accepted=False, mode_observed=False, landing_verified=False)
+        else:
+            result = dict(accepted=False, progress=None, confirmed=False)
         result.update(state='failed', reason=str(error)[:256], terminal=True)
         report(**result)
         return 2
@@ -168,6 +266,8 @@ def main(argv=None):
     parser.add_argument('--telemetry-baud', type=int, default=57600)
     parser.add_argument('--execution-config')
     parser.add_argument('--nonce', required=True)
+    parser.add_argument('--action', choices=('rtl', 'level'), default='rtl',
+                        help='rtl: native return-to-launch, level: accelerometer level calibration (disarmed only)')
     args = parser.parse_args(argv)
     _nonce(args.nonce)
     if not args.execute:
@@ -176,7 +276,7 @@ def main(argv=None):
         parser.error('63_bit_relay_nonce_required')
     preflight.validate_inputs('balloon-pi', args.telemetry_device, args.telemetry_baud)
     settings = fc_settings(args.execution_config)
-    return run_radio(settings, args.telemetry_device, args.telemetry_baud, args.nonce)
+    return run_radio(settings, args.telemetry_device, args.telemetry_baud, args.nonce, args.action)
 
 
 if __name__ == '__main__':
