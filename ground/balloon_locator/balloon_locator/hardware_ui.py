@@ -250,16 +250,22 @@ class PathOverview(QtWidgets.QWidget):
         self.altitude_line, = self.altitude.plot([], [], color='#f5f5f5', linewidth=1.6)
         self.xyz_line, = self.xyz.plot([], [], [], color='#f5f5f5', linewidth=1.6)
         self.markers, self.altitude_markers = [], []
-        for marker, color, label in (('o', '#69b1ff', '드론 출발점'), ('x', '#ff8c91', '풍선 목표'),
-                                     ('D', '#72d6aa', '경로 끝')):
-            style = dict(color=color, markersize=6, markeredgewidth=1.2,
-                         markerfacecolor='none' if marker == 'D' else color,
-                         zorder=5 if marker == 'x' else 4)
-            self.markers.append((self.xy.plot([], [], marker, label=label, **style)[0],
-                                 self.xyz.plot([], [], [], marker, **style)[0]))
-            self.altitude_markers.append(self.altitude.plot([], [], marker, **style)[0])
-        camera_style = dict(marker='s', color='#c6a0f6', markersize=6,
-                            markeredgewidth=1.2, linestyle='None', zorder=6)
+        # Letter marks: H = HOME (drone start), G = goal (balloon target), ring = path end (rings G on arrival).
+        from matplotlib import patheffects
+        outline = patheffects.withStroke(linewidth=2.5, foreground='#1e2124')
+        for marker, color, label in ((r'$\mathbf{H}$', '#69b1ff', '드론 출발점'), (r'$\mathbf{G}$', '#ff8c91', '풍선 목표'),
+                                     ('o', '#72d6aa', '경로 끝')):
+            letter = marker.startswith('$')
+            style = dict(marker=marker, linestyle='None', color=color,
+                         markersize=11 if letter else 15, markeredgewidth=0 if letter else 1.2,
+                         path_effects=[outline] if letter else [],
+                         markerfacecolor=color if letter else 'none',
+                         zorder=5 if label == '풍선 목표' else 4)
+            self.markers.append((self.xy.plot([], [], label=label, **style)[0],
+                                 self.xyz.plot([], [], [], **style)[0]))
+            self.altitude_markers.append(self.altitude.plot([], [], **style)[0])
+        camera_style = dict(marker=r'$\mathbf{C}$', color='#c6a0f6', markersize=11,
+                            markeredgewidth=0, linestyle='None', zorder=6, path_effects=[outline])
         self.camera_markers = (self.xy.plot([], [], label='카메라 원점', **camera_style)[0],
                                self.xyz.plot([], [], [], **camera_style)[0])
         observation_style = dict(marker='o', color='#68d5df', markersize=7,
@@ -272,9 +278,9 @@ class PathOverview(QtWidgets.QWidget):
         self.summary.setTextFormat(QtCore.Qt.PlainText)
         self.summary.setWordWrap(True)
         self.summary.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        self._path_legend = ('<span style="color:#69b1ff">● 드론 출발점</span>　'
-            '<span style="color:#ff8c91">× 경로 목표</span>　'
-            '<span style="color:#72d6aa">◇ 경로 끝</span>')
+        self._path_legend = ('<span style="color:#69b1ff"><b>H</b> 출발점</span>　'
+            '<span style="color:#ff8c91"><b>G</b> 목표</span>　'
+            '<span style="color:#72d6aa">○ 경로 끝</span>')
         self.legend = QtWidgets.QLabel(self._path_legend)
         self.legend.setWordWrap(True)
         self.legend.setToolTip('드래그: 회전 · 더블클릭: 시점 초기화 · 카메라 축: X 오른쪽 / Y 정면 / Z 위')
@@ -415,7 +421,7 @@ class PathOverview(QtWidgets.QWidget):
         observed_xy.set_data([observation[0]], [observation[1]]) if observation is not None else observed_xy.set_data([], [])
         observed_xyz.set_data_3d(*[[value] for value in observation]) if observation is not None else observed_xyz.set_data_3d([], [], [])
         self.legend.setText(self._path_legend +
-            ('　<span style="color:#c6a0f6">■ 카메라</span>' if show_camera else '') +
+            ('　<span style="color:#c6a0f6"><b>C</b> 카메라</span>' if show_camera else '') +
             ('　<span style="color:#68d5df">○ 관측</span>' if observation is not None else ''))
         if not points:
             self.summary.setText(state or '경로 입력 대기')
@@ -712,21 +718,11 @@ class SatelliteMap(QtWidgets.QWidget):
                 painter.setPen(QtGui.QPen(QtGui.QColor(255, 140, 145, 200), 1.))
                 painter.setBrush(QtGui.QColor(255, 140, 145, 45))
                 painter.drawEllipse(point, radius, radius)
-            painter.setPen(QtGui.QPen(QtGui.QColor('#ff8c91'), 2.))
-            painter.setBrush(QtCore.Qt.NoBrush)
-            painter.drawLine(point+QtCore.QPointF(-6, -6), point+QtCore.QPointF(6, 6))
-            painter.drawLine(point+QtCore.QPointF(-6, 6), point+QtCore.QPointF(6, -6))
+            self._draw_letter(painter, point, 'G', '#ff8c91')
         if self.reference:
-            point = self._screen(self.reference['lat'], self.reference['lon'], origin)
-            painter.setPen(QtGui.QPen(QtGui.QColor('#1e2124'), 1.))
-            painter.setBrush(QtGui.QColor('#c6a0f6'))
-            painter.drawRect(QtCore.QRectF(point.x()-5, point.y()-5, 10, 10))
+            self._draw_letter(painter, self._screen(self.reference['lat'], self.reference['lon'], origin), 'C', '#c6a0f6')
         if self.home:
-            point = self._screen(self.home['lat'], self.home['lon'], origin)
-            painter.setPen(QtGui.QPen(QtGui.QColor('#69b1ff'), 2.))
-            painter.setBrush(QtCore.Qt.NoBrush)
-            painter.drawEllipse(point, 7., 7.)
-            painter.drawText(point+QtCore.QPointF(-4, 4), 'H')
+            self._draw_letter(painter, self._screen(self.home['lat'], self.home['lon'], origin), 'H', '#69b1ff')
         if self.drone:
             point = self._screen(self.drone['lat'], self.drone['lon'], origin)
             heading = self.drone.get('heading_deg')
@@ -739,6 +735,15 @@ class SatelliteMap(QtWidgets.QWidget):
                                                  QtCore.QPointF(0, 4), QtCore.QPointF(-7, 8)]))
             painter.restore()
         self._draw_overlay(painter, rect)
+
+    @staticmethod
+    def _draw_letter(painter, point, letter, color):
+        """Map mark: a letter in a ring (H = HOME, G = goal estimate, C = camera)."""
+        painter.setPen(QtGui.QPen(QtGui.QColor(color), 2.))
+        painter.setBrush(QtGui.QColor(30, 33, 36, 200))
+        painter.drawEllipse(point, 8., 8.)
+        font = QtGui.QFont(UI_FONT); font.setPixelSize(11); font.setBold(True); painter.setFont(font)
+        painter.drawText(QtCore.QRectF(point.x()-8, point.y()-8, 16, 16), QtCore.Qt.AlignCenter, letter)
 
     def _draw_overlay(self, painter, rect):
         font = QtGui.QFont(UI_FONT); font.setPixelSize(11); painter.setFont(font)
