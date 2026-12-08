@@ -518,8 +518,9 @@ def test_rehearsal_is_manual_and_displays_only_separate_synthetic_path(screen):
     QtWidgets.QApplication.processEvents()
     window.rehearsal_path.canvas.draw()
     assert window.rehearsal_path.canvas.height() >= 300
-    assert all(axes.get_tightbbox(window.rehearsal_path.canvas.get_renderer()).y0 >= 0
-               for axes in (window.rehearsal_path.xy, window.rehearsal_path.xyz))
+    # Only the 3-D view is drawn; the 2-D views are kept for data but hidden.
+    assert not window.rehearsal_path.xy.get_visible()
+    assert window.rehearsal_path.xyz.get_tightbbox(window.rehearsal_path.canvas.get_renderer()).y0 >= 0
     scroll = window.field_details.widget(window.rehearsal_tab)
     assert isinstance(scroll, QtWidgets.QScrollArea)
     assert scroll.verticalScrollBar().maximum() > 0
@@ -668,7 +669,8 @@ def test_visible_xy_and_xyz_axes_fit_laptop_viewport(screen, points, details):
     plot.canvas.draw()
     renderer = plot.canvas.get_renderer()
     bounds = plot.canvas.figure.bbox
-    for axes in (plot.xy, plot.altitude, plot.xyz):
+    assert not plot.xy.get_visible() and not plot.altitude.get_visible()  # 3-D only
+    for axes in (plot.xyz,):
         assert axes.get_visible()
         ticks = axes.get_xticklabels()
         assert any(tick.get_visible() and tick.get_text() for tick in ticks)
@@ -703,9 +705,10 @@ def test_projected_3d_tick_labels_do_not_overlap_in_laptop_viewport(screen, size
     all_bounds = []
     for name, axis in zip('XYZ', (plot.xyz.xaxis, plot.xyz.yaxis, plot.xyz.zaxis)):
         low, high = axis.get_view_interval()
+        # Every grid line keeps its tick; labels that would overlap are blanked.
         labels = [tick.label1 for tick in axis.get_major_ticks()
-                  if low <= tick.get_loc() <= high and tick.label1.get_visible()]
-        assert labels and all(label.get_text() for label in labels)
+                  if low <= tick.get_loc() <= high and tick.label1.get_visible() and tick.label1.get_text()]
+        assert labels
         bounds = [label.get_window_extent(renderer) for label in labels]
         all_bounds.extend(bounds)
         for left, right in zip(bounds, bounds[1:]):

@@ -423,6 +423,7 @@ def test_status_layout_keeps_camera_three_axes_and_buttons_in_window(station,app
     w.field_path.canvas.draw();renderer=w.field_path.canvas.get_renderer()
     bounds=w.field_path.canvas.figure.bbox
     for axes in w.field_path.canvas.figure.axes:
+        if not axes.get_visible():continue  # hidden 2D views (kept for data) draw nothing
         box=axes.get_tightbbox(renderer)
         assert box.x0>=-1 and box.y0>=-1 and box.x1<=bounds.width+1 and box.y1<=bounds.height+1
 

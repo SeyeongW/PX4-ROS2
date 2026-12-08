@@ -41,7 +41,7 @@ XYZ_MARGIN = 1.2    # cube side = largest path extent x margin
 XYZ_MIN_SIDE_M = 5. # smallest cube side [m]
 XYZ_VIEW = (24, -60)  # default 3-D view (elevation, azimuth); double-click restores it
 XYZ_ZOOM = 1.0       # 3-D path box zoom inside its canvas (higher clips markers/labels)
-XYZ_OVERSCAN = (.12, 0., .0)   # 3-D axes extend past the canvas edge: left, bottom, right (fraction)
+XYZ_OVERSCAN = (.08, 0., 0.)   # 3-D axes extend past the canvas edge: left, bottom, right (fraction)
 
 
 def _font_directory():
@@ -286,40 +286,60 @@ class PathOverview(QtWidgets.QWidget):
         # Let the 3-D box use matplotlib's large built-in padding: overscan left/right/bottom,
         # keep the title row at the top.
         left, bottom, right = XYZ_OVERSCAN
-        self.xyz.set_position([-left, -bottom, 1+left+right, 1+bottom-22/height])
+        self.xyz.set_position([-left, -bottom, 1+left+right, 1+bottom-30/height])
+        self._fit_xyz_zoom()
         self._fit_3d_ticks()
 
-    def _fit_3d_ticks(self):
-        """Thin only 3D labels that cannot fit along their projected axis."""
-        from matplotlib.ticker import FixedLocator, MaxNLocator
-        from mpl_toolkits.mplot3d import proj3d
+    def _fit_xyz_zoom(self):
+        """Largest box zoom (<= XYZ_ZOOM) whose ticks and labels stay inside the canvas."""
         if self._xyz_ranges is None:
             return
-        self.xyz.apply_aspect()
-        projection = self.xyz.get_proj()
         renderer = self.canvas.get_renderer()
-        center = [sum(bounds)/2 for bounds in self._xyz_ranges]
-        for index, axis in enumerate((self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis)):
+        bounds = self.canvas.figure.bbox
+        zoom = XYZ_ZOOM
+        for _ in range(12):
+            self.xyz.set_box_aspect((1., 1., 1.), zoom=zoom)
+            self.canvas.draw()  # tick/label positions depend on the zoom just set
+            box = self.xyz.get_tightbbox(renderer)
+            if box is None or (box.x0 >= 0 and box.y0 >= 0 and box.x1 <= bounds.width and box.y1 <= bounds.height):
+                return
+            zoom *= .9
+
+    def _fit_3d_ticks(self):
+        """Keep every grid line; blank only tick labels that would overlap (within or across axes)."""
+        from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator
+        if self._xyz_ranges is None:
+            return
+        axes = (self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis)
+        step = getattr(self, '_xyz_step', None)
+
+        def text(value):
+            return format(round(value, 6), 'g').replace('-', '\u2212')
+        for axis in axes:
             low, high = axis.get_view_interval()
-            step = getattr(self, '_xyz_step', None)
             values = ([low + i*step for i in range(XYZ_GRID_CELLS+1)] if step else
                       [value for value in MaxNLocator(nbins=XYZ_TICKS, steps=[1, 2, 5, 10]).tick_values(low, high)
                        if low <= value <= high])
-            if self._xyz_ranges[index][0] == self._xyz_ranges[index][1]:
-                values = [center[index]]
-            labels = axis.get_major_formatter().format_ticks(values)
-            font = axis.get_major_ticks(1)[0].label1.get_fontproperties()
-            selected, previous = [], None
-            for value, label in zip(values, labels):
-                point = list(center)
-                point[index] = value
-                x, y = self.xyz.transData.transform(proj3d.proj_transform(*point, projection)[:2])
-                width, height, _ = renderer.get_text_width_height_descent(label, font, ismath=False)
-                if (previous is None or abs(x-previous[0]) >= max(width, previous[2])+2
-                        or abs(y-previous[1]) >= max(height, previous[3])+2):
-                    selected.append(value)
-                    previous = (x, y, width, height)
-            axis.set_major_locator(FixedLocator(selected or [center[index]]))
+            axis.set_major_locator(FixedLocator(values))
+            axis.set_major_formatter(FuncFormatter(lambda value, _pos: text(value)))
+        self.canvas.draw()  # real label positions after projection
+        renderer = self.canvas.get_renderer()
+        kept = []
+        for axis in axes:
+            low, high = axis.get_view_interval()
+            shown = set()
+            for tick in axis.get_major_ticks():
+                loc = tick.get_loc()
+                if (not low-1e-9 <= loc <= high+1e-9 or not tick.label1.get_visible()
+                        or not tick.label1.get_text()):
+                    continue
+                box = tick.label1.get_window_extent(renderer)
+                if any(box.overlaps(other) for other in kept):
+                    continue
+                kept.append(box)
+                shown.add(round(loc, 6))
+            axis.set_major_formatter(FuncFormatter(
+                lambda value, _pos, shown=shown: text(value) if round(value, 6) in shown else ''))
 
     def _reset_view_on_double_click(self, event):
         if event.dblclick and event.inaxes is self.xyz:
@@ -407,6 +427,7 @@ class PathOverview(QtWidgets.QWidget):
                     start += step
                 setter(start, start+step*XYZ_GRID_CELLS)
             self.xyz.set_box_aspect((1., 1., 1.), zoom=XYZ_ZOOM)
+            self._fit_xyz_zoom()
             self._fit_3d_ticks()
             z = [point[2] for point in points]
             summary = f'경로 길이 {distances[-1]:.1f} m · 고도 {min(z):.1f}–{max(z):.1f} m'
