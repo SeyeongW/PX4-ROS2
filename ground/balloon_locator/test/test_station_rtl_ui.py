@@ -56,3 +56,33 @@ def test_active_execution_sends_only_rtl_and_never_cancel_after_request():
     check.watch.stop()
     assert writes == [(json.dumps(dict(action='rtl', nonce=NONCE), separators=(',', ':'), sort_keys=True)+'\n').encode()]
     assert closes == [True]
+
+
+def test_level_check_adds_its_action_before_the_process_starts(monkeypatch):
+    from balloon_locator import hardware_ui
+    from balloon_locator.station_rtl_ui import LevelCheck
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])  # noqa: F841 (kept alive)
+    started = []
+    monkeypatch.setattr(hardware_ui.ConnectionCheck, 'start', lambda self: started.append(list(self.command)) or True)
+    assert RtlCheck().start('balloon-pi') and LevelCheck().start('balloon-pi')
+    rtl_command, level_command = started
+    assert 'balloon_locator.station_rtl' in rtl_command and '--action' not in rtl_command
+    assert 'balloon_locator.station_rtl' in level_command and level_command[-2:] == ['--action', 'level']
+
+
+def test_level_check_reports_fc_result_and_ignores_rtl_packets(monkeypatch):
+    from balloon_locator import station_rtl_ui
+    from balloon_locator.station_rtl_ui import LevelCheck
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])  # noqa: F841 (kept alive)
+    monkeypatch.setattr(station_rtl_ui.secrets, 'randbits', lambda _: int(NONCE, 16))
+    rtl = dict(event='rtl', nonce=NONCE, transport='telemetry', state='confirmed', accepted=True,
+               mode_observed=True, terminal=True, landing_verified=False, reason='')
+    level = dict(event='level', nonce=NONCE, transport='telemetry', state='confirmed', accepted=True,
+                 progress=100, terminal=True, confirmed=True, reason='')
+    script = 'print('+repr(json.dumps(rtl))+');print('+repr(json.dumps(level))+')'
+    check = LevelCheck(command=[sys.executable, '-c', script])
+    assert check.start('balloon-pi')
+    pump_until(lambda: check.completed_at is not None)
+    assert check.status['event'] == 'level' and check.status['confirmed']
+    assert '수평 교정 완료' in check.detail
+    check.shutdown_after_event_loop()

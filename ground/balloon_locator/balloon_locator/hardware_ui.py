@@ -40,8 +40,11 @@ XYZ_GRID_CELLS = 5  # 3-D path space is a cube of N x N x N grid cells
 XYZ_MARGIN = 1.2    # cube side = largest path extent x margin
 XYZ_MIN_SIDE_M = 5. # smallest cube side [m]
 XYZ_VIEW = (24, -60)  # default 3-D view (elevation, azimuth); double-click restores it
+ATTITUDE_OVERLAY_PX = (220, 165)  # live attitude overlay in the map/path corner
+STATUS_STRIP = (('mode', '모드'), ('armed', 'ARM'), ('battery', '배터리'), ('gps', 'GPS'),
+                ('radio', 'RF'), ('home_altitude', '고도'), ('speed', '속도'), ('home_distance', 'HOME'))
 XYZ_ZOOM = 1.0       # 3-D path box zoom inside its canvas (higher clips markers/labels)
-XYZ_OVERSCAN = (.12, 0., .0)   # 3-D axes extend past the canvas edge: left, bottom, right (fraction)
+XYZ_OVERSCAN = (.08, 0., 0.)   # 3-D axes extend past the canvas edge: left, bottom, right (fraction)
 
 
 def _font_directory():
@@ -195,7 +198,8 @@ class PathOverview(QtWidgets.QWidget):
         from matplotlib import font_manager
         installed = {entry.name for entry in font_manager.fontManager.ttflist}
         korean_font = FontProperties(family=[name for name in PLOT_FONTS if name in installed] or 'sans-serif', size=9)
-        self._axis_font = korean_font
+        self._axis_font = korean_font.copy()
+        self._axis_font.set_size(6.5)
         self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 6), facecolor='#26292d'))
         self.canvas.setMinimumSize(360, 300)
         self.canvas.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
@@ -213,7 +217,7 @@ class PathOverview(QtWidgets.QWidget):
         self.altitude.set_ylabel('Z [m]')
         self.altitude.set_title('이동거리–고도', fontproperties=korean_font, loc='left', pad=4, color='#aaaaaa')
         self.xyz.set(xlabel='X [m]', ylabel='Y [m]', zlabel='Z [m]')
-        self.xyz.set_title('입체 경로 · XYZ', fontproperties=korean_font, loc='left', pad=2, color='#aaaaaa')
+        self.xyz.set_title('입체 경로 · XYZ', loc='left', visible=False)  # the tab names the view
         self.xyz.set_proj_type('ortho')
         self.xyz.view_init(elev=XYZ_VIEW[0], azim=XYZ_VIEW[1])
         # Left-drag rotates the view; pan/zoom stay off so the grid cube keeps its size.
@@ -232,29 +236,50 @@ class PathOverview(QtWidgets.QWidget):
                 axis.set_major_locator(MaxNLocator(nbins=4))
                 axis.get_offset_text().set_color('#aaaaaa')
         self.xyz.zaxis.label.set_color('#aaaaaa')
-        self.xyz.zaxis.label.set_fontsize(8)
-        self.xyz.tick_params(labelsize=8)
+        for axis in (self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis):
+            axis.label.set_fontsize(6.5)
+            axis._axinfo['grid'].update(color='#3a3d42', linewidth=.5)
+            axis._axinfo['axisline']['color'] = '#5a5e64'
+        self.xyz.tick_params(labelsize=6, colors='#8a8f96', pad=0, length=0)
         for axis in (self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis):
             axis.set_major_locator(MaxNLocator(nbins=XYZ_TICKS, steps=[1, 2, 5, 10]))
-            axis.pane.set_facecolor('#26292d')
-            axis.pane.set_edgecolor('#45484d')
-        self.xyz.yaxis.set_tick_params(pad=8)  # Separate X/Y values on nearly vertical paths.
+            axis.pane.set_facecolor('#222529')
+            axis.pane.set_edgecolor('#3a3d42')
+            axis.labelpad = -2
         self.xy_line, = self.xy.plot([], [], color='#f5f5f5', linewidth=1.6)
         self.altitude_line, = self.altitude.plot([], [], color='#f5f5f5', linewidth=1.6)
         self.xyz_line, = self.xyz.plot([], [], [], color='#f5f5f5', linewidth=1.6)
         self.markers, self.altitude_markers = [], []
-        for marker, color, label in (('o', '#69b1ff', '드론 출발점'), ('x', '#ff8c91', '풍선 목표'),
-                                     ('D', '#72d6aa', '경로 끝')):
-            style = dict(color=color, markersize=6, markeredgewidth=1.2,
-                         markerfacecolor='none' if marker == 'D' else color,
-                         zorder=5 if marker == 'x' else 4)
-            self.markers.append((self.xy.plot([], [], marker, label=label, **style)[0],
-                                 self.xyz.plot([], [], [], marker, **style)[0]))
-            self.altitude_markers.append(self.altitude.plot([], [], marker, **style)[0])
-        camera_style = dict(marker='s', color='#c6a0f6', markersize=6,
-                            markeredgewidth=1.2, linestyle='None', zorder=6)
-        self.camera_markers = (self.xy.plot([], [], label='카메라 원점', **camera_style)[0],
-                               self.xyz.plot([], [], [], **camera_style)[0])
+        # Small ringed letters like the map: H = HOME (drone start), G = goal, C = camera.
+        # The ring artist holds the data; a letter artist on top follows it (see _sync_letters).
+        self._letters = []
+
+        def ring_style(color, zorder):
+            return dict(marker='o', linestyle='None', color=color, markersize=9, markeredgewidth=1.1,
+                        markerfacecolor='#1e2124', zorder=zorder)
+
+        def lettered(axes, letter, color, zorder, **kwargs):
+            ring = axes.plot(*([[]]*(3 if axes is self.xyz else 2)), **ring_style(color, zorder), **kwargs)[0]
+            if axes is self.xyz:
+                mark = axes.plot([], [], [], marker=f'$\\mathbf{{{letter}}}$', linestyle='None', color=color,
+                                 markersize=4.5, markeredgewidth=0, zorder=zorder+.5)[0]
+                self._letters.append((ring, mark))
+            return ring
+        self.xyz.computed_zorder = False  # markers draw above the path line in a fixed order
+        for letter, color, label in (('H', '#69b1ff', '드론 출발점'), ('G', '#ff8c91', '풍선 목표'), (None, '#72d6aa', '경로 끝')):
+            zorder = 5 if letter == 'G' else 4
+            if letter:
+                self.markers.append((lettered(self.xy, letter, color, zorder, label=label),
+                                     lettered(self.xyz, letter, color, zorder)))
+                self.altitude_markers.append(self.altitude.plot([], [], **ring_style(color, zorder))[0])
+            else:
+                # Path end: a larger thin ring that circles G when the path reaches the goal.
+                style = dict(marker='o', linestyle='None', color=color, markersize=13, markeredgewidth=1.,
+                             markerfacecolor='none', zorder=zorder)
+                self.markers.append((self.xy.plot([], [], label=label, **style)[0], self.xyz.plot([], [], [], **style)[0]))
+                self.altitude_markers.append(self.altitude.plot([], [], **style)[0])
+        self.camera_markers = (lettered(self.xy, 'C', '#c6a0f6', 3, label='카메라 원점'),
+                               lettered(self.xyz, 'C', '#c6a0f6', 3))  # under H when they overlap
         observation_style = dict(marker='o', color='#68d5df', markersize=7,
                                   markerfacecolor='none', markeredgewidth=1.2, linestyle='None', zorder=7)
         self.observation_markers = (self.xy.plot([], [], **observation_style)[0],
@@ -265,16 +290,19 @@ class PathOverview(QtWidgets.QWidget):
         self.summary.setTextFormat(QtCore.Qt.PlainText)
         self.summary.setWordWrap(True)
         self.summary.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        self._path_legend = ('<span style="color:#69b1ff">● 드론 출발점</span>　'
-            '<span style="color:#ff8c91">× 경로 목표</span>　'
-            '<span style="color:#72d6aa">◇ 경로 끝</span>　· 드래그 회전 · 더블클릭 초기화')
+        self._path_legend = ('<span style="color:#69b1ff"><b>H</b> 출발점</span>　'
+            '<span style="color:#ff8c91"><b>G</b> 목표</span>　'
+            '<span style="color:#72d6aa">○ 경로 끝</span>')
         self.legend = QtWidgets.QLabel(self._path_legend)
         self.legend.setWordWrap(True)
+        self.legend.setToolTip('드래그: 회전 · 더블클릭: 시점 초기화 · 카메라 축: X 오른쪽 / Y 정면 / Z 위')
         self.legend.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
         layout.addWidget(self.canvas, 1)
+        for label in (self.legend, self.summary):
+            label.setStyleSheet('font-size:11px; color:#aaaaaa;')
         layout.addWidget(self.legend)
         layout.addWidget(self.summary)
         self.planned, self.actual, self.target = [], [], None
@@ -286,40 +314,74 @@ class PathOverview(QtWidgets.QWidget):
         # Let the 3-D box use matplotlib's large built-in padding: overscan left/right/bottom,
         # keep the title row at the top.
         left, bottom, right = XYZ_OVERSCAN
-        self.xyz.set_position([-left, -bottom, 1+left+right, 1+bottom-22/height])
+        width = max(self.canvas.width(), 1)
+        reserve = min(getattr(self, 'reserve_right_px', 0), width/2)/width  # e.g. an overlay in the corner
+        if height-6 > width*(1+right-left-reserve):
+            # Narrow canvas: the centred square 3-D box is width-bound, so overscan would push it off-canvas.
+            left = bottom = right = 0.
+        self.xyz.set_position([-left, -bottom, 1+left+right-reserve, 1+bottom-6/height])
+        self._fit_xyz_zoom()
         self._fit_3d_ticks()
 
-    def _fit_3d_ticks(self):
-        """Thin only 3D labels that cannot fit along their projected axis."""
-        from matplotlib.ticker import FixedLocator, MaxNLocator
-        from mpl_toolkits.mplot3d import proj3d
-        if self._xyz_ranges is None:
+    def _canvas_ready(self):
+        # A hidden tab has no real size; fitting there costs redraws and is redone on resize/show.
+        return self.canvas.isVisible() and self.canvas.width() >= 80 and self.canvas.height() >= 80
+
+    def _fit_xyz_zoom(self):
+        """Largest box zoom (<= XYZ_ZOOM) whose ticks and labels stay inside the canvas."""
+        if self._xyz_ranges is None or not self._canvas_ready():
             return
-        self.xyz.apply_aspect()
-        projection = self.xyz.get_proj()
         renderer = self.canvas.get_renderer()
-        center = [sum(bounds)/2 for bounds in self._xyz_ranges]
-        for index, axis in enumerate((self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis)):
+        bounds = self.canvas.figure.bbox
+        zoom = XYZ_ZOOM
+        for _ in range(12):
+            self.xyz.set_box_aspect((1., 1., 1.), zoom=zoom)
+            self.canvas.draw()  # tick/label positions depend on the zoom just set
+            box = self.xyz.get_tightbbox(renderer)
+            right = bounds.width - min(getattr(self, 'reserve_right_px', 0), bounds.width/2)
+            if box is None or (box.x0 >= 0 and box.y0 >= 0 and box.x1 <= right and box.y1 <= bounds.height):
+                return
+            zoom *= .9
+
+    def _fit_3d_ticks(self):
+        """Keep every grid line; blank only tick labels that would overlap (within or across axes)."""
+        from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator
+        if self._xyz_ranges is None or not self._canvas_ready():
+            return
+        axes = (self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis)
+        step = getattr(self, '_xyz_step', None)
+
+        def text(value):
+            return format(round(value, 6), 'g').replace('-', '\u2212')
+        for axis in axes:
             low, high = axis.get_view_interval()
-            step = getattr(self, '_xyz_step', None)
             values = ([low + i*step for i in range(XYZ_GRID_CELLS+1)] if step else
                       [value for value in MaxNLocator(nbins=XYZ_TICKS, steps=[1, 2, 5, 10]).tick_values(low, high)
                        if low <= value <= high])
-            if self._xyz_ranges[index][0] == self._xyz_ranges[index][1]:
-                values = [center[index]]
-            labels = axis.get_major_formatter().format_ticks(values)
-            font = axis.get_major_ticks(1)[0].label1.get_fontproperties()
-            selected, previous = [], None
-            for value, label in zip(values, labels):
-                point = list(center)
-                point[index] = value
-                x, y = self.xyz.transData.transform(proj3d.proj_transform(*point, projection)[:2])
-                width, height, _ = renderer.get_text_width_height_descent(label, font, ismath=False)
-                if (previous is None or abs(x-previous[0]) >= max(width, previous[2])+2
-                        or abs(y-previous[1]) >= max(height, previous[3])+2):
-                    selected.append(value)
-                    previous = (x, y, width, height)
-            axis.set_major_locator(FixedLocator(selected or [center[index]]))
+            axis.set_major_locator(FixedLocator(values))
+            axis.set_major_formatter(FuncFormatter(lambda value, _pos: text(value)))
+        self.canvas.draw()  # real label positions after projection
+        renderer = self.canvas.get_renderer()
+        kept = []
+        for axis in axes:
+            low, high = axis.get_view_interval()
+            shown = set()
+            for tick in axis.get_major_ticks():
+                loc = tick.get_loc()
+                if (not low-1e-9 <= loc <= high+1e-9 or not tick.label1.get_visible()
+                        or not tick.label1.get_text()):
+                    continue
+                box = tick.label1.get_window_extent(renderer)
+                if any(box.overlaps(other) for other in kept):
+                    continue
+                kept.append(box)
+                shown.add(round(loc, 6))
+            axis.set_major_formatter(FuncFormatter(
+                lambda value, _pos, shown=shown: text(value) if round(value, 6) in shown else ''))
+
+    def _sync_letters(self):
+        for ring, mark in self._letters:
+            mark.set_data_3d(*ring.get_data_3d())
 
     def _reset_view_on_double_click(self, event):
         if event.dblclick and event.inaxes is self.xyz:
@@ -343,8 +405,8 @@ class PathOverview(QtWidgets.QWidget):
             target = camera_view_xyz(target) if vector(target) else None
             observation = camera_view_xyz(observation) if observation is not None else None
         for axes in (self.xy, self.xyz):
-            axes.set_xlabel('X 오른쪽 [m]' if camera_axes else 'X [m]', fontproperties=self._axis_font)
-            axes.set_ylabel('Y 정면 [m]' if camera_axes else 'Y [m]', fontproperties=self._axis_font)
+            axes.set_xlabel('X [m]', fontproperties=self._axis_font)
+            axes.set_ylabel('Y [m]', fontproperties=self._axis_font)
         self.xy_line.set_data([p[0] for p in points], [p[1] for p in points])
         distances = [0.] if points else []
         for a, b in zip(points, points[1:]):
@@ -374,10 +436,10 @@ class PathOverview(QtWidgets.QWidget):
         observed_xy, observed_xyz = self.observation_markers
         observed_xy.set_data([observation[0]], [observation[1]]) if observation is not None else observed_xy.set_data([], [])
         observed_xyz.set_data_3d(*[[value] for value in observation]) if observation is not None else observed_xyz.set_data_3d([], [], [])
+        self._sync_letters()
         self.legend.setText(self._path_legend +
-            ('　<span style="color:#c6a0f6">■ 카메라 원점 (0, 0, 0)</span>' if show_camera else '') +
-            ('　<span style="color:#68d5df">○ 현재 관측</span>' if observation is not None else '') +
-            ('　· X 오른쪽 / Y 정면 / Z 위' if camera_axes else ''))
+            ('　<span style="color:#c6a0f6"><b>C</b> 카메라</span>' if show_camera else '') +
+            ('　<span style="color:#68d5df">○ 관측</span>' if observation is not None else ''))
         if not points:
             self.summary.setText(state or '경로 입력 대기')
         else:
@@ -407,6 +469,7 @@ class PathOverview(QtWidgets.QWidget):
                     start += step
                 setter(start, start+step*XYZ_GRID_CELLS)
             self.xyz.set_box_aspect((1., 1., 1.), zoom=XYZ_ZOOM)
+            self._fit_xyz_zoom()
             self._fit_3d_ticks()
             z = [point[2] for point in points]
             summary = f'경로 길이 {distances[-1]:.1f} m · 고도 {min(z):.1f}–{max(z):.1f} m'
@@ -421,6 +484,357 @@ class PathOverview(QtWidgets.QWidget):
         self.summary.setToolTip(self.summary.text() + '\n경로 거리는 3D 샘플의 누적 길이입니다. '
             '고도도의 풍선 위치는 경로의 가장 가까운 지점에 투영하며, Z는 입력 좌표계의 높이입니다.')
         self.canvas.draw_idle()
+
+
+
+# ── Satellite map (QGC-style XYZ web-mercator tiles with a local disk cache) ──────────
+def _real(value):
+    """True for a finite int/float (not bool)."""
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+MAP_TILE_URL = os.environ.get(
+    'HUMMINGBIRD_TILE_URL',
+    'https://api.vworld.kr/req/wmts/1.0.0/{key}/Satellite/{z}/{y}/{x}.jpeg')   # VWorld satellite
+MAP_TILE_KEY_ENV = 'VWORLD_API_KEY'          # API key comes from the environment, never from code
+MAP_TILE_ATTRIBUTION = '© VWorld (국토교통부)'
+MAP_CACHE_DIR = Path(os.environ.get('HUMMINGBIRD_TILE_CACHE', Path.home()/'.cache/hummingbird/tiles/vworld_satellite'))
+MAP_MIN_ZOOM, MAP_MAX_ZOOM = 6, 19
+MAP_DEFAULT_ZOOM = 17
+MAP_TRACK_POINTS = 400        # estimated-target history kept on the map
+MAP_TRACK_MIN_STEP_M = .3     # skip estimates closer than this to the previous track point
+TILE_PX = 256
+
+
+def lonlat_to_world_px(lat, lon, zoom):
+    """Web-mercator global pixel coordinates at an integer or fractional zoom."""
+    scale = TILE_PX * 2.**zoom
+    lat = max(-85.05112878, min(85.05112878, lat))
+    x = (lon + 180.)/360.*scale
+    s = math.sin(math.radians(lat))
+    y = (.5 - math.log((1.+s)/(1.-s))/(4.*math.pi))*scale
+    return x, y
+
+
+def world_px_to_lonlat(x, y, zoom):
+    scale = TILE_PX * 2.**zoom
+    lon = x/scale*360. - 180.
+    n = math.pi - 2.*math.pi*y/scale
+    return math.degrees(math.atan(math.sinh(n))), lon
+
+
+def meters_per_pixel(lat, zoom):
+    return 156543.03392804097*math.cos(math.radians(lat))/2.**zoom
+
+
+def tile_url(z, x, y, key=None):
+    key = key if key is not None else os.environ.get(MAP_TILE_KEY_ENV, '')
+    return MAP_TILE_URL.format(z=z, x=x, y=y, key=key) if key or '{key}' not in MAP_TILE_URL else None
+
+
+def map_reference_from_config(path):
+    """Camera rotation-centre latitude/longitude/declination from the mavlink bridge parameters."""
+    try:
+        import yaml
+        data = yaml.safe_load(Path(path).read_text(encoding='utf-8')) or {}
+        params = (data.get('mavlink_bridge_node') or {}).get('ros__parameters') or {}
+        lat, lon = float(params.get('cam_lat_deg')), float(params.get('cam_lon_deg'))
+        declination = float(params.get('declination_deg', 0.) or 0.)
+    except (OSError, ValueError, TypeError, AttributeError, ImportError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90. < lat < 90. and -180. <= lon <= 180.):
+        return None
+    return dict(lat=lat, lon=lon, declination_deg=declination if math.isfinite(declination) else 0.)
+
+
+class SatelliteMap(QtWidgets.QWidget):
+    """Display-only map: GCS camera, HOME, drone (GPS + heading) and the estimated-target track.
+
+    Wheel zooms, left-drag pans, double-click re-centres (drone, else camera). Tiles load in the
+    background and are cached on disk, so an area fetched once (or pre-fetched) works offline.
+    Nothing drawn here feeds flight or path logic.
+    """
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from PyQt5 import QtNetwork
+        self.setMinimumSize(240, 180)
+        self.setMouseTracking(True)
+        self.zoom = MAP_DEFAULT_ZOOM
+        self.center = None            # (lat, lon); None until the first position is known
+        self.follow = True            # keep the drone (or camera) centred until the operator pans
+        self.reference = None         # camera lat/lon/declination for NED estimates
+        self.drone = self.home = None
+        self.track, self.estimate = deque(maxlen=MAP_TRACK_POINTS), None
+        self._tiles, self._pending = {}, set()
+        self._drag = None
+        self._network = QtNetwork.QNetworkAccessManager(self)
+        self._network.finished.connect(self._tile_loaded)
+        self._missing_key = tile_url(0, 0, 0) is None
+
+    # ── data ──
+    def set_reference(self, reference):
+        self.reference = reference
+        if self.center is None and reference:
+            self.center = (reference['lat'], reference['lon'])
+        self.update()
+
+    def set_vehicle(self, drone=None, home=None):
+        """drone: dict(lat, lon, heading_deg or None); home: dict(lat, lon)."""
+        self.drone, self.home = drone, home
+        if self.follow and drone:
+            self.center = (drone['lat'], drone['lon'])
+        elif self.center is None and (drone or home):
+            point = drone or home
+            self.center = (point['lat'], point['lon'])
+        self.update()
+
+    def add_estimate_ned(self, ned, sigma_m=None):
+        """Append one camera-relative NED estimate (needs the surveyed camera reference)."""
+        if self.reference is None or not vector(ned):
+            self.estimate = None
+            self.update()
+            return False
+        from .geo import ned_to_global
+        lat, lon, _ = ned_to_global(*ned, self.reference['lat'], self.reference['lon'], 0.,
+                                    self.reference['declination_deg'])
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            return False
+        point = (lat, lon)
+        if not self.track or self._distance_m(self.track[-1], point) >= MAP_TRACK_MIN_STEP_M:
+            self.track.append(point)
+        self.estimate = dict(lat=lat, lon=lon, sigma_m=sigma_m if _real(sigma_m) else None)
+        self.update()
+        return True
+
+    def clear_track(self):
+        self.track.clear()
+        self.estimate = None
+        self.update()
+
+    @staticmethod
+    def _distance_m(a, b):
+        mean = math.radians((a[0]+b[0])/2.)
+        return math.hypot(math.radians(b[0]-a[0])*6371000., math.radians(b[1]-a[1])*6371000.*math.cos(mean))
+
+    # ── tiles ──
+    def _tile_path(self, z, x, y):
+        return MAP_CACHE_DIR/str(z)/str(x)/f'{y}.jpeg'
+
+    def _tile(self, z, x, y):
+        key = (z, x, y)
+        if key in self._tiles:
+            return self._tiles[key]
+        path = self._tile_path(z, x, y)
+        if path.is_file():
+            image = QtGui.QImage(str(path))
+            if not image.isNull():
+                self._tiles[key] = image
+                return image
+        if key not in self._pending and len(self._pending) < 24:
+            url = tile_url(z, x, y)
+            if url:
+                from PyQt5 import QtNetwork
+                request = QtNetwork.QNetworkRequest(QtCore.QUrl(url))
+                request.setRawHeader(b'User-Agent', b'Hummingbird-GCS/1.0')
+                request.setAttribute(QtNetwork.QNetworkRequest.User, key)
+                self._pending.add(key)
+                self._network.get(request)
+        return None
+
+    def _tile_loaded(self, reply):
+        from PyQt5 import QtNetwork
+        key = reply.request().attribute(QtNetwork.QNetworkRequest.User)
+        data = bytes(reply.readAll())
+        ok = reply.error() == QtNetwork.QNetworkReply.NoError
+        reply.deleteLater()
+        if key is None:
+            return
+        key = tuple(key)
+        self._pending.discard(key)
+        image = QtGui.QImage.fromData(data) if ok and data else QtGui.QImage()
+        if image.isNull():
+            return
+        self._tiles[key] = image
+        path = self._tile_path(*key)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        except OSError:
+            pass
+        if len(self._tiles) > 600:
+            for old in list(self._tiles)[:200]:
+                self._tiles.pop(old, None)
+        self.update()
+
+    # ── interaction ──
+    def wheelEvent(self, event):
+        step = 1 if event.angleDelta().y() > 0 else -1
+        self.zoom = max(MAP_MIN_ZOOM, min(MAP_MAX_ZOOM, self.zoom+step))
+        self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton and self.center is not None:
+            self._drag = (event.pos(), lonlat_to_world_px(*self.center, self.zoom))
+
+    def mouseMoveEvent(self, event):
+        if self._drag is not None:
+            start, (cx, cy) = self._drag
+            delta = event.pos()-start
+            self.center = world_px_to_lonlat(cx-delta.x(), cy-delta.y(), self.zoom)
+            self.follow = False
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+
+    def mouseDoubleClickEvent(self, event):
+        self.follow = True
+        point = self.drone or self.home or (dict(lat=self.reference['lat'], lon=self.reference['lon'])
+                                            if self.reference else None)
+        if point:
+            self.center = (point['lat'], point['lon'])
+        self.update()
+
+    # ── drawing ──
+    def _screen(self, lat, lon, origin):
+        x, y = lonlat_to_world_px(lat, lon, self.zoom)
+        return QtCore.QPointF(x-origin[0], y-origin[1])
+
+    def paintEvent(self, event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        rect = QtCore.QRectF(self.rect())
+        painter.fillRect(rect, QtGui.QColor('#1e2124'))
+        if self.center is None:
+            painter.setPen(QtGui.QColor('#aaaaaa'))
+            painter.drawText(rect, QtCore.Qt.AlignCenter, '위치 수신 대기 · FC GPS 또는 카메라 기준 좌표 필요')
+            return
+        cx, cy = lonlat_to_world_px(*self.center, self.zoom)
+        origin = (cx-rect.width()/2., cy-rect.height()/2.)
+        z = int(self.zoom)
+        first_x, first_y = int(origin[0]//TILE_PX), int(origin[1]//TILE_PX)
+        last_x, last_y = int((origin[0]+rect.width())//TILE_PX), int((origin[1]+rect.height())//TILE_PX)
+        count = 2**z
+        painter.setPen(QtGui.QPen(QtGui.QColor('#2f3236'), 1.))
+        for tx in range(first_x, last_x+1):
+            for ty in range(first_y, last_y+1):
+                target = QtCore.QRectF(tx*TILE_PX-origin[0], ty*TILE_PX-origin[1], TILE_PX, TILE_PX)
+                image = self._tile(z, tx % count, ty) if 0 <= ty < count else None
+                if image is not None:
+                    painter.drawImage(target, image)
+                else:
+                    painter.drawRect(target)
+        # Estimated-target track and current estimate.
+        if len(self.track) >= 2:
+            painter.setPen(QtGui.QPen(QtGui.QColor('#ff8c91'), 2.))
+            painter.drawPolyline(QtGui.QPolygonF([self._screen(lat, lon, origin) for lat, lon in self.track]))
+        if self.estimate:
+            point = self._screen(self.estimate['lat'], self.estimate['lon'], origin)
+            if self.estimate['sigma_m']:
+                radius = self.estimate['sigma_m']/meters_per_pixel(self.estimate['lat'], self.zoom)
+                painter.setPen(QtGui.QPen(QtGui.QColor(255, 140, 145, 200), 1.))
+                painter.setBrush(QtGui.QColor(255, 140, 145, 45))
+                painter.drawEllipse(point, radius, radius)
+            self._draw_letter(painter, point, 'G', '#ff8c91')
+        if self.reference:
+            self._draw_letter(painter, self._screen(self.reference['lat'], self.reference['lon'], origin), 'C', '#c6a0f6')
+        if self.home:
+            self._draw_letter(painter, self._screen(self.home['lat'], self.home['lon'], origin), 'H', '#69b1ff')
+        if self.drone:
+            point = self._screen(self.drone['lat'], self.drone['lon'], origin)
+            heading = self.drone.get('heading_deg')
+            painter.save()
+            painter.translate(point)
+            painter.rotate(heading if _real(heading) else 0.)
+            painter.setPen(QtGui.QPen(QtGui.QColor('#1e2124'), 1.5))
+            painter.setBrush(QtGui.QColor('#f5f5f5' if _real(heading) else '#aaaaaa'))
+            painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(0, -11), QtCore.QPointF(7, 8),
+                                                 QtCore.QPointF(0, 4), QtCore.QPointF(-7, 8)]))
+            painter.restore()
+        self._draw_overlay(painter, rect)
+
+    @staticmethod
+    def _draw_letter(painter, point, letter, color):
+        """Map mark: a letter in a ring (H = HOME, G = goal estimate, C = camera)."""
+        painter.setPen(QtGui.QPen(QtGui.QColor(color), 2.))
+        painter.setBrush(QtGui.QColor(30, 33, 36, 200))
+        painter.drawEllipse(point, 8., 8.)
+        font = QtGui.QFont(UI_FONT); font.setPixelSize(11); font.setBold(True); painter.setFont(font)
+        painter.drawText(QtCore.QRectF(point.x()-8, point.y()-8, 16, 16), QtCore.Qt.AlignCenter, letter)
+
+    def _draw_overlay(self, painter, rect):
+        font = QtGui.QFont(UI_FONT); font.setPixelSize(11); painter.setFont(font)
+        # Scale bar.
+        mpp = meters_per_pixel(self.center[0], self.zoom)
+        target = 120.*mpp
+        magnitude = 10.**math.floor(math.log10(target))
+        length_m = max(m*magnitude for m in (1., 2., 5.) if m*magnitude <= target)
+        length_px = length_m/mpp
+        x0, y0 = 12., rect.height()-14.
+        painter.setPen(QtGui.QPen(QtGui.QColor('#f5f5f5'), 2.))
+        painter.drawLine(QtCore.QPointF(x0, y0), QtCore.QPointF(x0+length_px, y0))
+        painter.drawLine(QtCore.QPointF(x0, y0-4), QtCore.QPointF(x0, y0))
+        painter.drawLine(QtCore.QPointF(x0+length_px, y0-4), QtCore.QPointF(x0+length_px, y0))
+        label = f'{length_m:g} m' if length_m < 1000 else f'{length_m/1000:g} km'
+        painter.drawText(QtCore.QPointF(x0, y0-6), label)
+        # North arrow (bottom-right: the attitude overlay sits top-right).
+        nx, ny = rect.width()-22., rect.height()-30.
+        painter.setBrush(QtGui.QColor('#f5f5f5'))
+        painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(nx, ny-14), QtCore.QPointF(nx+6, ny+2),
+                                             QtCore.QPointF(nx, ny-2), QtCore.QPointF(nx-6, ny+2)]))
+        painter.drawText(QtCore.QRectF(nx-10, ny+4, 20, 14), QtCore.Qt.AlignCenter, 'N')
+        # Status / attribution.
+        painter.setPen(QtGui.QColor('#aaaaaa'))
+        notes = [MAP_TILE_ATTRIBUTION]
+        if self._missing_key:
+            notes.insert(0, f'위성 타일 키 없음 ({MAP_TILE_KEY_ENV}) · 캐시만 표시')
+        if self.reference is None:
+            notes.insert(0, '카메라 기준 좌표 없음 · 추정 경로 미표시')
+        painter.drawText(rect.adjusted(8, 6, -40, -6), QtCore.Qt.AlignTop | QtCore.Qt.AlignLeft, '\n'.join(notes))
+
+
+def prefetch_map_tiles(lat, lon, radius_m, zoom_min, zoom_max, *, key=None, log=print):
+    """Download the tiles around one point into the map cache (QGC 'Offline Maps')."""
+    import urllib.request
+    fetched = skipped = failed = 0
+    for zoom in range(zoom_min, zoom_max+1):
+        mpp = meters_per_pixel(lat, zoom)
+        cx, cy = lonlat_to_world_px(lat, lon, zoom)
+        span = radius_m/mpp
+        for tx in range(int((cx-span)//TILE_PX), int((cx+span)//TILE_PX)+1):
+            for ty in range(int((cy-span)//TILE_PX), int((cy+span)//TILE_PX)+1):
+                path = MAP_CACHE_DIR/str(zoom)/str(tx)/f'{ty}.jpeg'
+                if path.is_file():
+                    skipped += 1
+                    continue
+                url = tile_url(zoom, tx, ty, key)
+                if url is None:
+                    raise SystemExit(f'{MAP_TILE_KEY_ENV} 환경변수에 지도 API 키를 넣어주세요.')
+                try:
+                    request = urllib.request.Request(url, headers={'User-Agent': 'Hummingbird-GCS/1.0'})
+                    with urllib.request.urlopen(request, timeout=20) as response:
+                        data = response.read()
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(data)
+                    fetched += 1
+                except OSError as error:
+                    failed += 1
+                    log(f'z{zoom} {tx}/{ty}: {error}')
+        log(f'zoom {zoom}: 누적 받기 {fetched} · 캐시 {skipped} · 실패 {failed}')
+    return dict(fetched=fetched, skipped=skipped, failed=failed)
+
+
+def prefetch_main(argv=None):
+    parser = argparse.ArgumentParser(description='현장 위성지도 타일을 미리 받아 캐시에 저장 (오프라인 사용)')
+    parser.add_argument('--lat', type=float, required=True)
+    parser.add_argument('--lon', type=float, required=True)
+    parser.add_argument('--radius-m', type=float, default=500.)
+    parser.add_argument('--zoom-min', type=int, default=14)
+    parser.add_argument('--zoom-max', type=int, default=19)
+    args = parser.parse_args(argv)
+    result = prefetch_map_tiles(args.lat, args.lon, args.radius_m, args.zoom_min, args.zoom_max)
+    print(f'완료 · 저장 위치 {MAP_CACHE_DIR} · {result}')
+    return 0 if not result['failed'] else 1
 
 
 class ConnectionCheck(QtCore.QObject):
@@ -943,7 +1357,16 @@ def arguments(argv=None):
                         default=os.environ.get('BALLOON_TELEMETRY_BAUD', '57600'))
     parser.add_argument('--status-transport', choices=('telemetry',), default='telemetry',
                         help='FC 상태: Pi 상시 중계 → RF 수신 (SSH 사용 안 함)')
+    parser.add_argument('--map-config', default=os.environ.get('BALLOON_MAP_CONFIG', str(_default_map_config() or '')),
+                        help='지도에 추정 경로를 그릴 카메라 기준 좌표(mavlink_bridge_node cam_lat_deg/cam_lon_deg)가 있는 YAML')
     return parser.parse_args(argv)
+
+
+def _default_map_config():
+    relative = Path('share/balloon_locator/config/balloon_locator.yaml')
+    candidates = [Path(__file__).resolve().parent.parent/'config/balloon_locator.yaml']
+    candidates.extend(Path(prefix)/relative for prefix in os.environ.get('AMENT_PREFIX_PATH', '').split(os.pathsep) if prefix)
+    return next((path for path in candidates if path.is_file()), None)
 
 
 class StationNode(camera_node(ExperimentNode)):
@@ -1402,6 +1825,15 @@ class StationDashboard(camera_dashboard(Dashboard)):
             QTabBar::tab:hover { color:#f5f5f5; }
             QSplitter::handle { background:#45484d; }
             QToolTip { background:#2f3236; color:#f5f5f5; border:1px solid #45484d; padding:4px 6px; }
+            QToolBar#fieldToolbar { background:#26292d; border:1px solid #45484d; border-radius:2px; padding:4px 6px; spacing:6px; }
+            QToolBar#fieldToolbar::separator { background:#45484d; width:1px; margin:4px 8px; }
+            QWidget#toolbarSpacer { background:transparent; }
+            QLabel[role="toolbarGroup"] { color:#767676; font-size:11px; font-weight:600; padding:0 4px 0 2px; }
+            QFrame#statusStrip { background:#26292d; border:1px solid #45484d; border-radius:2px; }
+            QLabel[role="stripName"] { color:#767676; font-size:11px; font-weight:600; }
+            QLabel[role="stripValue"] { color:#f5f5f5; font-size:13px; }
+            QLabel[role="stripValue"][observationHeld="true"] { color:#8d8d8d; }
+            QTabWidget#pathTabs::pane { border:none; }
         ''')
         # Reuse the existing feed widgets and command buttons. The old dashboard
         # remains hidden so its diagnostics/recording and safety gates stay intact.
@@ -1493,34 +1925,54 @@ class StationDashboard(camera_dashboard(Dashboard)):
         # Leave room for all three plot axes and FC instruments on 768px screens.
         path_layout.setContentsMargins(8, 2, 8, 2)
         path_layout.setSpacing(3)
-        path_title = QtWidgets.QLabel('경로 · 3D')
+        path_title = QtWidgets.QLabel('지도 · 경로')
         path_title.setProperty('role', 'sectionTitle')
         _tracking(path_title, .4)
         path_layout.addWidget(path_title)
         self.field_path = PathOverview()
         self.field_path.canvas.setMinimumHeight(200)
-        path_layout.addWidget(self.field_path, 1)
+        self.field_map = SatelliteMap()
+        self.path_tabs = QtWidgets.QTabWidget()
+        self.path_tabs.setObjectName('pathTabs')
+        self.path_tabs.addTab(self.field_map, '지도')
+        self.path_tabs.addTab(self.field_path, '3D 경로')
+        self.path_tabs.currentChanged.connect(
+            lambda _index: self.field_path._fit_axes() if self.path_tabs.currentWidget() is self.field_path else None)
         from .station_status_ui import LiveStatusMonitor, StationStatusPanel
         self.station_status = StationStatusPanel()
         self.station_status.setMinimumHeight(244)
-        self.field_media_splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        # Live attitude stays visible as a small overlay in the top-right corner, below the tabs
+        # (the 3-D view keeps its axis labels and legend along the bottom).
+        path_view = QtWidgets.QWidget()
+        overlay = QtWidgets.QGridLayout(path_view)
+        overlay.setContentsMargins(0, 0, 0, 0)
+        overlay.addWidget(self.path_tabs, 0, 0)
+        self.station_status.horizon.setFixedSize(*ATTITUDE_OVERLAY_PX)
+        self.field_path.reserve_right_px = ATTITUDE_OVERLAY_PX[0] + 8  # 3-D box stays clear of the overlay
+        overlay.addWidget(self.station_status.horizon, 0, 0, QtCore.Qt.AlignRight | QtCore.Qt.AlignTop)
+        path_layout.addWidget(path_view, 1)
+        # Main view: camera | map, side by side. Everything else opens in the right side panel.
+        self.field_media_splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
         self.field_media_splitter.setChildrenCollapsible(False)
         self.field_media_splitter.setHandleWidth(6)
         self.field_media_splitter.addWidget(gimbal_panel)
         self.field_media_splitter.addWidget(path_panel)
-        self.field_media_splitter.setStretchFactor(0, 32)
-        self.field_media_splitter.setStretchFactor(1, 68)
-        self.field_media_splitter.setSizes([240, 520])
+        self.field_media_splitter.setStretchFactor(0, 45)
+        self.field_media_splitter.setStretchFactor(1, 55)
+        self.field_media_splitter.setSizes([630, 770])
         self.field_splitter.addWidget(self.field_media_splitter)
-        status_column = QtWidgets.QWidget()
-        status_layout = QtWidgets.QVBoxLayout(status_column)
+        self.side_panel = QtWidgets.QWidget()
+        self.side_panel.setObjectName('sidePanel')
+        status_layout = QtWidgets.QVBoxLayout(self.side_panel)
         status_layout.setContentsMargins(0, 0, 0, 0)
         status_layout.setSpacing(6)
         status_layout.addWidget(self.station_status, 1)
-        self.field_splitter.addWidget(status_column)
-        self.field_splitter.setStretchFactor(0, 40)
-        self.field_splitter.setStretchFactor(1, 60)
-        self.field_splitter.setSizes([560, 840])
+        self.field_splitter.addWidget(self.side_panel)
+        self.field_splitter.setStretchFactor(0, 65)
+        self.field_splitter.setStretchFactor(1, 35)
+        self.field_splitter.setSizes([900, 480])
+        self.side_panel.hide()
+        self.station_status.hide()
         layout.addWidget(self.field_splitter, 1)
         self._display_frame_times = deque(maxlen=90)
         self._display_frame_message = None
@@ -1617,11 +2069,25 @@ class StationDashboard(camera_dashboard(Dashboard)):
         status_layout.addWidget(self.field_details)
         self.field_details.hide()
 
-        actions = QtWidgets.QHBoxLayout()
-        actions.setSpacing(8)
+        # All operator actions live in one toolbar under the header, grouped by what they act on.
+        self.field_toolbar = QtWidgets.QToolBar('관제 도구')
+        self.field_toolbar.setObjectName('fieldToolbar')
+        self.field_toolbar.setMovable(False)
+        self.field_toolbar.setFloatable(False)
+
+        def toolbar_group(title, first=False):
+            if not first:
+                self.field_toolbar.addSeparator()
+            label = QtWidgets.QLabel(title)
+            label.setProperty('role', 'toolbarGroup')
+            _tracking(label, 1.)
+            self.field_toolbar.addWidget(label)
+
         self.check_button = QtWidgets.QPushButton('연결 점검')
         self.check_button.clicked.connect(self.start_connection_check)
-        actions.addWidget(self.check_button)
+        toolbar_group('LINK', first=True)
+        self.field_toolbar.addWidget(self.check_button)
+        groups = {'static_start_acquisition': 'GIMBAL', 'static_preview': 'FLIGHT'}
         for action, label in (('static_start_acquisition', '순찰'), ('static_abort', '정지'),
                               ('static_lock', '좌표 락 · 5.5×'), ('static_unlock', '락 해제'),
                               ('static_preview', '경로 준비'), ('static_launch', '드론 출발')):
@@ -1630,19 +2096,59 @@ class StationDashboard(camera_dashboard(Dashboard)):
                 button.setText(label)
             if action == 'static_launch':
                 button.setToolTip('실행 설정과 교정된 경로·FC 검증이 필요합니다.')
-            actions.addWidget(button)
+            if action in groups:
+                toolbar_group(groups[action])
+            self.field_toolbar.addWidget(button)
             button.show()
+        self.field_toolbar.addWidget(self.station_status.rtl_button)
+        toolbar_group('FC')
+        self.level_button = QtWidgets.QPushButton('수평 교정')
+        self.level_button.setObjectName('levelCalibrationButton')
+        self.level_button.setAccessibleName('FC 가속도계 수평 교정 요청')
+        self.level_button.clicked.connect(lambda: self.request_level())
+        self.field_toolbar.addWidget(self.level_button)
+        self.level_status = QtWidgets.QLabel('')
+        self.level_status.setProperty('role', 'muted')
+        self.level_status.setTextFormat(QtCore.Qt.PlainText)
+        self.field_toolbar.addWidget(self.level_status)
         self.flight_connection = QtWidgets.QLabel('출발 불가 · 실행 설정 없음')
         self.flight_connection.setProperty('role', 'muted')
         self.flight_connection.setTextFormat(QtCore.Qt.PlainText)
         self.flight_connection.setWordWrap(True)
         self.flight_connection.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
-        actions.addStretch()
+        spacer = QtWidgets.QWidget()
+        spacer.setObjectName('toolbarSpacer')
+        spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
+        self.field_toolbar.addWidget(spacer)
+        self.fc_button = QtWidgets.QPushButton('기체 상태')
+        self.fc_button.setCheckable(True)
+        self.fc_button.setToolTip('FC 상세 상태 · 기체 부품 · HOME 거리/고도 패널 열기')
+        self.fc_button.toggled.connect(lambda checked: self._toggle_side_panel('fc', checked))
+        self.field_toolbar.addWidget(self.fc_button)
         self.details_button = QtWidgets.QPushButton('상세')
         self.details_button.setCheckable(True)
-        self.details_button.toggled.connect(self.field_details.setVisible)
-        actions.addWidget(self.details_button)
-        layout.addLayout(actions)
+        self.details_button.setToolTip('연결 점검 · 경로 조건 · 통신 시험 · 진단 · 기록 패널 열기')
+        self.details_button.toggled.connect(lambda checked: self._toggle_side_panel('details', checked))
+        self.field_toolbar.addWidget(self.details_button)
+        layout.insertWidget(1, self.field_toolbar)
+        # Thin always-visible status strip under the toolbar.
+        self.status_strip = QtWidgets.QFrame()
+        self.status_strip.setObjectName('statusStrip')
+        strip = QtWidgets.QHBoxLayout(self.status_strip)
+        strip.setContentsMargins(10, 4, 10, 4)
+        strip.setSpacing(18)
+        self.strip_values = {}
+        for key, label in STATUS_STRIP:
+            name = QtWidgets.QLabel(label)
+            name.setProperty('role', 'stripName')
+            value = QtWidgets.QLabel('—')
+            value.setProperty('role', 'stripValue')
+            value.setTextFormat(QtCore.Qt.PlainText)
+            strip.addWidget(name)
+            strip.addWidget(value)
+            self.strip_values[key] = value
+        strip.addStretch()
+        layout.insertWidget(2, self.status_strip)
         footer = QtWidgets.QHBoxLayout()
         self.operation_status = QtWidgets.QLabel('짐벌 대기')
         self.operation_status.setProperty('role', 'muted')
@@ -1694,6 +2200,12 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self.rtl.changed.connect(self._refresh_rtl)
         self.rtl.changed.connect(self._record_station_status)
         self.rtl.stopped.connect(self._preflight_stopped)
+        from .station_rtl_ui import LevelCheck
+        self.level = LevelCheck(self)
+        self._level_waiting = False
+        self.level.changed.connect(self._refresh_level)
+        self.level.changed.connect(self._record_station_status)
+        self.level.stopped.connect(self._preflight_stopped)
         self.station_status.rtl_requested.connect(self.request_rtl)
         self._launch_recording_timer = QtCore.QTimer(self)
         self._launch_recording_timer.setInterval(25)
@@ -1731,6 +2243,68 @@ class StationDashboard(camera_dashboard(Dashboard)):
             detail = self._rtl_wait_error or (self.rtl.detail if self.rtl.completed_at is not None
                                               else 'RF · FC 확인 후 RTL 요청')
         self.station_status.set_rtl_state(enabled, detail)
+        self._refresh_level()
+
+    def _fc_armed(self):
+        packet = self.monitor.packet if isinstance(self.monitor.packet, dict) else {}
+        return packet.get('armed') is True
+
+    def _refresh_level(self):
+        if not hasattr(self, 'level'):
+            return
+        execution = getattr(self, 'execution', None)
+        others = [check for check in self._radio_checks() if check is not self.level]
+        if self._level_waiting and not self.monitor.pending and not self.level.running:
+            self._level_waiting = False  # hand-off finished (request sent) or was cancelled
+        if self._close_pending:
+            enabled, detail = False, '관제 종료 중'
+        elif self.level.running:
+            enabled, detail = False, self.level.detail
+        elif self._level_waiting and self.monitor.pending:
+            enabled, detail = False, 'FC 조회 종료 후 수평 교정 요청 대기'
+        elif execution and (execution.running or execution.rtl_requested):
+            enabled, detail = False, '비행 실행 중 · 수평 교정 불가'
+        elif any(check.running for check in others) or self.monitor.pending:
+            enabled, detail = False, '다른 RF 작업 종료 대기'
+        elif self._rtl_settings is None:
+            enabled, detail = False, 'RF 연결 설정 없음'
+        elif self._fc_armed():
+            enabled, detail = False, 'FC ARMED · DISARM 후 가능'
+        else:
+            enabled = True
+            detail = self.level.detail if self.level.completed_at is not None else 'FC DISARMED 확인 후 수평 교정'
+        self.level_button.setEnabled(enabled)
+        self.level_button.setToolTip('FC 가속도계 수평(레벨) 교정. 기체를 기준 자세(호버 자세)로 세워 고정하고, '
+                                     'DISARM 상태에서만 실행됩니다.\n'+detail)
+        shown = detail if (self.level.running or self.level.completed_at is not None or self._level_waiting) else ''
+        if self.level_status.text() != shown:
+            self.level_status.setText(shown)
+
+    def request_level(self, confirmed=False):
+        """Explicit click only: confirm, wait for the RF status reader to yield, then send once."""
+        if self._close_pending or self._rtl_settings is None or self.level.running:
+            return False
+        execution = self.execution
+        if (execution and (execution.running or execution.rtl_requested)
+                or any(check.running for check in self._radio_checks()) or self._fc_armed()):
+            return False
+        if not confirmed:
+            answer = QtWidgets.QMessageBox.question(
+                self, '수평 교정',
+                '기체를 기준 자세(호버 자세)로 세워 고정하고 DISARM 상태인지 확인하세요.\n'
+                '교정 중에는 기체를 움직이지 마세요. FC의 수평 오프셋이 새로 저장됩니다.\n\n수평 교정을 시작할까요?',
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+            if answer != QtWidgets.QMessageBox.Yes:
+                return False
+        if self.monitor.running:
+            queued = self.monitor.wait_for_idle(lambda: self.request_level(confirmed=True))
+            self._level_waiting = bool(queued)
+            self._refresh_level()
+            return queued
+        self._level_waiting = False
+        result = self.level.start(**self._rtl_settings)
+        self._refresh_level()
+        return result
 
     def request_rtl(self):
         if self._close_pending:
@@ -1762,6 +2336,65 @@ class StationDashboard(camera_dashboard(Dashboard)):
         self._refresh_rtl()
         return result
 
+    def _toggle_side_panel(self, page, checked):
+        """One side panel at a time: FC status or the details tabs; closed when neither is chosen."""
+        other = self.details_button if page == 'fc' else self.fc_button
+        if checked and other.isChecked():
+            other.blockSignals(True)
+            other.setChecked(False)
+            other.blockSignals(False)
+        fc, details = self.fc_button.isChecked(), self.details_button.isChecked()
+        self.station_status.setVisible(fc)
+        self.field_details.setVisible(details)
+        self.side_panel.setVisible(fc or details)
+
+    def _refresh_status_strip(self):
+        for key, label in self.strip_values.items():
+            source = self.station_status.values.get(key)
+            text = source.text() if source is not None else '—'
+            if label.text() != text:
+                label.setText(text)
+            held = bool(source is not None and source.property('observationHeld'))
+            if label.property('observationHeld') != held:
+                label.setProperty('observationHeld', held)
+                label.style().unpolish(label)
+                label.style().polish(label)
+
+    def configure_map(self, reference):
+        """Surveyed camera position for placing camera-relative estimates on the map."""
+        if hasattr(self, 'field_map'):
+            self.field_map.set_reference(reference)
+
+    def _refresh_map(self):
+        if not hasattr(self, 'field_map'):
+            return
+        packet = self.monitor.packet if isinstance(self.monitor.packet, dict) else {}
+        received = self.monitor.received_at
+        fresh = _real(received) and 0. <= time.monotonic()-received <= 5.
+        drone = home = None
+        if fresh:
+            position = packet.get('global_position') if isinstance(packet.get('global_position'), dict) else {}
+            attitude = packet.get('attitude') if isinstance(packet.get('attitude'), dict) else {}
+            if (position.get('valid') is True and _real(position.get('latitude_deg'))
+                    and _real(position.get('longitude_deg'))):
+                heading = attitude.get('yaw_deg') if _real(attitude.get('yaw_deg')) else None
+                drone = dict(lat=position['latitude_deg'], lon=position['longitude_deg'], heading_deg=heading)
+            reference = packet.get('home') if isinstance(packet.get('home'), dict) else {}
+            if _real(reference.get('latitude_deg')) and _real(reference.get('longitude_deg')):
+                home = dict(lat=reference['latitude_deg'], lon=reference['longitude_deg'])
+        self.field_map.set_vehicle(drone, home)
+        try:
+            observation, _ = self.node.coordinate_status()
+        except (AttributeError, TypeError, ValueError):
+            return
+        if (isinstance(observation, dict) and observation.get('valid') is True
+                and observation.get('frame_id', 'local_ned') == 'local_ned' and vector(observation.get('ned'))
+                and observation.get('station_offset_ned', [0., 0., 0.]) == [0., 0., 0.]):
+            key = (observation.get('measurement_stamp'), tuple(observation['ned']))
+            if key != getattr(self, '_map_estimate_key', None):
+                self._map_estimate_key = key
+                self.field_map.add_estimate_ned(observation['ned'], observation.get('sigma_m'))
+
     def _refresh_station_status(self):
         now = time.monotonic()
         if now-self._station_status_at < .2:
@@ -1780,12 +2413,15 @@ class StationDashboard(camera_dashboard(Dashboard)):
             execution.received_at if execution else self.monitor.received_at,
             radio=self.preflight.results.get('telemetry'), execution=execution is not None and not shared_fc,
             detail=execution.detail if execution else self.monitor.detail)
+        self._refresh_status_strip()
+        self._refresh_map()
         self._refresh_rtl()
 
     def _radio_checks(self):
         return ((self.preflight, self.rehearsal, self.prepare)
                 + ((self.execution,) if self.execution else ())
-                + ((self.rtl,) if hasattr(self, 'rtl') else ()))
+                + ((self.rtl,) if hasattr(self, 'rtl') else ())
+                + ((self.level,) if hasattr(self, 'level') else ()))
 
     def apply_diameter(self):
         if ((self.execution and self.execution.running) or self.prepare.running
@@ -2768,12 +3404,14 @@ def main(argv=None):
                               execution_command=execution_command, monitor_command=monitor_command)
     if hasattr(window, 'rtl'):
         window.configure_rtl(args.pi_host, args.execution_config, args.telemetry_device, args.telemetry_baud)
+    window.configure_map(map_reference_from_config(args.map_config) if args.map_config else None)
     if hasattr(window, 'preflight'):
         app.aboutToQuit.connect(window.preflight.stop)
         app.aboutToQuit.connect(window.rehearsal.stop)
         app.aboutToQuit.connect(window.prepare.stop)
         app.aboutToQuit.connect(window.monitor.close)
         app.aboutToQuit.connect(window.rtl.stop)
+        app.aboutToQuit.connect(window.level.stop)
         if window.execution:
             app.aboutToQuit.connect(window.execution.stop)
     previous = {sig: signal.signal(sig, lambda *_: window.close()) for sig in (signal.SIGINT, signal.SIGTERM)}
@@ -2793,6 +3431,7 @@ def main(argv=None):
             window.prepare.shutdown_after_event_loop()
             window.monitor.shutdown_after_event_loop()
             window.rtl.shutdown_after_event_loop()
+            window.level.shutdown_after_event_loop()
             if window.execution:
                 window.execution.shutdown_after_event_loop()
         window.close()

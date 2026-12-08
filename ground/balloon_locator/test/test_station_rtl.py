@@ -225,3 +225,63 @@ def test_idle_rf_needs_nonce_echo_and_fc_then_only_sends_rtl(monkeypatch, capsys
     assert events[-1]['mode_observed'] is nonce_ok
     assert events[-1]['transport'] == 'telemetry'
     assert events[-1]['landing_verified'] is False
+
+
+def statustext(text, *, source=(1, 1)):
+    return wire(M.MAVLink_statustext_message(M.MAV_SEVERITY_INFO, text.encode()), source)
+
+
+def test_level_calibration_only_when_disarmed_and_sends_one_board_level_command():
+    from balloon_locator.station_rtl import NativeLevelCalibration
+    link, output = connection()
+    level = NativeLevelCalibration(link)
+    assert not level.request(10.)  # no heartbeat yet
+    level.receive(heartbeat(armed=True), 10.)
+    assert not level.request(10.1)  # armed: refused, nothing sent
+    assert not outgoing(output)
+    level.receive(heartbeat(source=(2, 1)), 10.2)  # other vehicle ignored
+    assert not level.request(10.3)
+    level.receive(heartbeat(), 10.4)
+    assert level.request(10.5) and level.request(10.6)  # second call never re-sends
+    packets = outgoing(output)
+    assert len(packets) == 1 and packets[0].command == M.MAV_CMD_PREFLIGHT_CALIBRATION
+    assert (packets[0].param1, packets[0].param2, packets[0].param3, packets[0].param4,
+            packets[0].param5, packets[0].param6) == (0., 0., 0., 0., 2., 0.)
+
+
+@pytest.mark.parametrize(('events', 'state'), [
+    ([('ack', M.MAV_RESULT_ACCEPTED), ('text', '[cal] progress <40>'), ('text', '[cal] level calibration: done')], 'confirmed'),
+    ([('ack', M.MAV_RESULT_ACCEPTED), ('text', '[cal] calibration failed: motion')], 'failed'),
+    ([('ack', M.MAV_RESULT_DENIED)], 'rejected'),
+    ([('ack', M.MAV_RESULT_ACCEPTED), ('armed', None)], 'armed'),
+])
+def test_level_calibration_result_comes_from_fc_ack_and_statustext(events, state):
+    from balloon_locator.station_rtl import NativeLevelCalibration
+    link, output = connection()
+    level = NativeLevelCalibration(link)
+    level.receive(heartbeat(), 10.)
+    assert level.request(10.1)
+    now = 10.2
+    for kind, value in events:
+        now += .1
+        message = (ack(M.MAV_CMD_PREFLIGHT_CALIBRATION, value) if kind == 'ack' else
+                   statustext(value) if kind == 'text' else heartbeat(armed=True))
+        level.receive(message, now)
+    result = level.status(now)
+    assert result['state'] == state and result['terminal']
+    assert result['confirmed'] == (state == 'confirmed')
+    if state == 'confirmed':
+        assert result['progress'] == 100
+    assert len(outgoing(output)) == 1  # never retried
+
+
+def test_level_calibration_times_out_without_result():
+    from balloon_locator.station_rtl import LEVEL_TIMEOUT_SEC, NativeLevelCalibration
+    link, _ = connection()
+    level = NativeLevelCalibration(link)
+    level.receive(heartbeat(), 10.)
+    level.request(10.1)
+    level.receive(ack(M.MAV_CMD_PREFLIGHT_CALIBRATION), 10.2)
+    assert not level.status(10.1+LEVEL_TIMEOUT_SEC-.1)['terminal']
+    result = level.status(10.2+LEVEL_TIMEOUT_SEC)
+    assert result['state'] == 'timeout' and result['reason'] == 'result_unconfirmed'

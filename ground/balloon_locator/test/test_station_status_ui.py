@@ -389,16 +389,26 @@ def station(app):
 def test_status_layout_keeps_camera_three_axes_and_buttons_in_window(station,app,size,details):
     node,w=station
     assert w.monitor.command is None and not w.monitor.running
-    w.resize(*size);w.details_button.setChecked(details);app.processEvents()
+    assert not w.side_panel.isVisible() and not w.station_status.isVisible()  # clean default: panels closed
+    assert w.path_tabs.currentWidget() is w.field_map and w.station_status.horizon.isVisible()
+    w.resize(*size)
+    # Side panel shows one page: details tabs, or the FC status page.
+    (w.details_button if details else w.fc_button).setChecked(True)
+    w.path_tabs.setCurrentWidget(w.field_path);app.processEvents()
     assert (w.width(),w.height())==size
-    assert w.station_status.isVisible() and w.field_path.isVisible() and w.camera_label.isVisible()
+    assert w.side_panel.isVisible() and w.field_path.isVisible() and w.camera_label.isVisible()
+    assert w.station_status.isVisible()!=details and w.field_details.isVisible()==details
     assert w.field_media_splitter.count()==2
     assert w.field_splitter.widget(0).isAncestorOf(w.camera_label)
     assert w.field_splitter.widget(0).isAncestorOf(w.field_path)
     assert w.field_splitter.widget(1).isAncestorOf(w.station_status)
     assert w.field_splitter.widget(1).isAncestorOf(w.field_details)
-    assert w.field_splitter.sizes()[1]>w.field_splitter.sizes()[0]
-    assert w.camera_label.mapTo(w,QtCore.QPoint(0,w.camera_label.height())).y()<w.field_path.mapTo(w,QtCore.QPoint()).y()
+    assert w.field_splitter.sizes()[0]>w.field_splitter.sizes()[1]  # main view wider than side panel
+    assert w.camera_label.mapTo(w,QtCore.QPoint(w.camera_label.width(),0)).x()<w.field_path.mapTo(w,QtCore.QPoint()).x()
+    assert w.station_status.horizon.visibleRegion().boundingRect()==w.station_status.horizon.rect()
+    if details:
+        w.details_button.setChecked(False);w.fc_button.setChecked(True);app.processEvents()
+        assert w.station_status.isVisible() and not w.field_details.isVisible()
     assert w.station_status.home_metrics.y()>w.station_status.scroll.y()
     assert w.station_status.home_metrics.visibleRegion().boundingRect()==w.station_status.home_metrics.rect()
     assert len(w.field_path.canvas.figure.axes)==3
@@ -417,12 +427,13 @@ def test_status_layout_keeps_camera_three_axes_and_buttons_in_window(station,app
         names=[label for label in w.station_status.findChildren(QtWidgets.QLabel) if label.property('statusName')]
         assert len(names)==len(w.station_status.values)
         assert all(label.font().pixelSize()>=round(w.station_status.values['mode'].font().pixelSize()*.8) for label in names)
-        assert w.station_status._display_font_size>=20
+        assert w.station_status._display_font_size>=18  # side panel is ~35% of the window
     assert w.station_status.values['home_distance'].fontMetrics().height()>w.station_status.values['mode'].fontMetrics().height()
     w.field_path.set_path({'samples':[{'position':[3,0,-1]},{'position':[8,12,5]}]},[8,12,5])
     w.field_path.canvas.draw();renderer=w.field_path.canvas.get_renderer()
     bounds=w.field_path.canvas.figure.bbox
     for axes in w.field_path.canvas.figure.axes:
+        if not axes.get_visible():continue  # hidden 2D views (kept for data) draw nothing
         box=axes.get_tightbbox(renderer)
         assert box.x0>=-1 and box.y0>=-1 and box.x1<=bounds.width+1 and box.y1<=bounds.height+1
 

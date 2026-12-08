@@ -32,6 +32,7 @@ setup(
             'stl_experiment_ui = balloon_locator.stl_runtime:main_ui',
             'hardware_check = balloon_locator.hardware_check:main',
             'hardware_ui = balloon_locator.hardware_ui:main',
+            'prefetch_map_tiles = balloon_locator.hardware_ui:prefetch_main',
             'gazebo_bridge = balloon_locator.gazebo_bridge:main',
             'siyi_gimbal_node = balloon_locator.siyi_gimbal_node:main',
             'siyi_camera_node = balloon_locator.siyi_camera_node:main',
