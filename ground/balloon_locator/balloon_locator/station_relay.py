@@ -450,18 +450,43 @@ def main(argv=None):
     parser.add_argument('--system-id', type=int, default=1)
     parser.add_argument('--component-id', type=int, default=1)
     parser.add_argument('--execution-config', help='Opt-in measured reference/limits; absent means receipt-only')
+    parser.add_argument('--retry-sec', type=float, default=0.,
+                        help='Keep retrying every N s while the FC or RF port is missing, busy or lost (0: exit)')
     args = parser.parse_args(argv)
     if (not 1200 <= args.fc_baud <= 4000000 or not 1200 <= args.radio_baud <= 4000000
             or not 1 <= args.system_id <= 255 or not 1 <= args.component_id <= 255):
         parser.error('invalid_baud_or_FC_identity')
+    if not 0. <= args.retry_sec <= 3600.:
+        parser.error('invalid_retry_sec')
     try:
         config = load_config(args.execution_config) if args.execution_config else None
-        return serve(dict(device=args.fc_device, baud=args.fc_baud,
-            system_id=args.system_id, component_id=args.component_id,
-            radio_device=args.radio_device, radio_baud=args.radio_baud), execution_config=config)
-    except (ValueError, OSError, ImportError) as error:
+    except (ValueError, OSError) as error:
         prepare.emit(dict(event='relay', state='failed', detail=str(error)[:256], flight_ready=False))
         return 2
+    settings = dict(device=args.fc_device, baud=args.fc_baud, system_id=args.system_id,
+                    component_id=args.component_id, radio_device=args.radio_device, radio_baud=args.radio_baud)
+    while True:
+        try:
+            result = serve(dict(settings), execution_config=config)
+            detail = 'radio_link_lost'
+        except (ValueError, OSError, ImportError) as error:
+            result, detail = 2, str(error)[:256]
+            # Wrong arguments or configuration never fix themselves; missing/busy/lost ports may.
+            if isinstance(error, ImportError) or (isinstance(error, ValueError) and _permanent(detail)):
+                prepare.emit(dict(event='relay', state='failed', detail=detail, flight_ready=False))
+                return 2
+        if result != 2 or not args.retry_sec:
+            if result == 2:
+                prepare.emit(dict(event='relay', state='failed', detail=detail, flight_ready=False))
+            return result
+        prepare.emit(dict(event='relay', state='retrying', detail=detail, retry_sec=args.retry_sec,
+                          flight_ready=False))
+        time.sleep(args.retry_sec)
+
+
+def _permanent(detail):
+    return (detail in ('absolute_device_path_required', 'separate_FC_and_radio_ports_required')
+            or detail.startswith('relay_execution') or detail.startswith('invalid_'))
 
 
 if __name__ == '__main__':
