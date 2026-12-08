@@ -88,6 +88,19 @@ bash ground/tools/run_field_station.sh
 bash drone/run_telemetry_relay.sh --fc-device /dev/ttyACM0 --radio-device /dev/ttyUSB0
 ```
 
+Pi 전원이 켜지면 바로 FC·RF 중계가 시작되게 하려면 같은 인자로 한 번만 설치합니다(시스템 서비스,
+로그인 불필요). FC/RF가 아직 인식되지 않았거나 연결이 끊기면 3초마다 다시 시작합니다.
+
+```bash
+sudo bash drone/run_telemetry_relay.sh --install-service --fc-device /dev/serial/by-id/<FC> --radio-device /dev/serial/by-id/<RF>
+systemctl status balloon-relay        # 상태
+journalctl -u balloon-relay -f        # 로그
+sudo bash drone/run_telemetry_relay.sh --uninstall-service   # 해제
+```
+
+예전에 설치한 사용자 서비스(`systemctl --user ... balloon-relay.service`)가 있으면 포트가 겹치므로
+먼저 `systemctl --user disable --now balloon-relay.service`로 끕니다.
+
 FC 기본115200baud, RF 기본57600baud이며 `--fc-baud`, `--radio-baud`로 변경합니다.
 FC와 RF는 서로 다른 tty여야 하고 다른 프로그램이 같은 포트를 점유하면 안 됩니다.
 포트 번호가 첫 번째/두 번째라고 역할이 자동 지정되지 않습니다.
