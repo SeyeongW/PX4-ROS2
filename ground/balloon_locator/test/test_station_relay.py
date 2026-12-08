@@ -581,3 +581,46 @@ def test_cli_two_real_PTY_ports_ping_HOME_RTL_ACK_and_exclusive_lock():
             process.communicate()
         for fd in (fc_master, fc_slave, rf_master, rf_slave):
             os.close(fd)
+
+
+def test_relay_retries_missing_or_lost_ports_until_they_work(monkeypatch, capsys):
+    from balloon_locator import station_relay
+    outcomes = [OSError('could not open port /dev/ttyACM0'), ValueError('PX4_USB_not_found'), 2, 0]
+    calls, sleeps = [], []
+
+    def serve(settings, execution_config=None):
+        calls.append(settings)
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+    monkeypatch.setattr(station_relay, 'serve', serve)
+    monkeypatch.setattr(station_relay.time, 'sleep', sleeps.append)
+    assert station_relay.main(['--fc-device', '/dev/ttyACM0', '--radio-device', '/dev/ttyUSB0',
+                               '--retry-sec', '3']) == 0
+    assert len(calls) == 4 and sleeps == [3., 3., 3.]
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith('{')]
+    assert [event['state'] for event in events] == ['retrying']*3
+    assert events[2]['detail'] == 'radio_link_lost' and not any(event['flight_ready'] for event in events)
+
+
+@pytest.mark.parametrize('error', ['separate_FC_and_radio_ports_required', 'invalid_execution_config_schema',
+                                   'relay_execution_ports_or_identity_mismatch'])
+def test_relay_retry_stops_on_errors_that_cannot_fix_themselves(monkeypatch, error):
+    from balloon_locator import station_relay
+    calls = []
+
+    def serve(settings, execution_config=None):
+        calls.append(1)
+        raise ValueError(error)
+    monkeypatch.setattr(station_relay, 'serve', serve)
+    monkeypatch.setattr(station_relay.time, 'sleep', lambda _s: pytest.fail('must not retry'))
+    assert station_relay.main(['--radio-device', '/dev/ttyUSB0', '--retry-sec', '3']) == 2
+    assert calls == [1]
+
+
+def test_relay_without_retry_exits_on_first_port_failure(monkeypatch):
+    from balloon_locator import station_relay
+    monkeypatch.setattr(station_relay, 'serve', lambda settings, execution_config=None: 2)
+    monkeypatch.setattr(station_relay.time, 'sleep', lambda _s: pytest.fail('must not retry'))
+    assert station_relay.main(['--radio-device', '/dev/ttyUSB0']) == 2
