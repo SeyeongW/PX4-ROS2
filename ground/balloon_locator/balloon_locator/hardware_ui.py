@@ -198,7 +198,8 @@ class PathOverview(QtWidgets.QWidget):
         from matplotlib import font_manager
         installed = {entry.name for entry in font_manager.fontManager.ttflist}
         korean_font = FontProperties(family=[name for name in PLOT_FONTS if name in installed] or 'sans-serif', size=9)
-        self._axis_font = korean_font
+        self._axis_font = korean_font.copy()
+        self._axis_font.set_size(6.5)
         self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 6), facecolor='#26292d'))
         self.canvas.setMinimumSize(360, 300)
         self.canvas.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
@@ -216,7 +217,7 @@ class PathOverview(QtWidgets.QWidget):
         self.altitude.set_ylabel('Z [m]')
         self.altitude.set_title('이동거리–고도', fontproperties=korean_font, loc='left', pad=4, color='#aaaaaa')
         self.xyz.set(xlabel='X [m]', ylabel='Y [m]', zlabel='Z [m]')
-        self.xyz.set_title('입체 경로 · XYZ', fontproperties=korean_font, loc='left', pad=2, color='#aaaaaa')
+        self.xyz.set_title('입체 경로 · XYZ', loc='left', visible=False)  # the tab names the view
         self.xyz.set_proj_type('ortho')
         self.xyz.view_init(elev=XYZ_VIEW[0], azim=XYZ_VIEW[1])
         # Left-drag rotates the view; pan/zoom stay off so the grid cube keeps its size.
@@ -235,13 +236,16 @@ class PathOverview(QtWidgets.QWidget):
                 axis.set_major_locator(MaxNLocator(nbins=4))
                 axis.get_offset_text().set_color('#aaaaaa')
         self.xyz.zaxis.label.set_color('#aaaaaa')
-        self.xyz.zaxis.label.set_fontsize(8)
-        self.xyz.tick_params(labelsize=8)
+        for axis in (self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis):
+            axis.label.set_fontsize(6.5)
+            axis._axinfo['grid'].update(color='#3a3d42', linewidth=.5)
+            axis._axinfo['axisline']['color'] = '#5a5e64'
+        self.xyz.tick_params(labelsize=6, colors='#8a8f96', pad=0, length=0)
         for axis in (self.xyz.xaxis, self.xyz.yaxis, self.xyz.zaxis):
             axis.set_major_locator(MaxNLocator(nbins=XYZ_TICKS, steps=[1, 2, 5, 10]))
-            axis.pane.set_facecolor('#26292d')
-            axis.pane.set_edgecolor('#45484d')
-        self.xyz.yaxis.set_tick_params(pad=8)  # Separate X/Y values on nearly vertical paths.
+            axis.pane.set_facecolor('#222529')
+            axis.pane.set_edgecolor('#3a3d42')
+            axis.labelpad = -2
         self.xy_line, = self.xy.plot([], [], color='#f5f5f5', linewidth=1.6)
         self.altitude_line, = self.altitude.plot([], [], color='#f5f5f5', linewidth=1.6)
         self.xyz_line, = self.xyz.plot([], [], [], color='#f5f5f5', linewidth=1.6)
@@ -270,14 +274,17 @@ class PathOverview(QtWidgets.QWidget):
         self.summary.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         self._path_legend = ('<span style="color:#69b1ff">● 드론 출발점</span>　'
             '<span style="color:#ff8c91">× 경로 목표</span>　'
-            '<span style="color:#72d6aa">◇ 경로 끝</span>　· 드래그 회전 · 더블클릭 초기화')
+            '<span style="color:#72d6aa">◇ 경로 끝</span>')
         self.legend = QtWidgets.QLabel(self._path_legend)
         self.legend.setWordWrap(True)
+        self.legend.setToolTip('드래그: 회전 · 더블클릭: 시점 초기화 · 카메라 축: X 오른쪽 / Y 정면 / Z 위')
         self.legend.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)
         layout.addWidget(self.canvas, 1)
+        for label in (self.legend, self.summary):
+            label.setStyleSheet('font-size:11px; color:#aaaaaa;')
         layout.addWidget(self.legend)
         layout.addWidget(self.summary)
         self.planned, self.actual, self.target = [], [], None
@@ -289,10 +296,12 @@ class PathOverview(QtWidgets.QWidget):
         # Let the 3-D box use matplotlib's large built-in padding: overscan left/right/bottom,
         # keep the title row at the top.
         left, bottom, right = XYZ_OVERSCAN
-        if height-30 > self.canvas.width()*(1+right-left):
+        width = max(self.canvas.width(), 1)
+        reserve = min(getattr(self, 'reserve_right_px', 0), width/2)/width  # e.g. an overlay in the corner
+        if height-6 > width*(1+right-left-reserve):
             # Narrow canvas: the centred square 3-D box is width-bound, so overscan would push it off-canvas.
             left = bottom = right = 0.
-        self.xyz.set_position([-left, -bottom, 1+left+right, 1+bottom-30/height])
+        self.xyz.set_position([-left, -bottom, 1+left+right-reserve, 1+bottom-6/height])
         self._fit_xyz_zoom()
         self._fit_3d_ticks()
 
@@ -311,7 +320,8 @@ class PathOverview(QtWidgets.QWidget):
             self.xyz.set_box_aspect((1., 1., 1.), zoom=zoom)
             self.canvas.draw()  # tick/label positions depend on the zoom just set
             box = self.xyz.get_tightbbox(renderer)
-            if box is None or (box.x0 >= 0 and box.y0 >= 0 and box.x1 <= bounds.width and box.y1 <= bounds.height):
+            right = bounds.width - min(getattr(self, 'reserve_right_px', 0), bounds.width/2)
+            if box is None or (box.x0 >= 0 and box.y0 >= 0 and box.x1 <= right and box.y1 <= bounds.height):
                 return
             zoom *= .9
 
@@ -373,8 +383,8 @@ class PathOverview(QtWidgets.QWidget):
             target = camera_view_xyz(target) if vector(target) else None
             observation = camera_view_xyz(observation) if observation is not None else None
         for axes in (self.xy, self.xyz):
-            axes.set_xlabel('X 오른쪽 [m]' if camera_axes else 'X [m]', fontproperties=self._axis_font)
-            axes.set_ylabel('Y 정면 [m]' if camera_axes else 'Y [m]', fontproperties=self._axis_font)
+            axes.set_xlabel('X [m]', fontproperties=self._axis_font)
+            axes.set_ylabel('Y [m]', fontproperties=self._axis_font)
         self.xy_line.set_data([p[0] for p in points], [p[1] for p in points])
         distances = [0.] if points else []
         for a, b in zip(points, points[1:]):
@@ -405,9 +415,8 @@ class PathOverview(QtWidgets.QWidget):
         observed_xy.set_data([observation[0]], [observation[1]]) if observation is not None else observed_xy.set_data([], [])
         observed_xyz.set_data_3d(*[[value] for value in observation]) if observation is not None else observed_xyz.set_data_3d([], [], [])
         self.legend.setText(self._path_legend +
-            ('　<span style="color:#c6a0f6">■ 카메라 원점 (0, 0, 0)</span>' if show_camera else '') +
-            ('　<span style="color:#68d5df">○ 현재 관측</span>' if observation is not None else '') +
-            ('　· X 오른쪽 / Y 정면 / Z 위' if camera_axes else ''))
+            ('　<span style="color:#c6a0f6">■ 카메라</span>' if show_camera else '') +
+            ('　<span style="color:#68d5df">○ 관측</span>' if observation is not None else ''))
         if not points:
             self.summary.setText(state or '경로 입력 대기')
         else:
@@ -1917,6 +1926,7 @@ class StationDashboard(camera_dashboard(Dashboard)):
         overlay.setContentsMargins(0, 0, 0, 0)
         overlay.addWidget(self.path_tabs, 0, 0)
         self.station_status.horizon.setFixedSize(*ATTITUDE_OVERLAY_PX)
+        self.field_path.reserve_right_px = ATTITUDE_OVERLAY_PX[0] + 8  # 3-D box stays clear of the overlay
         overlay.addWidget(self.station_status.horizon, 0, 0, QtCore.Qt.AlignRight | QtCore.Qt.AlignTop)
         path_layout.addWidget(path_view, 1)
         # Main view: camera | map, side by side. Everything else opens in the right side panel.

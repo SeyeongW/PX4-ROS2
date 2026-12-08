@@ -173,7 +173,7 @@ def test_camera_origin_only_changes_xy_and_xyz_extent_not_path_or_altitude(scree
     profile_limits = plot.altitude.get_xlim(), plot.altitude.get_ylim()
     summary = plot.summary.text()
     assert not len(plot.camera_markers[0].get_xdata())
-    assert '카메라 원점' not in plot.legend.text()
+    assert '■ 카메라' not in plot.legend.text()
     plot.set_path(plan, points[-1], show_camera=True)
     plot.canvas.draw()
     assert plot.planned == points
@@ -182,7 +182,7 @@ def test_camera_origin_only_changes_xy_and_xyz_extent_not_path_or_altitude(scree
     assert plot.summary.text() == summary
     assert list(plot.camera_markers[0].get_xdata()) == [0.]
     assert all(list(values) == [0.] for values in plot.camera_markers[1].get_data_3d())
-    assert '카메라 원점 (0, 0, 0)' in plot.legend.text()
+    assert '■ 카메라' in plot.legend.text()
     for bounds in (plot.xy.get_xlim(), plot.xy.get_ylim(), plot.xyz.get_xlim(),
                    plot.xyz.get_ylim(), plot.xyz.get_zlim()):
         assert bounds[0] <= 0. <= bounds[1]
@@ -191,7 +191,7 @@ def test_camera_origin_only_changes_xy_and_xyz_extent_not_path_or_altitude(scree
     assert all(not len(values) for values in plot.camera_markers[1].get_data_3d())
     plot.set_path({}, show_camera=True)
     assert not len(plot.camera_markers[0].get_xdata())
-    assert '카메라 원점' not in plot.legend.text()
+    assert '■ 카메라' not in plot.legend.text()
     plot.close()
 
 
@@ -230,7 +230,7 @@ def test_three_dimensional_view_rotates_with_left_drag_and_keeps_grid_cube(scree
         'button_press_event', plot.canvas, x, y, button=1, dblclick=True))
     assert (plot.xyz.elev, plot.xyz.azim) == XYZ_VIEW
     assert not plot.findChildren(QtWidgets.QPushButton)
-    assert any('드래그 회전' in label.text() for label in plot.findChildren(QtWidgets.QLabel))
+    assert '드래그: 회전' in plot.legend.toolTip()
     plot.close()
 
 
@@ -1834,7 +1834,7 @@ def test_only_camera_frame_rough_path_labels_origin_as_camera(screen, frame_name
     assert window.field_path.planned
     expected = frame_name == 'camera_base_z_up'
     assert bool(len(window.field_path.camera_markers[0].get_xdata())) is expected
-    assert ('카메라 원점' in window.field_path.legend.text()) is expected
+    assert ('■ 카메라' in window.field_path.legend.text()) is expected
     assert ('카메라 원점 (0, 0, 0) m' in window.world_summary.text()) is expected
     assert len(window.field_path.altitude_markers) == 3
 
@@ -1894,7 +1894,7 @@ def test_rough_path_shows_geometry_without_becoming_mission_or_pi_prepare(screen
     assert window.field_path.planned == [row['position'] for row in rough['path']['samples']]
     assert window.field_path.target == rough['target_world']
     assert list(window.field_path.camera_markers[0].get_xdata()) == [0.]
-    assert '카메라 원점' in window.field_path.legend.text()
+    assert '■ 카메라' in window.field_path.legend.text()
     assert window.plot.actual_path == []
     for text in (window.world_summary.text(), window.field_path.summary.text()):
         assert '추정 경로' in text and '미교정' in text and '전송 불가' in text
@@ -1972,7 +1972,7 @@ def test_calibrated_mission_path_takes_precedence_over_rough_preview(screen):
     window.refresh()
     assert window.field_path.planned == [row['position'] for row in packet['mission']['path']['samples']]
     assert not len(window.field_path.camera_markers[0].get_xdata())
-    assert '카메라 원점' not in window.field_path.legend.text()
+    assert '■ 카메라' not in window.field_path.legend.text()
     assert '카메라 원점' not in window.world_summary.text()
     assert window.field_path.target == packet['mission']['target_world']
     assert '추정 경로' not in window.world_summary.text()
