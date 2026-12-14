@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "field_profile_revision": null,
+  "reference": {
+    "schema_version": 1,
+    "world_frame": "world_z_up",
+    "fc_frame": "local_ned",
+    "origin_world": [null, null, null],
+    "north_yaw_world_rad": null,
+    "ground_z_world_m": null,
+    "reference_revision": null,
+    "verified": false
+  },
+  "limits": {
+    "max_speed": null,
+    "max_acceleration": null,
+    "max_jerk": null,
+    "horizontal_limit_m": null,
+    "height_limit_m": null,
+    "start_tolerance_m": null,
+    "arrival_tolerance_m": null,
+    "max_target_age_s": null
+  },
+  "fc": {
+    "device": null,
+    "baud": null,
+    "system_id": null,
+    "component_id": null,
+    "sender_system": null,
+    "sender_component": null
+  },
+  "radio": {
+    "device": null,
+    "baud": null
+  }
+}

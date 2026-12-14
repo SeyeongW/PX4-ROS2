@@ -1,0 +1,287 @@
+{
+  "schema_version": 1,
+  "aircraft": "tailsitter_20cm",
+  "data_status": "reference_scaled_not_measured",
+  "sources": {
+    "mass": "Research assumption: official Classic quadtailsitter base+rotors+IMU masses multiplied by length_scale^3; not weighed hardware.",
+    "inertia": "Research assumption: complete mass in uniform cuboid using original CAD visual envelope; not identified inertia.",
+    "rotor": "Research assumption: official rotor mass length_scale^3 and negligible blade inertia; not identified.",
+    "motor": "Synthetic similarity curve from official kT*length_scale^4, kQ/kT*length_scale, max_omega/sqrt(length_scale); not a measured bench table.",
+    "aerodynamics": "Research surrogate: official dimensionless lift/drag/stability coefficients with scaled area/mac. Cp placed at assumed CG and Cm0=.05 to make 7..9m/s trim torque feasible for original CAD rotor lever. Neither Cp nor Cm0 is measured; Reynolds similarity is NOT preserved.",
+    "geometry": "Original visual prop centers and +Z axes; simulation geometry hypothesis, not physical aircraft measurements."
+  },
+  "mass_kg": 0.025546875,
+  "center_of_mass_body_m": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "inertia_body_kg_m2": [
+    [
+      0.00018389477200000004,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.00010697310630500002,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.00012055537830500001
+    ]
+  ],
+  "rotor_mass_kg": 7.8125e-05,
+  "rotor_inertia_kg_m2": [
+    [
+      1e-09,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      1e-09,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      1e-09
+    ]
+  ],
+  "rotor_positions_body_m": [
+    [
+      0.031,
+      -0.074,
+      0.029
+    ],
+    [
+      -0.031,
+      0.074,
+      0.029
+    ],
+    [
+      0.031,
+      0.074,
+      0.029
+    ],
+    [
+      -0.031,
+      -0.074,
+      0.029
+    ]
+  ],
+  "rotor_axes_body": [
+    [
+      0.0,
+      0.0,
+      1.0
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "rotor_spin_directions": [
+    "ccw",
+    "ccw",
+    "cw",
+    "cw"
+  ],
+  "motor": {
+    "max_rpm": 22918.31180523293,
+    "time_constant_up_s": 0.00625,
+    "time_constant_down_s": 0.0125,
+    "rpm_thrust_torque_samples": [
+      [
+        3819.7186342054883,
+        0.009678625,
+        0.000145179375
+      ],
+      [
+        7639.437268410977,
+        0.0387145,
+        0.0005807175
+      ],
+      [
+        11459.155902616465,
+        0.087107625,
+        0.001306614375
+      ],
+      [
+        17188.733853924696,
+        0.19599215625,
+        0.00293988234375
+      ],
+      [
+        22918.31180523293,
+        0.3484305,
+        0.0052264575
+      ]
+    ]
+  },
+  "aerodynamics": {
+    "wing_area_m2": 0.009375,
+    "mean_chord_m": 0.055,
+    "center_of_pressure_body_m": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "CL0": 0.15188,
+    "CLa_per_rad": 5.015,
+    "CL_max": 1.147607,
+    "CD0": 0.029,
+    "aspect_ratio": 6.5,
+    "efficiency": 0.97,
+    "Cm0": 0.05,
+    "Cma_per_rad": -0.463966,
+    "alpha_stall_rad": 0.3391428111,
+    "CLa_stall_per_rad": -3.85,
+    "CDa_stall_per_rad": -0.9233984055,
+    "Cma_stall_per_rad": 0.0
+  },
+  "air_density_kg_m3": 1.2041,
+  "geometry_source": "Original visual model only; +Z nose, XY rotor positions from propeller visuals. Confirm against the physical aircraft.",
+  "notes": [
+    "All aircraft coefficients in this file are explicit research assumptions/reference data, NOT measurements.",
+    "The blank physical-data template is kept separately and remains incomplete.",
+    "Fixed-wing speed is above the modeled stall speed but below a 1.3x reserve; the old 1.5m/s proxy path is not a valid fixed-wing plan.",
+    "Rotor mass/inertia, CG, scaled motor coefficients and polar need hardware identification before any real-vehicle interpretation.",
+    "No position or attitude teleporting is permitted. PX4 commands actual motor plugins and aerodynamic forces.",
+    "CL_max is the actual AdvancedLiftDrag sigmoid-polar peak, not the unblended CL0+CLa*alpha_stall. Transition margin remains unverified.",
+    "NUB point-arrival study: virtual 30cm balloon center from camera-only known-size estimation; zero standoff and hold at the locked coordinate. Reference aerodynamic trim and .1s thrust handoff are simulation hypotheses."
+  ],
+  "flight_parameters": {
+    "max_speed": 9.0,
+    "max_acceleration": 3.5,
+    "max_jerk": 12.0,
+    "takeoff_min_duration": 2.5,
+    "continuous_takeoff": true,
+    "takeoff_join_speed": 1.1,
+    "heading_turn_min_height_m": 0.5,
+    "heading_max_rate_deg_s": 45.0,
+    "progress_control": true,
+    "path_lookahead_s": 0.2,
+    "target_is_virtual_waypoint": true,
+    "standoff": 0.0,
+    "front_transition_duration_s": 0.75,
+    "back_transition_duration_s": 0.55,
+    "fw_min_airspeed_m_s": 7.0,
+    "transition_airspeed_m_s": 7.0,
+    "front_entry_ground_speed_m_s": 3.5,
+    "front_entry_planned_speed_m_s": 4.5,
+    "body_radius": 0.16,
+    "target_is_pass_through_gate": false,
+    "gate_width": 1.2,
+    "gate_height": 1.2,
+    "gate_exit_distance": 20.0,
+    "back_entry_ground_speed_m_s": 7.2
+  },
+  "px4_parameters": {
+    "FW_AIRSPD_STALL": 6.22,
+    "FW_AIRSPD_MIN": 7.0,
+    "FW_AIRSPD_TRIM": 7.4,
+    "FW_AIRSPD_MAX": 11.0,
+    "VT_ARSP_TRANS": 7.0,
+    "VT_F_TRANS_DUR": 0.75,
+    "VT_B_TRANS_DUR": 0.55,
+    "COM_SPOOLUP_TIME": 0.3,
+    "MPC_TKO_RAMP_T": 0.6,
+    "MPC_ACC_HOR": 3.5,
+    "MPC_ACC_HOR_MAX": 4.0,
+    "MPC_JERK_MAX": 12.0,
+    "MPC_JERK_AUTO": 12.0,
+    "MPC_XY_VEL_MAX": 12.0,
+    "MPC_VEL_MANUAL": 10.0,
+    "VT_FW_MIN_ALT": 0.0,
+    "FW_THR_MIN": 0.005,
+    "FW_THR_TRIM": 0.014,
+    "FW_THR_MAX": 0.0729,
+    "FW_RR_P": 0.0125,
+    "FW_RR_I": 0.00625,
+    "FW_RR_FF": 0.00625,
+    "FW_RR_IMAX": 0.0125,
+    "FW_PR_P": 0.0625,
+    "FW_PR_I": 0.0375,
+    "FW_PR_FF": 0.0625,
+    "FW_PR_IMAX": 0.05,
+    "FW_YR_P": 0.003125,
+    "FW_YR_IMAX": 0.0125,
+    "MC_ROLLRATE_P": 0.15,
+    "MC_ROLLRATE_I": 0.1,
+    "MC_ROLLRATE_D": 0.0015,
+    "MC_PITCHRATE_P": 0.15,
+    "MC_PITCHRATE_I": 0.1,
+    "MC_PITCHRATE_D": 0.0015,
+    "MC_YAWRATE_P": 0.05,
+    "MC_YAWRATE_I": 0.025,
+    "FW_T_CLMB_MAX": 2.0,
+    "FW_T_CLMB_R_SP": 1.0,
+    "FW_T_VERT_ACC": 3.5,
+    "THR_MDL_FAC": 1.0,
+    "MPC_THR_HOVER": 0.1797555478917245,
+    "MPC_THR_MIN": 0.02,
+    "VT_ARSP_BLEND": 6.5,
+    "VT_THR_BLND": 0.1,
+    "FW_T_TAS_TC": 2.0,
+    "FW_T_ALT_TC": 2.0,
+    "VT_THR_STOP": 0.0001,
+    "FW_T_HRATE_FF": 1.0,
+    "FW_T_I_GAIN_PIT": 0.2,
+    "VT_TS_SMOOTH": 1,
+    "FW_OFFB_SPD": 1
+  },
+  "home_world": [
+    -2.0,
+    0.0,
+    0.1
+  ],
+  "home_yaw_world": 0.0,
+  "reference_scaling": {
+    "length_scale": 0.25,
+    "mass_exponent": 3,
+    "motor_thrust_coefficient_exponent": 4,
+    "official_model": "/home/xogus/PX4-Autopilot/Tools/simulation/gazebo-classic/sitl_gazebo-classic/models/quadtailsitter/quadtailsitter.sdf.jinja",
+    "scope": "Conceptual 20cm simulated aircraft. No claims of physical aircraft similarity or flight performance."
+  },
+  "physics_numerics": {
+    "contact_stiffness_N_m": 10000.0,
+    "contact_damping_N_s_m": 65.0,
+    "scope": "Ground contact numerical approximation, not measured landing gear properties"
+  },
+  "controller_tuning": {
+    "status": "early_spline_speed_improved_braking_and_motion_limits_failed",
+    "complete_target_arrival_verified": false,
+    "full_motion_limits_verified": false,
+    "evidence": "results/path_speed_20261018_trial03",
+    "baseline_evidence": "results/path_speed_20261018_trial01",
+    "experimental_profile": "tailsitter_20cm_attitude_experimental.json",
+    "restored_combination_gazebo_retested": false,
+    "notes": [
+      "Existing 2.5 s vertical takeoff, cubic geometry, guidance lead and native PX4 parameters retained; only the nonzero C2 takeoff join speed changed from 1.0 m/s to 1.1 m/s for earlier spline acceleration.",
+      "Native new FF, height-rate and thrust-projection options default to disabled.",
+      "Full offline Gazebo speed trials02 and03 observed 16.6 to 16.9 percent higher physical horizontal speed at launch+5 s and 0.43 to 0.45 s earlier target-plane crossings; both passed the measured rectangle and returned home after the unchanged back-transition guard rejected further flight.",
+      "Spatial cubic RMSE increased from 0.381 m to 0.388 and 0.411 m. Post-target hold and complete requested flight remain failed; a faster target-plane crossing is not full mission success.",
+      "The 3 m +/- 0.15 m rise criterion remains unmet. Raw near-ground jerk exceeds the limit; airborne-only takeoff limits do not establish whole-flight compliance."
+    ]
+  },
+  "test_fixture_provenance": {
+    "source_file": "ros2_nub/src/jol_sim/config/tailsitter_20cm_reference.json",
+    "source_sha256": "fce38bfad14f55410e4035e60c07ea79735923d99cd5690763320ed2812e38b9",
+    "scope": "Frozen legacy regression data only; not installed as a runtime aircraft profile."
+  }
+}
