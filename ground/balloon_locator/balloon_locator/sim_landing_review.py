@@ -1590,6 +1590,36 @@ def _in_fixed_wing(stamp, fw, back):
     return _ros_elapsed(stamp, fw) >= 0 and _ros_elapsed(stamp, back) < 0
 
 
+def _early_return_rise(world, truth, takeoff, request):
+    """검사면 판정 전 귀환 요청부터 6초 동안의 모의 상승폭과 최고점까지 걸린 시간."""
+    times = truth.get('timestamp', ())
+    start = _ros_time_us(request)
+    end = start+6*SECOND
+    left, right = bisect_right(times, start)-1, bisect_left(times, end)
+    if left < 0 or right >= len(times):
+        return None
+    # 보간에 쓰는 양 바깥 표본의 유효성과 기준 재설정도 확인한다.
+    position = _reference_position(world, truth, takeoff, int(times[right])/SECOND)
+    if position is None:
+        return None
+    try:
+        _coverage(list(map(int, times[left:right+1])), start, end, 2*MAX_SKEW_US)
+    except ValueError:
+        return None
+    first = _vector_at(position, times, request)
+    last = _vector_at(position, times, request+6.)
+    if first is None or last is None:
+        return None
+    peak, when = first[2], start
+    for i in range(left+1, right):
+        height = position(i)[2]
+        if height > peak:
+            peak, when = height, int(times[i])
+    if last[2] > peak:
+        peak, when = last[2], end
+    return peak-first[2], (when-start)/SECOND
+
+
 def _review_reference(world, truth, cycle, plan, gate, takeoff, arrival, exit_samples, heights, request,
                       planned_speed=None, command_window=None):
     """같은 실행의 기체 모드·위치와 대조한다. 관제 판정 자체는 유지한다."""
@@ -1793,6 +1823,7 @@ def review_mission(path, *, truth=None, airborne_cycle=None, px4_times=None):
     heights = {}
     stop = None
     return_start = return_last = None
+    landing_switch = None
     moved_home = False
     fixed_wing = False
     sampled_peak = 0.
@@ -1841,6 +1872,10 @@ def review_mission(path, *, truth=None, airborne_cycle=None, px4_times=None):
             # 과거 형식에서만 이륙부터 출구까지 전 구간에 출처 열이 없다.
             has_source = 'own_pose_source' in row
             returning = row.get('phase') == 'autopilot_landing'
+            if returning and landing_switch is None:
+                # 관제 주기 안의 자동 중단과 두 주기 사이의 귀환 서비스 요청을 모두 허용한다.
+                # 첫 표본부터 귀환 중이면 전환 시각을 복원할 수 없다.
+                landing_switch = (previous['stamp'], now) if previous is not None else ()
             if not returning and outbound_has_source is None:
                 outbound_has_source = has_source
             if (has_source != (returning or outbound_has_source)
@@ -1975,6 +2010,7 @@ def review_mission(path, *, truth=None, airborne_cycle=None, px4_times=None):
     passed = False
     emergency |= any(e.get('action') == 'emergency_local_landing' for e in events)
     parts.extend(landing_notes)
+    start = [e.get('stamp') for e in events if e.get('phase')=='takeoff']
     if crossed:
         # The last sample is captured just before the terminal transition on
         # the same simulation tick. The two JSON files are replaced separately.
@@ -1985,7 +2021,6 @@ def review_mission(path, *, truth=None, airborne_cycle=None, px4_times=None):
                      or not _finite(events[-1].get('stamp'))
                      or _ros_elapsed(events[-1]['stamp'], previous['stamp']) != 0):
             raise ValueError('종료 사건과 보고서·마지막 표본 불일치')
-        start = [e.get('stamp') for e in events if e.get('phase')=='takeoff']
         decisions = [e for e in events if 'checkpoint' in e]
         if len(decisions)!=1 or decisions[0]['checkpoint'] != gate or len(start)!=1:
             raise ValueError('검사면 기록 불일치')
@@ -2057,6 +2092,15 @@ def review_mission(path, *, truth=None, airborne_cycle=None, px4_times=None):
         passed = passed and verified and speed_ok and reply_ok
     else:
         parts.append('검사면 통과 미확인')
+        if truth is not None and requests:
+            rise = None
+            if (len(start) == 1 and _finite(start[0]) and request is not None
+                    and landing_switch and _in_ros_interval(request, *landing_switch)
+                    and _ros_elapsed(request, start[0]) >= 0 and _ros_elapsed(previous['stamp'], request) >= 6.
+                    and (return_start is None or _ros_elapsed(return_start[1], request) >= 0)):
+                rise = _early_return_rise(path.resolve().parent/'balloon.world', truth, start[0], request)
+            parts.append('귀환 요청 후 6초간 모의 상승 ' + ('대조 보류' if rise is None else
+                         f'{rise[0]:.3f} m · 요청 {rise[1]:.3f}초 후 최고점'))
     parts += ['고정익 관측' if report.get('fixed_wing_observed') is True else '고정익 미확인',
               '출구 도달 보고' if arrived else '출구 도달 미확인',
               '귀환 완료 보고' if home else '귀환 미완료',

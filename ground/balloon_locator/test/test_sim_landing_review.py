@@ -553,6 +553,71 @@ def reference_mission(tmp_path, side=.297):
     return mission, truth
 
 
+@pytest.mark.parametrize('case, expected', [
+    ('peak', (3., 1.99)), ('last', (2., 6.)), ('fall', (0., 0.)),
+    ('gap', None), ('truncated', None), ('end_reset', None),
+    ('end_invalid', None), ('later_reset', (3., 1.99)), ('wrong_world', None),
+])
+def test_early_return_rise_clips_both_ends_and_validates_support(tmp_path, case, expected):
+    _, truth = reference_mission(tmp_path)
+    times = truth['timestamp']
+    extra = list(range(times[-1]+20_000, 17_100_000, 20_000))
+    for key, values in truth.items():
+        values.extend(extra if key == 'timestamp' else [values[-1]]*len(extra))
+    # 요청은 11.01초다. 양 끝에서 구간 밖의 높이를 최고점으로 쓰면 안 된다.
+    truth['z'] = [8.]*len(times)
+    truth['z'][times.index(11_000_000)] = 6.
+    if case not in ('fall', 'last'):
+        truth['z'][times.index(13_000_000)] = 4.
+    if case == 'last':
+        truth['z'][times.index(17_020_000)] = 2.
+    if case in ('gap', 'truncated'):
+        i = times.index(14_000_000 if case == 'gap' else 17_020_000)
+        for values in truth.values():
+            del values[i:i+1 if case == 'gap' else None]
+    if case in ('end_reset', 'later_reset'):
+        truth['z_reset_counter'][times.index(17_020_000 if case == 'end_reset' else 17_040_000)] = 1
+    if case == 'end_invalid':
+        truth['z_valid'][times.index(17_020_000)] = 0
+    world = tmp_path/'balloon.world'
+    if case == 'wrong_world':
+        world.write_text(world.read_text()+' ')
+    result = review._early_return_rise(world, truth, 10., 11.01)
+    if expected is None:
+        assert result is None
+    else:
+        assert result == pytest.approx(expected)
+
+
+@pytest.mark.parametrize('request_at, truncated, observed', [
+    (11.55, False, True), (11.50, False, True), (11.60, False, True),
+    (11.50-1e-9, False, False), (11.60+1e-9, False, False), (11.60, True, False),
+])
+def test_early_return_time_must_match_landing_switch(tmp_path, request_at, truncated, observed):
+    mission, truth = reference_mission(tmp_path)
+    events = [dict(phase='takeoff', stamp=10.), dict(action='return_to_takeoff', stamp=request_at)]
+    (mission/'events.json').write_text(json.dumps(events))
+    path = mission/'telemetry.jsonl'
+    rows = list(map(json.loads, path.read_text().splitlines()))
+    # 마지막 비행 주기는 11.5초, 최초 자동 착륙 주기는 11.6초다.
+    if truncated:
+        rows = rows[-3:]  # 이미 귀환 중인 표본만 남아 전환 시각을 알 수 없다.
+    rows[-1:-1] = [dict(rows[-2], stamp=t/10, own_stamp=t/10, controller_stamp=t/10,
+                       fcu_state_stamp=t/10) for t in range(120, 180, 2)]
+    rows[-1].update(stamp=18., own_stamp=18., controller_stamp=18., fcu_state_stamp=17.9)
+    path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+    report = json.loads((mission/'report.json').read_text())
+    report.update(checkpoint=dict(outcome='pending'), arrived=False, samples=len(rows),
+                  controller_stamp=18., fcu_state_stamp=17.9)
+    (mission/'report.json').write_text(json.dumps(report))
+    for key, values in truth.items():
+        values.extend(range(11_600_000, 18_000_000, 20_000) if key=='timestamp' else [values[-1]]*320)
+    truth['z'][truth['timestamp'].index(13_000_000)] -= 2.
+    summary, complete = review.review_mission(mission, truth=truth)
+    assert not complete
+    assert '귀환 요청 후 6초간 모의 상승 '+('2.000 m' if observed else '대조 보류') in summary
+
+
 @pytest.mark.parametrize('takeoff,usable', [(10.-1e-9, False), (10., False), (10.+1e-9, True)])
 def test_preflight_reference_excludes_reset_before_one_second_window(tmp_path, takeoff, usable):
     _, truth = reference_mission(tmp_path)
