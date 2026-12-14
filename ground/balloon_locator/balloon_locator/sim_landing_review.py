@@ -31,6 +31,7 @@ BACK_ENTRY_US = 50_000
 VTOL_MAX_GAP_US = 1_100_000
 # 기존 50 Hz 시뮬 기준 위치와 추정치 사이의 비교 허용 시간이다.
 MAX_SKEW_US = 12_000
+COMMAND_MAX_GAP_NS = 100_000_000
 GROUND_BAND_M = .02  # 시동 지면에 대한 시뮬 기준 고도 비교용
 ALTITUDE_ERROR_M = .5  # 착륙 고도 대조용 경고 기준. 비행 제어에 사용하지 않는다.
 DISPLACEMENT_LIMIT_M = .35  # 모의 관제의 출발점 착륙 비교값. 귀환 명령 여부는 로그만으로 알 수 없다.
@@ -596,9 +597,18 @@ def _back_transition(data, arm, end, truth, estimate, warnings, *, log=None):
         allocation += _motor_entry(data, start, stop, fw_start=fw_start)
         # Use the same peak window as the project log, including the transient
         # just after mode change. Both heights use the simulator peak time.
+        def first_sample(stream, boundary):
+            # 천이 전 측정이 뒤늦게 발행될 수 있다. 시각이 0인 SITL 기록은 발행 시각만 쓴다.
+            i = bisect_left(stream['timestamp'], boundary)
+            raw = stream.get('timestamp_sample', ())
+            while i < len(raw) and 0 < raw[i] < boundary:
+                i += 1
+            return i
+
         stamps = truth['timestamp']
-        first = bisect_left(stamps, start)
-        recovered = bisect_left(stamps, stop)
+        first = first_sample(truth, start)
+        recovered = first_sample(truth, stop)
+        transition_end = bisect_left(stamps, stop)
         # 중간에 모드가 끊기면 뒤에 들어온 호버 표본을 같은 구간으로 잇지 않는다.
         limit = stop+8*SECOND
         exit_mc = min(end, limit)
@@ -617,7 +627,7 @@ def _back_transition(data, arm, end, truth, estimate, warnings, *, log=None):
         if confirmed_until < min(stop+4*SECOND, exit_mc):
             warnings.append('회전익 복귀 후 모드 기록 공백')
             cutoff = f'모드 기록 공백으로 관측 단축(복귀 후 {(window_end-stop)/SECOND:.3f}초 미만) · '
-        if first >= recovered:
+        if first >= transition_end:
             return unknown
         peak = min(range(first, last), key=truth['z'].__getitem__)
         rise = float(truth['z'][first])-float(truth['z'][peak])
@@ -627,12 +637,13 @@ def _back_transition(data, arm, end, truth, estimate, warnings, *, log=None):
         # separately because a later height change can include commanded motion.
         later = '복귀 4~8초 구간 미확인'
         after = bisect_left(stamps, limit)
-        if limit <= confirmed_until and last < after and int(stamps[after-1]) >= limit-100_000:
-            high = min(range(last, after), key=truth['z'].__getitem__)
+        later_start = first_sample(truth, stop+4*SECOND)
+        if limit <= confirmed_until and later_start < after and int(stamps[after-1]) >= limit-100_000:
+            high = min(range(later_start, after), key=truth['z'].__getitem__)
             height = float(truth['z'][first])-float(truth['z'][high])
             delay = (int(stamps[high])-stop)/SECOND
             later = f'복귀 4~8초 구간 최고 고도 변화 {height:+.3f} m (복귀 {delay:.3f}초 후)'
-        drop = float(max(truth['z'][first:recovered]))-float(truth['z'][first])
+        drop = float(max(truth['z'][first:transition_end]))-float(truth['z'][first])
         at_mc = '미확인'
         if recovered < last:
             at_mc = f"{float(truth['z'][first])-float(truth['z'][recovered]):+.3f} m"
@@ -643,7 +654,7 @@ def _back_transition(data, arm, end, truth, estimate, warnings, *, log=None):
         first_stamp = int(stamps[first])
         entry_gap_ms = (first_stamp-start)/1000
         baseline = f'진입 기준 표본 +{entry_gap_ms:g}ms · ' if entry_gap_ms else ''
-        entry_speed = _peak_speed(truth, start, first_stamp+1)
+        entry_speed = _peak_speed(truth, first_stamp, first_stamp+1)
         if (entry_speed is not None and first
                 and truth['vxy_reset_counter'][first] != truth['vxy_reset_counter'][first-1]):
             entry_speed = None
@@ -661,7 +672,7 @@ def _back_transition(data, arm, end, truth, estimate, warnings, *, log=None):
         when = '시점' if not offset else f'{abs(offset)/SECOND:.3f}초 {"후" if offset > 0 else "전"}'
         # EKF도 같은 반열린 구간에서만 짝짓고, 하나의 표본으로 두 시각의 변화를 추정하지 않는다.
         ekf = estimate['timestamp']
-        left = bisect_left(ekf, start)
+        left = first_sample(estimate, start)
         inside = ekf[left:bisect_left(ekf, window_end)]
         delta = '미확인'
 
@@ -979,15 +990,8 @@ def _check_crossing_clock(plan, samples, decision_stamp):
 
     duration = plan.get('duration_s')
     stamps, clocks, velocities = [], [], []
-    for row in samples:
-        if row['stamp'] > decision_stamp:
-            break
-        if row.get('phase') != 'spline_tracking':
-            # 이륙과 자동 착륙의 기록은 추종 명령의 보간 구간에 넣지 않는다.
-            stamps.clear()
-            clocks.clear()
-            velocities.clear()
-            continue
+
+    def append_command(row):
         command, feedback = row.get('reference_time_s'), row.get('trajectory_time_s')
         if (not _finite(duration) or not _finite(command) or not _finite(feedback)
                 or not 0 <= feedback <= command <= duration or clocks and command < clocks[-1]):
@@ -1013,7 +1017,25 @@ def _check_crossing_clock(plan, samples, decision_stamp):
         if math.dist(row['desired_position_at_feedback_stamp'], reference['position']) > 1e-6:
             raise ValueError('검사면 경로와 측정 시점 기준 위치 불일치')
         velocities.append(row['desired_velocity'])
-    return stamps, velocities
+
+    for row in samples:
+        tracking = row.get('phase') == 'spline_tracking'
+        if row['stamp'] > decision_stamp:
+            # 모의 교차가 EKF 판정보다 늦으면 같은 추종 구간에서만 보간을 연장한다.
+            if not tracking or not stamps or round(row['stamp']*1e9)-stamps[-1] > COMMAND_MAX_GAP_NS:
+                break
+            try:
+                append_command(row)
+            except ValueError:
+                # 판정 이후의 보조 표본 오류는 앞서 검증한 지령과 판정에 영향을 주지 않는다.
+                break
+        elif tracking:
+            append_command(row)
+        else:
+            stamps.clear()
+            clocks.clear()
+            velocities.clear()
+    return stamps[:len(velocities)], velocities
 
 
 def _planned_crossing_speed(plan):
@@ -1264,7 +1286,7 @@ def _interpolate_vector(vector, times, t, *, max_gap, until=None):
 def _command_speed(window, stamp):
     """관제 주기 시작 시각 기준이다. 실제 MAVROS 전송 시각은 별도 계측한다."""
     ticks, velocities = window
-    point = _interpolate_vector(velocities.__getitem__, ticks, round(stamp*1e9), max_gap=100_000_000)
+    point = _interpolate_vector(velocities.__getitem__, ticks, round(stamp*1e9), max_gap=COMMAND_MAX_GAP_NS)
     return math.hypot(*point) if point is not None else None
 
 
@@ -1282,7 +1304,7 @@ def _transition_lateral_change(position, times, axis, front, fw):
 def _velocity_available(truth, window, *, exact_start=False):
     # 사건과 첫 표본이 겹칠 때만 직전 카운터까지 본다. 유효도는 사용한 표본에만 적용한다.
     resets = slice(window.start-1, window.stop) if exact_start and window.start > 0 else window
-    return (all(k in truth for k in ('vx','vy','vz'))
+    return (all(k in truth and all(map(math.isfinite, truth[k][window])) for k in ('vx','vy','vz'))
             and all(set(truth.get(k, ())[window]) == {1} for k in ('v_xy_valid', 'v_z_valid'))
             and all(len(set(truth.get(k, ())[resets])) == 1 for k in ('vxy_reset_counter','vz_reset_counter')))
 
@@ -1292,9 +1314,15 @@ def _front_transition_speeds(truth, front, fw):
     times = truth['timestamp']
     start_us = _ros_time_us(front)
     left = bisect_right(times, start_us)-1
-    right = bisect_left(times, _ros_time_us(fw))
+    end_us = _ros_time_us(fw)
+    right = bisect_left(times, end_us)
     if (left < 0 or right == len(times)
             or not _velocity_available(truth, slice(left, right+1), exact_start=times[left] == start_us)):
+        return '미확인'
+    # 두 모드 전환 시각에 표본이 정확히 있어도 그 사이의 기록이 끊겼을 수 있다.
+    try:
+        _coverage(list(map(int, times[left:right+1])), start_us, end_us, 2*MAX_SKEW_US)
+    except ValueError:
         return '미확인'
 
     def velocity(i):

@@ -1207,6 +1207,60 @@ def test_command_speed_uses_bracketing_control_ticks(shift_ns, gap_ns, expected)
     assert review._command_speed((ticks, velocities), 10.+shift_ns/1e9) == expected
 
 
+@pytest.mark.parametrize('gap_ns, fault, available', [
+    (50_000_000, '', True), (100_000_000, '', True), (100_000_001, '', False),
+    (50_000_000, 'phase', False), (50_000_000, 'velocity', False),
+    (50_000_000, 'clock', False), (50_000_000, 'missing', False),
+    (50_000_000, 'interrupted', False), (50_000_000, 'later_error', True),
+])
+def test_sim_crossing_after_ekf_decision_uses_contiguous_commands(tmp_path, gap_ns, fault, available):
+    from jol_perception.observation_path import sample_plan
+
+    mission, truth = reference_mission(tmp_path)
+    write_mission(mission, 'curve')
+    path = mission/'plan.json'
+    plan = json.loads(path.read_text())
+    plan.update(target_is_pass_through_gate=True, reference_clock_policy='measured_EKF_path_progress')
+    path.write_text(json.dumps(plan))
+    # 관제는 10.1초에 교차를 판정하지만 모의 위치는 10.12초에 면을 지난다.
+    for i, t in enumerate(truth['timestamp']):
+        if 10_000_000 <= t < 10_300_000:
+            truth['y'][i] = 7.+(t-10_120_000)*1e-5
+    path = mission/'telemetry.jsonl'
+    rows = list(map(json.loads, path.read_text().splitlines()))
+    times = [10.1+gap_ns/1e9]
+    if fault == 'interrupted':
+        times = [10.11, 10.115, 10.15]
+    if fault == 'later_error':
+        times.append(10.2)
+    for i, stamp in enumerate(times, 2):
+        rows.insert(i, dict(rows[i], stamp=stamp, own_stamp=stamp, controller_stamp=stamp, fcu_state_stamp=stamp))
+    report = mission/'report.json'
+    report.write_text(json.dumps(dict(json.loads(report.read_text()), samples=len(rows))))
+    for row in rows[:2+len(times)]:
+        clock = row['stamp']-9.
+        sample = sample_plan(plan, clock)
+        row.update(phase='spline_tracking', reference_time_s=clock, trajectory_time_s=clock,
+                   desired_position_at_feedback_stamp=sample['position'],
+                   tracking_error_m=math.dist(row['position'], sample['position']))
+        for key in ('position', 'velocity', 'acceleration'):
+            row['desired_'+key] = sample[key]
+    if fault == 'phase': rows[2]['phase'] = 'takeoff'
+    if fault == 'velocity': rows[2]['desired_velocity'][0] += 1.
+    if fault == 'clock': rows[2]['trajectory_time_s'] = 1.
+    if fault == 'missing': del rows[2]['desired_acceleration']
+    if fault in ('interrupted', 'later_error'): del rows[3]['desired_acceleration']
+    path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+    summary, complete = review.review_mission(mission, truth=truth)
+    assert complete and '모의 교차 0.120초' in summary
+    if available:
+        a, b = (row['desired_velocity'][0] for row in rows[1:3])
+        speed = a+(b-a)*20_000_000/gap_ns
+        assert f'관제 주기 지령 {speed:.3f} m/s' in summary
+    else:
+        assert '관제 주기 지령 미확인' in summary
+
+
 @pytest.mark.parametrize('defect', ['', 'reset', 'invalid', 'nonfinite', 'missing'])
 def test_reference_speed_interpolates_three_axes_without_changing_position_result(tmp_path, defect):
     mission, truth = reference_mission(tmp_path)
@@ -1251,6 +1305,30 @@ def test_front_transition_speed_uses_vector_at_mode_times(tmp_path, fault):
     expected = '6.000 → 5.000 m/s' if fault in ('', 'outside') else '미확인'
     assert f'전방 천이 모의 3축 속력 {expected}' in summary
     assert '전방 천이 중 횡변위 +0.000 m' in summary
+
+
+@pytest.mark.parametrize('axis, bad_value', [
+    ('vx', float('nan')), ('vy', float('inf')), ('vz', float('-inf')), ('v_z_valid', 0),
+])
+def test_invalid_interior_velocity_preserves_independent_crossing(tmp_path, axis, bad_value):
+    mission, truth = reference_mission(tmp_path)
+    i = truth['timestamp'].index(10_020_000)
+    truth[axis][i] = bad_value
+    summary, complete = review.review_mission(mission, truth=truth, airborne_cycle=(10.,10.04,10.07,10.28))
+    assert complete and '모의 기준 통과' in summary
+    assert '전방 천이 모의 3축 속력 미확인' in summary
+    assert '모의 3축 속력 0.000 m/s' in summary
+
+
+@pytest.mark.parametrize('gap_us, usable', [(24_000, True), (24_001, False)])
+def test_front_speed_requires_continuous_samples_even_at_exact_endpoints(tmp_path, gap_us, usable):
+    _, truth = reference_mission(tmp_path)
+    i = truth['timestamp'].index(10_000_000)
+    truth['timestamp'][i+1] = 10_000_000+gap_us
+    truth['vy'][i-1] = float('nan')  # 시각이 일치할 때 직전 속도값은 사용하지 않는다.
+    truth['vx'][i], truth['vy'][i+2] = 3., 4.
+    expected = '3.000 → 4.000 m/s' if usable else '미확인'
+    assert review._front_transition_speeds(truth, 10., 10.04) == expected
 
 
 @pytest.mark.parametrize('event', ['front', 'crossing'])
@@ -2143,7 +2221,8 @@ def test_recovery_mode_gap_limits_height_and_climb_even_if_hover_returns(gap):
         assert '관측 단축' in summary and '회전익 복귀 후 모드 기록 공백' in warnings
 
 
-def test_later_height_peak_does_not_replace_the_four_second_comparison():
+@pytest.mark.parametrize('delayed', [False, True])
+def test_later_height_peak_does_not_replace_the_four_second_comparison(delayed):
     log, _ = transition_log()
     vtol = log.get_dataset(review.VTOL_TOPIC).data
     # Synthetic continuation of the hover samples after MC at t=3.7 s.
@@ -2153,9 +2232,13 @@ def test_later_height_peak_does_not_replace_the_four_second_comparison():
     truth = dict(timestamp=times, z=[0.]*len(times))
     truth['z'][times.index(7_680_000)] = -1.13
     truth['z'][times.index(7_700_000)] = -1.14
+    if delayed:
+        truth['timestamp_sample'] = times.copy()
+        truth['timestamp_sample'][times.index(7_700_000)] -= 1
+        truth['z'][times.index(7_700_000)] = -1.5  # 4초 전에 측정해 4초 시각에 발행
     truth['z'][times.index(10_540_000)] = -1.197
     truth['z'][times.index(11_700_000)] = -8.0
-    estimate = dict(timestamp=times, z=[0.]*len(times))
+    estimate = dict(timestamp=times, timestamp_sample=times, z=[0.]*len(times))
     data = {review.VTOL_TOPIC: vtol}
     summary = review._back_transition(data, 2_000_000, 12_000_000, truth, estimate, [])
     assert '후방 천이 상승 1.130 m' in summary
@@ -2264,6 +2347,28 @@ def test_transition_height_pairs_only_distinct_estimates_inside_window(peak, sta
                                       truth, estimate, [])
     assert '후방 천이 상승 3.000 m' in summary
     assert f'같은 시각 추정 변화 {expected}' in summary
+
+
+@pytest.mark.parametrize('topic, boundary, summary', [
+    ('vehicle_local_position_groundtruth', 2_700_000, '후방 천이 상승 2.000 m'),
+    ('vehicle_local_position_groundtruth', 3_700_000, '복귀 시 고도 변화 +0.000 m'),
+    ('vehicle_local_position', 2_700_000, '같은 시각 추정 변화 미확인'),
+])
+def test_transition_skips_pre_mode_sample_published_at_boundary(topic, boundary, summary):
+    log, _ = transition_log()
+    pos = log.get_dataset(topic).data
+    pos['timestamp_sample'] = list(pos['timestamp'])
+    i = pos['timestamp'].index(boundary)
+    pos['timestamp_sample'][i] -= 1
+    pos['z'][i] += .1
+    if topic == 'vehicle_local_position_groundtruth':
+        size = len(pos['timestamp'])
+        pos.update(vx=[3.]*size, vy=[4.]*size, v_xy_valid=[1]*size, vxy_reset_counter=[0]*size)
+        pos['vx'][i] = 30.
+    actual = review.read_log(log).back_transition
+    assert summary in actual
+    if topic == 'vehicle_local_position_groundtruth':
+        assert '진입 수평속도 5.00 m/s' in actual
 
 
 @pytest.mark.parametrize('raw_skew, expected', [(12_000, '+1.800 m'), (12_001, '미확인')])
