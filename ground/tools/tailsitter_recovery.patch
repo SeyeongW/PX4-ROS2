@@ -96,29 +96,31 @@
 +	add_topic("actuator_motors");
 --- a/src/modules/vtol_att_control/vtol_att_control_main.cpp
 +++ b/src/modules/vtol_att_control/vtol_att_control_main.cpp
-@@ -317,2 +317,9 @@
+@@ -317,2 +317,10 @@
 -	bool updated_fw_in = _vehicle_torque_setpoint_virtual_fw_sub.update(&_vehicle_torque_setpoint_virtual_fw);
 -	updated_fw_in |= _vehicle_thrust_setpoint_virtual_fw_sub.update(&_vehicle_thrust_setpoint_virtual_fw);
 +	// In lockstep, subscribe before reading: the first new-mode torque can arrive on another queue.
 +	mode current_vtol_mode = _vtol_type->get_mode();
++	const bool mode_changed = current_vtol_mode != _previous_vtol_mode;
 +
-+	if (current_vtol_mode != _previous_vtol_mode) {
++	if (mode_changed) {
 +		update_callbacks();
 +	}
 +
 +	const bool updated_fw_torque = _vehicle_torque_setpoint_virtual_fw_sub.update(&_vehicle_torque_setpoint_virtual_fw);
 +	const bool updated_fw_thrust = _vehicle_thrust_setpoint_virtual_fw_sub.update(&_vehicle_thrust_setpoint_virtual_fw);
-@@ -324,6 +330,0 @@
+@@ -324,6 +331,0 @@
 -	mode current_vtol_mode = _vtol_type->get_mode();
 -
 -	if (current_vtol_mode != _previous_vtol_mode) {
 -		update_callbacks();
 -	}
 -
-@@ -333 +334 @@
+@@ -333 +335 @@
 -		should_run = updated_fw_in || updated_mc_in;
 +		should_run = updated_fw_torque || updated_fw_thrust || updated_mc_in;
-@@ -341 +342,2 @@
+@@ -341 +343,3 @@
 -		should_run = updated_fw_in;
-+		// FW publishes thrust first. Only the torque callback marks the complete pair.
-+		should_run = updated_fw_torque;
++		// FW publishes torque after thrust. At handover the last transition tick may still be unread.
++		should_run = updated_fw_torque && (!mode_changed ||
++			     _vehicle_torque_setpoint_virtual_fw.timestamp >= _vehicle_torque_setpoint_virtual_mc.timestamp);

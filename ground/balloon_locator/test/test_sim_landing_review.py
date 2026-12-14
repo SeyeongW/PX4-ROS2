@@ -554,8 +554,8 @@ def reference_mission(tmp_path, side=.297):
 
 
 @pytest.mark.parametrize('case, expected', [
-    ('peak', (3., 1.99)), ('last', (2., 6.)), ('fall', (0., 0.)),
-    ('gap', None), ('truncated', None), ('end_reset', None),
+    ('peak', (3., 1.99)), ('delayed_peak', (3., 1.989)), ('last', (2., 6.)), ('fall', (0., 0.)),
+    ('gap', None), ('measurement_gap', None), ('truncated', None), ('end_reset', None),
     ('end_invalid', None), ('later_reset', (3., 1.99)), ('wrong_world', None),
 ])
 def test_early_return_rise_clips_both_ends_and_validates_support(tmp_path, case, expected):
@@ -579,6 +579,12 @@ def test_early_return_rise_clips_both_ends_and_validates_support(tmp_path, case,
         truth['z_reset_counter'][times.index(17_020_000 if case == 'end_reset' else 17_040_000)] = 1
     if case == 'end_invalid':
         truth['z_valid'][times.index(17_020_000)] = 0
+    if case == 'measurement_gap':
+        truth['timestamp_sample'] = times.copy()
+        truth['timestamp_sample'][times.index(14_000_000)] -= 4_001
+    if case == 'delayed_peak':
+        truth['timestamp_sample'] = times.copy()
+        truth['timestamp_sample'][times.index(13_000_000)] -= 1_000
     world = tmp_path/'balloon.world'
     if case == 'wrong_world':
         world.write_text(world.read_text()+' ')
@@ -1320,6 +1326,17 @@ def test_invalid_interior_velocity_preserves_independent_crossing(tmp_path, axis
     assert '모의 3축 속력 0.000 m/s' in summary
 
 
+@pytest.mark.parametrize('lag, expected', [(1_000, '+0.190 m'), (4_001, '미확인')])
+def test_front_lateral_change_uses_measurement_stamps(tmp_path, lag, expected):
+    mission, truth = reference_mission(tmp_path, .2)
+    i = truth['timestamp'].index(10_000_000)
+    truth['x'][i] = 100.
+    truth['timestamp_sample'] = truth['timestamp'].copy()
+    truth['timestamp_sample'][i] -= lag
+    summary, complete = review.review_mission(mission, truth=truth, airborne_cycle=(10.,10.04,10.07,10.28))
+    assert complete and '전방 천이 중 횡변위 '+expected in summary
+
+
 @pytest.mark.parametrize('gap_us, usable', [(24_000, True), (24_001, False)])
 def test_front_speed_requires_continuous_samples_even_at_exact_endpoints(tmp_path, gap_us, usable):
     _, truth = reference_mission(tmp_path)
@@ -1328,6 +1345,40 @@ def test_front_speed_requires_continuous_samples_even_at_exact_endpoints(tmp_pat
     truth['vy'][i-1] = float('nan')  # 시각이 일치할 때 직전 속도값은 사용하지 않는다.
     truth['vx'][i], truth['vy'][i+2] = 3., 4.
     expected = '3.000 → 4.000 m/s' if usable else '미확인'
+    assert review._front_transition_speeds(truth, 10., 10.04) == expected
+
+
+@pytest.mark.parametrize('lag_us, usable', [(None, True), (4_000, True), (4_001, False), (-1, False)])
+def test_front_speed_checks_measurement_gap_with_regular_publications(tmp_path, lag_us, usable):
+    _, truth = reference_mission(tmp_path)
+    i = truth['timestamp'].index(10_000_000)
+    truth['vx'][i], truth['vy'][i+2] = 3., 4.
+    truth['timestamp_sample'] = truth['timestamp'].copy()
+    if lag_us is None:
+        truth['timestamp_sample'] = [0]*len(truth['timestamp'])
+    else:
+        truth['timestamp_sample'][i+1] -= lag_us
+    expected = '3.000 → 4.000 m/s' if usable else '미확인'
+    assert review._front_transition_speeds(truth, 10., 10.04) == expected
+
+
+@pytest.mark.parametrize('fault', ['', 'missing_end', 'invalid_next', 'reset_next'])
+def test_front_speed_interpolates_on_measurement_clock_at_both_boundaries(tmp_path, fault):
+    _, truth = reference_mission(tmp_path)
+    i = truth['timestamp'].index(10_000_000)
+    truth['timestamp_sample'] = truth['timestamp'].copy()
+    truth['timestamp_sample'][i] -= 1_000
+    truth['timestamp_sample'][i+2] -= 1_000
+    truth['vx'][i], truth['vy'][i+2] = 3., 4.
+    if fault == 'missing_end':
+        for column in truth.values():
+            del column[i+3:]
+    if fault == 'invalid_next':
+        truth['v_xy_valid'][i+3] = 0
+    if fault == 'reset_next':
+        truth['vxy_reset_counter'][i+3] = 1
+    # 두 경계에서 발행된 표본은 1ms 전 값이다. 각 속도 벡터의 20/21만 남는다.
+    expected = '미확인' if fault else '2.857 → 3.810 m/s'
     assert review._front_transition_speeds(truth, 10., 10.04) == expected
 
 
@@ -2046,7 +2097,8 @@ def test_motor_windows_exclude_adjacent_modes_and_keep_independent_counts(fault)
     assert '진입 50ms부터 복귀 전 표본 없음' in review._motor_entry(data, 150, 50_150)
 
 
-@pytest.mark.parametrize('fault', ['', 'overshoot', 'exact_gap', 'missing_start', 'gap', 'missing_tail', 'truth_gap'])
+@pytest.mark.parametrize('fault', ['', 'overshoot', 'exact_gap', 'missing_start', 'gap', 'missing_tail',
+                                   'truth_gap', 'between_plan_samples'])
 def test_climb_does_not_imply_positive_altitude_error(fault):
     # 모의 고도는 1m에서 2m로 회복하지만 기준 고도 2.1m보다 계속 낮다.
     times = list(range(1_000_000, 10_000_001, 20_000))
@@ -2059,6 +2111,7 @@ def test_climb_does_not_imply_positive_altitude_error(fault):
     if fault=='gap':del samples[3:6]
     if fault=='missing_tail':del samples[-4:]
     if fault=='truth_gap':times.remove(1_200_000)
+    if fault=='between_plan_samples':times.remove(1_140_000)
     heights = {}
     window = review._back_altitude_window(1., 2.)
     for stamp, height in samples:
@@ -2183,6 +2236,21 @@ def test_back_altitude_boundaries_keep_ros_nanoseconds():
     assert list(heights.values()) == [0, 1, 8_999_999_999]
 
 
+@pytest.mark.parametrize('cutoff, valid', [(None, True), (9.999, False), (10., True)])
+def test_altitude_uses_measurement_time_but_honours_publication_cutoff(cutoff, valid):
+    times = list(range(1_000_000, 10_000_001, 20_000))
+    truth = dict(timestamp=times, timestamp_sample=[t-1_000 for t in times])
+    heights = {t*1000: t/1e6 for t in range(1_000_000, 10_000_000, 100_000)}
+    heights[9_999_000_000] = 9.999
+    def position(i):
+        return [0., 0., truth['timestamp_sample'][i]/1e6]
+    actual = review._back_altitude_error(position, truth, heights, 1., 2., 10., request=cutoff)
+    if valid:
+        assert actual[:2] == pytest.approx((0., 0.))
+    else:
+        assert actual is None
+
+
 @pytest.mark.parametrize('return_time, valid', [(9.995, False), (10., True), (None, True)])
 def test_back_altitude_never_interpolates_through_return_request(return_time, valid):
     times = list(range(1_000_000, 10_000_001, 20_000))
@@ -2235,6 +2303,7 @@ def test_later_height_peak_does_not_replace_the_four_second_comparison(delayed):
     if delayed:
         truth['timestamp_sample'] = times.copy()
         truth['timestamp_sample'][times.index(7_700_000)] -= 1
+        truth['timestamp_sample'][times.index(10_540_000)] -= 3_000
         truth['z'][times.index(7_700_000)] = -1.5  # 4초 전에 측정해 4초 시각에 발행
     truth['z'][times.index(10_540_000)] = -1.197
     truth['z'][times.index(11_700_000)] = -8.0
@@ -2244,7 +2313,7 @@ def test_later_height_peak_does_not_replace_the_four_second_comparison(delayed):
     assert '후방 천이 상승 1.130 m' in summary
     assert '최고점은 회전익 복귀 3.980초 후' in summary
     assert '복귀 4~8초 구간 최고 고도 변화 +1.197 m' in summary
-    assert '복귀 6.840초 후' in summary
+    assert ('복귀 6.837초 후' if delayed else '복귀 6.840초 후') in summary
     assert '8.000 m' not in summary
     # No use of samples after disarming or after an early switch out of MC.
     early = review._back_transition(data, 2_000_000, 10_000_000, truth, estimate, [])
@@ -2369,6 +2438,19 @@ def test_transition_skips_pre_mode_sample_published_at_boundary(topic, boundary,
     assert summary in actual
     if topic == 'vehicle_local_position_groundtruth':
         assert '진입 수평속도 5.00 m/s' in actual
+
+
+@pytest.mark.parametrize('lag_us, label', [(1, '0.001초 미만 전'), (1000, '0.001초 전')])
+def test_recovery_peak_measured_before_mode_change_but_published_at_change(lag_us, label):
+    log, _ = transition_log()
+    truth = log.get_dataset('vehicle_local_position_groundtruth').data
+    i = truth['timestamp'].index(3_700_000)
+    truth['timestamp_sample'] = truth['timestamp'].copy()
+    truth['timestamp_sample'][i] -= lag_us
+    truth['z'][i] -= 4.
+    summary = review.read_log(log).back_transition
+    assert '복귀 시 고도 변화 +0.000 m' in summary
+    assert '최고점은 회전익 복귀 ' + label in summary
 
 
 @pytest.mark.parametrize('raw_skew, expected', [(12_000, '+1.800 m'), (12_001, '미확인')])

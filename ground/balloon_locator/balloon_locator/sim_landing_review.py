@@ -606,6 +606,11 @@ def _back_transition(data, arm, end, truth, estimate, warnings, *, log=None):
             return i
 
         stamps = truth['timestamp']
+
+        def peak_time(i):
+            samples = truth.get('timestamp_sample')
+            return int(samples[i] if samples is not None and samples[i] else stamps[i])
+
         first = first_sample(truth, start)
         recovered = first_sample(truth, stop)
         transition_end = bisect_left(stamps, stop)
@@ -641,7 +646,7 @@ def _back_transition(data, arm, end, truth, estimate, warnings, *, log=None):
         if limit <= confirmed_until and later_start < after and int(stamps[after-1]) >= limit-100_000:
             high = min(range(later_start, after), key=truth['z'].__getitem__)
             height = float(truth['z'][first])-float(truth['z'][high])
-            delay = (int(stamps[high])-stop)/SECOND
+            delay = (peak_time(high)-stop)/SECOND
             later = f'복귀 4~8초 구간 최고 고도 변화 {height:+.3f} m (복귀 {delay:.3f}초 후)'
         drop = float(max(truth['z'][first:transition_end]))-float(truth['z'][first])
         at_mc = '미확인'
@@ -668,8 +673,11 @@ def _back_transition(data, arm, end, truth, estimate, warnings, *, log=None):
                 if (set(valid[first:last]) == {1} and len(set(resets[first:last])) == 1
                         and all(map(math.isfinite, vz[first:last]))):
                     climb = f"{max(0., -float(min(vz[first:last]))):.2f} m/s"
-        offset = int(stamps[peak])-stop
-        when = '시점' if not offset else f'{abs(offset)/SECOND:.3f}초 {"후" if offset > 0 else "전"}'
+        offset = peak_time(peak)-stop
+        when = '시점'
+        if offset:
+            elapsed = '0.001초 미만' if abs(offset) < 1000 else f'{abs(offset)/SECOND:.3f}초'
+            when = elapsed + (' 후' if offset > 0 else ' 전')
         # EKF도 같은 반열린 구간에서만 짝짓고, 하나의 표본으로 두 시각의 변화를 추정하지 않는다.
         ekf = estimate['timestamp']
         left = first_sample(estimate, start)
@@ -1290,11 +1298,15 @@ def _command_speed(window, stamp):
     return math.hypot(*point) if point is not None else None
 
 
-def _transition_lateral_change(position, times, axis, front, fw):
+def _transition_lateral_change(position, truth, axis, front, fw):
     """전방 천이 시작과 고정익 진입 시각에 맞춘 모의 위치의 횡변위."""
+    window = _reference_window(truth, _ros_time_us(front), _ros_time_us(fw))
+    if window is None:
+        return None
+    left, times = window
     offsets = []
     for stamp in (front, fw):
-        point = _vector_at(position, times, stamp)
+        point = _vector_at(lambda i: position(left+i), times, stamp)
         if point is None:
             return None
         offsets.append(sum(v*n for v,n in zip(point,axis)))
@@ -1309,24 +1321,48 @@ def _velocity_available(truth, window, *, exact_start=False):
             and all(len(set(truth.get(k, ())[resets])) == 1 for k in ('vxy_reset_counter','vz_reset_counter')))
 
 
+def _reference_window(truth, start, end):
+    """보간에 필요한 시작 인덱스와 측정 시각(µs)을 반환한다. 기본 SITL은 발행 시각을 쓴다."""
+    published = truth.get('timestamp', ())
+    raw = truth.get('timestamp_sample')
+    if raw is not None and len(raw) != len(published):
+        return None
+    times = raw if raw is not None and any(raw) else published
+    left = max(0, bisect_right(published, start)-1)
+    right = bisect_left(published, end)
+    # 끝 시각에 발행된 표본이 더 일찍 측정됐다면 다음 측정까지 필요하다.
+    while right < len(times) and 0 < times[right] < end:
+        right += 1
+    if right >= len(times) or left > right or times[left] > start:
+        return None
+
+    def continuous(stamps):
+        return all(0 < int(b)-int(a) <= 2*MAX_SKEW_US for a, b in pairwise(stamps))
+
+    stamps = published[left:right+1]
+    if not continuous(stamps):
+        return None
+    if times is not published:
+        samples = times[left:right+1]
+        if not continuous(samples) or any(s <= 0 or not 0 <= int(t)-int(s) <= MAX_SKEW_US
+                                          for t, s in zip(stamps, samples)):
+            return None
+        left = bisect_right(times, start, left, right+1)-1
+    return left, times[left:right+1]
+
+
 def _front_transition_speeds(truth, front, fw):
     """전방 천이 시작과 고정익 진입에서 각각 지면 기준 속도 벡터를 보간한다."""
-    times = truth['timestamp']
     start_us = _ros_time_us(front)
-    left = bisect_right(times, start_us)-1
-    end_us = _ros_time_us(fw)
-    right = bisect_left(times, end_us)
-    if (left < 0 or right == len(times)
-            or not _velocity_available(truth, slice(left, right+1), exact_start=times[left] == start_us)):
+    window = _reference_window(truth, start_us, _ros_time_us(fw))
+    if window is None:
         return '미확인'
-    # 두 모드 전환 시각에 표본이 정확히 있어도 그 사이의 기록이 끊겼을 수 있다.
-    try:
-        _coverage(list(map(int, times[left:right+1])), start_us, end_us, 2*MAX_SKEW_US)
-    except ValueError:
+    left, times = window
+    if not _velocity_available(truth, slice(left, left+len(times)), exact_start=times[0] == start_us):
         return '미확인'
 
     def velocity(i):
-        return [float(truth[k][i]) for k in ('vx', 'vy', 'vz')]
+        return [float(truth[k][left+i]) for k in ('vx', 'vy', 'vz')]
 
     start = _vector_at(velocity, times, front)
     end = _vector_at(velocity, times, fw)
@@ -1589,12 +1625,18 @@ def _back_altitude_error(position, truth, heights, back, mc, arrival, *, request
         _coverage(list(heights), window.start, window.stop, 200_000_000)
     except ValueError:
         return None
-    times = truth['timestamp']
+    published = truth['timestamp']
     # 최초 도달까지는 _reference_position에서 검증했다. 이후 보간에 쓰는 표본까지 이어서 확인한다.
-    boundary = bisect_right(times, _ros_time_us(arrival))-1
-    last = bisect_left(times, next(reversed(heights))/1000)
+    boundary = bisect_right(published, _ros_time_us(arrival))-1
+    support = _reference_window(truth, next(iter(heights))/1000, next(reversed(heights))/1000)
+    if support is None:
+        return None
+    first, times = support
+    last = first+len(times)-1
+    if request is not None and published[last] > _ros_time_us(request):
+        return None
     if last > boundary:
-        if boundary < 0 or last == len(times):
+        if boundary < 0:
             return None
         spacing = _position_spacing(truth, boundary, last+1, include_z=True)
         if spacing is None or spacing >= EXIT_DISTANCE_M:
@@ -1602,7 +1644,7 @@ def _back_altitude_error(position, truth, heights, back, mc, arrival, *, request
     low = high = None
     mc_ns = round(mc*1e9)
     for t, height in heights.items():
-        point = _vector_at(position, times, t/1e9, until=request)
+        point = _vector_at(lambda i: position(first+i), times, t/1e9)
         if point is None or height is None:
             return None
         error = point[2]-height
@@ -1620,27 +1662,27 @@ def _in_fixed_wing(stamp, fw, back):
 
 def _early_return_rise(world, truth, takeoff, request):
     """검사면 판정 전 귀환 요청부터 6초 동안의 모의 상승폭과 최고점까지 걸린 시간."""
-    times = truth.get('timestamp', ())
     start = _ros_time_us(request)
     end = start+6*SECOND
-    left, right = bisect_right(times, start)-1, bisect_left(times, end)
-    if left < 0 or right >= len(times):
+    support = _reference_window(truth, start, end)
+    if support is None:
         return None
+    left, times = support
     # 보간에 쓰는 양 바깥 표본의 유효성과 기준 재설정도 확인한다.
-    position = _reference_position(world, truth, takeoff, int(times[right])/SECOND)
+    last_publication = truth['timestamp'][left+len(times)-1]
+    position = _reference_position(world, truth, takeoff, int(last_publication)/SECOND)
     if position is None:
         return None
-    try:
-        _coverage(list(map(int, times[left:right+1])), start, end, 2*MAX_SKEW_US)
-    except ValueError:
-        return None
-    first = _vector_at(position, times, request)
-    last = _vector_at(position, times, request+6.)
+    def sample(i):
+        return position(left+i)
+
+    first = _vector_at(sample, times, request)
+    last = _vector_at(sample, times, request+6.)
     if first is None or last is None:
         return None
     peak, when = first[2], start
-    for i in range(left+1, right):
-        height = position(i)[2]
+    for i in range(1, len(times)-1):
+        height = sample(i)[2]
         if height > peak:
             peak, when = height, int(times[i])
     if last[2] > peak:
@@ -1670,7 +1712,7 @@ def _review_reference(world, truth, cycle, plan, gate, takeoff, arrival, exit_sa
     if position:
         parts.append('실행 월드 SHA-256 일치')
     if cycle is not None and position and valid:
-        shift = _transition_lateral_change(position, truth['timestamp'], plan['gate']['right_world'], front, fw)
+        shift = _transition_lateral_change(position, truth, plan['gate']['right_world'], front, fw)
         parts.append('전방 천이 중 횡변위 미확인' if shift is None else f'전방 천이 중 횡변위 {shift:+.3f} m')
         parts.append('전방 천이 모의 3축 속력 ' + _front_transition_speeds(truth, front, fw))
         if arrival is not None:
