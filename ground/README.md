@@ -337,7 +337,7 @@ UI 녹화용 토픽별 JSONL은 다른 형식입니다. 임의로 지정한 ULog
 - 검사면 통과는 카메라로 확정한 가상 사각형과 PX4 추정 위치 선분의 교차 판정입니다. 시간은 이륙 단계 진입부터 계산하고 속력은 같은 지점의 3축 속도 크기입니다.
 - 검사면 너비·높이와 기체 반경은 양수여야 합니다. 교차 선분을 기록했다면 양 끝에서 면까지의 부호 있는 거리, 선분 길이, 교차 비율과 월드 교차점을 원시 위치에서 다시 계산해 대조합니다.
 - 관제는 300ms 이내에 검사면 양쪽에서 측정한 위치로 정방향 교차를 확인합니다. 면 위에 표본이 하나 있으면 그 위치·시각·속력을 쓰고, `fraction`은 두 측정 시각 사이에서 해당 표본의 시간 비율입니다. 면 위에 서로 다른 시각의 표본이 연속되면 통과를 인정하지 않습니다. 종료 후 모의 위치도 같은 원칙으로 평가합니다.
-- `events.json`의 `checkpoint.stamp`는 교차 시각입니다. 이 사건의 바깥쪽 `stamp`가 있으면 반대편 위치가 처음 확인된 관제 주기와 대조합니다. 영상이나 센서가 전달되는 동안 두 시각에는 차이가 생길 수 있습니다.
+- `events.json`의 `checkpoint.stamp`는 교차 시각입니다. 면 위의 측정 시각 또는 두 측정 사이에서 보간한 시각으로 복원하고, 교차 시각과 이륙 후 경과 시간을 각각 정수 나노초로 대조합니다. 사건 바깥쪽의 `stamp`는 반대편 위치를 처음 확인한 관제 주기와 비교합니다. 이 두 시각은 다를 수 있습니다.
 - 검사면이 기록된 경우 관측 당시 제어기의 `own_pose_source`와 `feedback_source`, 종료 보고의 위치 출처가 모두 PX4 EKF인지 확인합니다. 경로와 보고서의 비접촉 조건·거리 추정 방식이 일치하고, 검사면 판정의 출처와 각 통과 표시가 원시 위치로 다시 계산한 결과에 맞아야 합니다. 필수 출처가 빠진 옛 기록은 대조 불가로 표시합니다.
 - ‘모의 교차’는 ULog의 모의 위치로 계산한 교차 시각입니다. 같은 구간에서 3축 속도 성분을 보간해 ‘모의 3축 속력’을 구합니다. 전방 천이 시작이나 교차 시각에 표본이 정확히 있으면 직전 표본과 수평·수직 속도 리셋 횟수를 비교합니다. 기준이 바뀌었거나 속도 자료가 불충분하면 위치 판정은 유지하고 해당 속력만 미확인으로 표시합니다.
 - 횡오차는 진행 방향을 바라볼 때 왼쪽이 양수입니다. 기존 `right_world` 필드의 값은 월드 +Z와 진행 방향의 외적입니다. 종료 후 검사는 축 방향과 부호를 대조합니다. 기존 수치와 절댓값을 쓰는 통과 판정은 유지합니다.
@@ -345,7 +345,7 @@ UI 녹화용 토픽별 JSONL은 다른 형식입니다. 임의로 지정한 ULog
 - ‘전방 천이 중 횡변위’와 ‘전방 천이 모의 3축 속력’은 전방 천이 시작과 고정익 진입을 비교합니다. 횡변위는 두 위치의 차이를 횡축에 투영한 값입니다. 속력은 시작 → 진입 순서로 표시합니다. 해당 시각에 표본이 없으면 양쪽 간격이 24ms 이하일 때만 성분별로 보간합니다. 속도 유효성이 없거나 속도 기준이 재설정되면 속력 비교를 보류합니다.
 - 전방 천이 중에는 [MAVLink 수신부](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/mavlink/mavlink_receiver.cpp#L1131-L1143)와 [PX4 내부 작업](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/flight_mode_manager/FlightModeManager.cpp#L337-L361)이 모두 `trajectory_setpoint`를 발행할 수 있습니다. [200ms 간격의 로그](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/logger/logged_topics.cpp#L131)에 수평속도가 빠진 행이 있어도 그 비율로 통신 손실률이나 [위치제어기 입력](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/mc_pos_control/MulticopterPositionControl.cpp#L438-L455) 비율을 계산할 수 없습니다.
 - 이 속력은 지면 기준입니다. [PX4 테일시터](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/vtol_att_control/tailsitter.cpp#L337-L354)는 고정익 전환 시 피치와, 사용 가능한 경우 보정 대기속도(`VT_ARSP_TRANS`)를 확인합니다. 지면 기준 속력과 보정 대기속도는 다를 수 있습니다.
-- `EKF−계획`과 `모의−계획`은 각각 검사면에서의 3축 속력과 계획 곡선의 교차 속력 차이입니다. 계획 교차점의 위치와 방향도 대조합니다.
+- `EKF−계획`과 `모의−계획`은 각각 검사면에서의 3축 속력과 계획 곡선의 교차 속력 차이입니다. `target_is_pass_through_gate=true`인 계획은 교차 시각·위치·속력이 모두 있어야 하며 곡선에서 복원한 값과 진행 방향을 대조합니다. 이 표식과 세 값이 모두 없는 과거 기록에서는 계획 속력 비교를 생략합니다.
 - 기체 위치에 맞춰 경로 시각이 진행되므로 경로의 1초와 모의 비행의 1초가 다를 수 있습니다. 기준점이 이동한 평균 속력을 확인하려면 인접한 `desired_position_at_feedback_stamp` 사이 거리의 합을 같은 구간의 `own_stamp` 경과 시간으로 나눕니다. 같은 행의 `desired_velocity`는 명령 시각에 산출한 값입니다.
 - 이 PX4 고정익 모드는 [수평 속도 벡터로 진로를 계산](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/fw_mode_manager/FixedWingModeManager.cpp#L822-L844)하고 [대기속도 목표를 따로 선택](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/fw_lateral_longitudinal_control/FwLateralLongitudinalControl.cpp#L631-L666)합니다. 계획 속력을 기체의 속도 상한으로 해석하면 제동 거리와 비행 범위를 과소평가할 수 있습니다.
 - 감속 거리를 계산한 경로에서는 `post_gate_reserve.speed_m_s`와 관제의 최고 수평속도를 대조합니다. 같은 실행의 ULog가 있으면 이륙 단계부터 종료까지 모의 수평속도도 확인합니다. 초과·기록 불일치·관측 공백은 전체 충족에서 제외하며 검사면 판정은 유지합니다. 검사면의 3축 속력과 감속 계산의 수평속도는 별개의 값입니다.
@@ -434,7 +434,9 @@ VTOL 호버 표본은 회전익 모드를 뜻합니다. 상승 중에도 이 값
 - [기체축 잔차](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/msg/ControlAllocatorStatus.msg#L7-L9)는 지령값에서 배분값을 뺀 값입니다. Z축 잔차가 양수면 배분값이 지령값보다 작습니다. 기체가 기울면 Z축과 지면 수직 방향이 달라집니다.
 - 배분 불일치 표본의 Z축 잔차 부호와 채널별 출력 하한 건수, 정규화한 3축 잔차의 최대 크기와 최초 발생 시각을 표시합니다. 여러 채널이 동시에 하한에 닿을 수 있습니다. 불일치가 두 번 이상이면 첫·마지막 시각도 표시합니다. 이 값으로 실제 추력(N)이나 상승 원인을 확정할 수 없습니다.
 - [PX4가 직전 추력 지령을 유지할 수 있는 초기 50ms](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/vtol_att_control/tailsitter.cpp#L315-L322)를 살펴볼 수 있도록 첫 후방 천이 보고부터 50ms 미만의 배분기 0 표본 수와 첫 기록 시차를 표시합니다. 보고 시각은 내부 전환 시각과 다를 수 있습니다. 0개면 초기 상태를 판단할 수 없습니다. 표본이 있어도 표본 사이의 최고값은 알 수 없습니다.
-- 모터 기록이 있으면 같은 50ms 구간에서 `actuator_motors.control[0..3]` 중 하나 이상이 [NaN인 행](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/msg/versioned/ActuatorMotors.msg)과 마지막 NaN 이후 네 채널에서 처음 유한값을 관측한 시각을 표시합니다. 0도 유한값입니다. 모든 시차는 `vtol_vehicle_status`의 첫 후방 천이 보고 기준입니다. FC의 `vehicle_status`에 후방 천이가 처음 기록된 시각도 함께 표시합니다. 같은 발행 시각의 처리 순서, 표본 사이의 상태, 실제 회전 여부는 알 수 없습니다.
+- 모터 명령은 직전 고정익, 후방 천이 첫 50ms, 50ms부터 회전익 복귀 직전까지 세 구간으로 나눕니다. `vtol_vehicle_status`의 보고 시각으로 경계를 잡고 각 구간의 시작은 포함하고 끝은 제외합니다. `actuator_motors.control[0..3]` 중 하나 이상이 [NaN인 행](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/msg/versioned/ActuatorMotors.msg)을 한 번씩 세며 0은 유한값입니다. 첫 50ms에는 마지막 NaN 뒤 네 채널이 모두 유한한 첫 표본과 FC의 후방 천이 보고 시차도 표시합니다.
+- [PX4 배분기가 명령을 기록하는 방식](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/control_allocator/ControlAllocator.cpp#L669-L684)상 NaN 행 수만으로 실제 회전 여부나 정지 시간을 알 수 없습니다. 표본이 없으면 0건으로 해석하지 않습니다.
+- 배분기 시각이 중복되거나 역전되면 집계는 보류합니다. 시각과 행 수가 일치하는 판정 열에서 천이 중 관측된 불일치 경고는 유지합니다. 추력 잔차가 손상돼도 유효한 토크와 출력 채널의 상·하한 동시 발생 건수는 표시합니다.
 - 배분기 1의 토크 신호는 별도로 표시합니다. `CA_SV_CS_COUNT`가 0개인 모의 모델에서도 토크 배분 불일치가 기록될 수 있습니다. 이 값으로 실제 조종면이나 모터 고장을 판정할 수 없습니다. 설정 개수가 확인되지 않거나 천이 종료 전 변경됐다면 개수는 미확인입니다.
 - 로터 토크 배분이 어긋나면 후방 천이 시작부터 첫 불일치까지의 시간과 불일치 시점에 네 로터 중 서로 다른 채널이 상한과 하한에 동시에 닿은 행 수를 표시합니다.
 - 각 배분기의 표본이 0.3초 넘게 끊기면 해당 구간의 비율은 보류합니다. 잔차나 출력 채널이 손상돼도 유효한 추력·토크 배분 불일치 경고는 유지합니다. 표본 비율은 포화 지속시간을 의미하지 않습니다.
@@ -446,7 +448,7 @@ PX4 기록기 구독 한도에 걸린 메시지가 ULog에 남으면 경고합�
 기록에 `vehicle_command`가 있으면 시동부터 해제 직전까지의 자동 착륙 모드 요청 수와 첫 착륙 모드 표본보다 늦은 요청 수를 표시합니다. 첫 표본과 같은 시각의 요청은 선후를 알 수 없어 따로 표시합니다.
 요청 수는 전환 성공 횟수와 다릅니다. [MAVROS 2.16.0의 SetMode](https://github.com/mavlink/mavros/blob/2.16.0/mavros/src/plugins/sys_status.cpp#L1503-L1536)는 메시지를 전송하면 응답합니다.
 이때 `Unexpected command 176, result 0`이 보일 수 있습니다. [PX4는 모드 메시지를 명령 176으로 처리](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/mavlink/mavlink_receiver.cpp#L930-L954)하고, [MAVROS 명령 플러그인](https://github.com/mavlink/mavros/blob/2.16.0/mavros/src/plugins/command.cpp#L201-L222)은 대기 목록에 없는 응답에 이 경고를 남깁니다. [결과 0은 승인](https://mavlink.io/en/messages/common.html#MAV_RESULT_ACCEPTED)이며, 실제 전환은 `vehicle_status.nav_state`로 확인합니다.
-테일시터 SITL에서 정상 귀환 후 착륙할 때는 같은 유효한 FC 상태에서 전송을 반복하지 않습니다. 새 상태와 명시적 정지, 전송 실패, 상태 만료는 별도로 처리합니다.
+테일시터 SITL에서 정상 귀환 후 착륙할 때는 같은 유효한 FC 상태에서 전송을 반복하지 않습니다. 새로 수신한 상태가 여전히 `OFFBOARD`라면 PX4의 첫 착륙 모드 표본보다 늦게 재요청이 기록될 수 있습니다. 관제 기록의 `fcu_state_stamp`와 `autopilot_mode`를 함께 확인하세요. 명시적 정지, 전송 실패, 상태 만료는 별도로 처리합니다.
 모드 표본이 빠져도 고정익 계통 이상 신호는 따로 확인합니다.
 시각 순서나 표본 수가 맞지 않으면 이상 신호의 발생 구간을 미확인으로 표시합니다.
 PX4 SITL의 한 번의 시동, 공중 상태, 연속 자동 착륙, 착륙 감지와 시동 해제가 모두 있는 기록을 대상으로 합니다.

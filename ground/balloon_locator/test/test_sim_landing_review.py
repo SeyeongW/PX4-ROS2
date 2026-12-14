@@ -17,6 +17,7 @@ from balloon_locator import sim_landing_review as review
     ('attitude_type', 2, '쿼터니언'), ('attitude_vector', 2, '기수축'),
     ('curve', 0, 'EKF−계획 +8.625 m/s'),
     ('curve_missing', 2, '계획 교차'), ('curve_speed', 2, '계획 교차'),
+    ('curve_missing_all', 2, '계획 교차'),
     ('curve_time', 2, '계획 교차'), ('curve_offset', 2, '계획 교차'),
     ('curve_type', 2, '계획 교차'), ('curve_reverse', 2, '계획 교차 방향'),
     ('event_before', 2, '교차 판정 시각'), ('event_late', 2, '교차 판정 시각'),
@@ -51,6 +52,10 @@ from balloon_locator import sim_landing_review as review
     ('return_rejected', 1, '현지 비상착륙 전환'),
     ('local_flag', 1, '현지 비상착륙 전환'),
     ('wrong_speed', 2, '검사면 원시 표본'), ('wrong_side', 2, '검사면 원시 표본'),
+    ('crossing_early_ns', 2, '검사면 원시 표본'),
+    ('on_plane_late_ns', 2, '검사면 원시 표본'),
+    ('crossing_roundoff', 0, '검사면 통과'),
+    ('wrong_elapsed_ns', 2, '검사면 수치'),
     ('missing_radius', 2, '기체 반경'), ('zero_radius', 2, '기체 반경'),
     ('segment_full', 0, '검사면 통과'), ('segment_partial', 2, '교차 선분'),
     ('segment_point', 2, '교차 선분'), ('segment_fraction', 2, '교차 선분'),
@@ -135,6 +140,10 @@ def write_mission(tmp_path, defect=''):
     if defect=='crossing_flag_type':checkpoint['passed']=1
     if defect=='bad_speed':checkpoint['speed_m_s']=True
     if defect=='wrong_speed':checkpoint['speed_m_s']=12.
+    if defect in ('crossing_early_ns', 'on_plane_late_ns', 'crossing_roundoff'):
+        delta = {'crossing_early_ns': -1e-9, 'on_plane_late_ns': 1e-9, 'crossing_roundoff': -1e-14}[defect]
+        checkpoint.update(stamp=10.05+delta, elapsed_since_takeoff_s=.05+delta)
+    if defect=='wrong_elapsed_ns':checkpoint['elapsed_since_takeoff_s']+=1e-9
     if defect=='wrong_side':checkpoint['lateral_offset_m']=-.08
     if defect.startswith('segment_'):
         checkpoint.update(previous_plane_distance_m=-.7125,current_plane_distance_m=.7125,
@@ -369,6 +378,10 @@ def write_mission(tmp_path, defect=''):
         gate.update(planned_crossing_time_s=1., planned_crossing_world=[0.,0.,2.],
                     planned_crossing_speed_m_s=5.625)
         if defect == 'curve_missing': del gate['planned_crossing_world']
+        if defect == 'curve_missing_all':
+            plan['target_is_pass_through_gate'] = True
+            for key in ('planned_crossing_time_s', 'planned_crossing_world', 'planned_crossing_speed_m_s'):
+                del gate[key]
         if defect == 'curve_speed': gate['planned_crossing_speed_m_s'] = 14.25
         if defect == 'curve_time': gate['planned_crossing_time_s'] = .9
         if defect == 'curve_type': gate['planned_crossing_time_s'] = True
@@ -1766,6 +1779,9 @@ def test_motor_commands_use_publication_time_and_only_the_four_rotors(case, expe
     result = review.read_log(log)
     assert expected in result.back_transition
     assert 'FC 후방 천이 첫 표본 +20ms' in result.back_transition
+    if case in ('dense', 'unused', 'sparse'):
+        hits = int(case == 'dense')
+        assert f'직전 고정익 NaN {hits}/1행 · 진입 50ms부터 복귀 전 NaN {hits}/1행' in result.back_transition
     assert '후방 천이 추력 배분 불일치' in result.warnings
     assert result.disarmed_s == 3.
 
@@ -1782,6 +1798,22 @@ def test_sparse_motor_sample_does_not_indicate_coverage_at_mode_change():
     assert '첫 50ms 1행 · NaN 0행 · 첫 명령 표본 +48ms' in detail
     assert '마지막' not in detail
     assert '첫 50ms 0행' in review._motor_entry(data, 2_700_000, 2_748_000)
+
+
+@pytest.mark.parametrize('fault', ['none', 'before', 'early', 'later', 'unknown_fw'])
+def test_motor_windows_exclude_adjacent_modes_and_keep_independent_counts(fault):
+    data = sample()
+    motors = dict(timestamp=[99, 100, 149, 150, 50_149, 50_150, 60_000, 60_001])
+    for i in range(4):
+        motors[f'control[{i}]'] = [math.nan, 0., 0., math.nan, 0., 0., math.nan, math.nan]
+    if fault in ('before', 'early', 'later'):
+        motors['control[1]'][{'before': 2, 'early': 3, 'later': 5}[fault]] = math.inf
+    data['actuator_motors'] = motors
+    text = review._motor_entry(data, 150, 60_001, fw_start=None if fault == 'unknown_fw' else 100)
+    assert '직전 고정익 ' + ('미확인' if fault in ('before', 'unknown_fw') else 'NaN 0/2행') in text
+    assert '모터 명령 ' + ('미확인' if fault == 'early' else '첫 50ms 2행 · NaN 1행') in text
+    assert '진입 50ms부터 복귀 전 ' + ('미확인' if fault == 'later' else 'NaN 1/2행') in text
+    assert '진입 50ms부터 복귀 전 표본 없음' in review._motor_entry(data, 150, 50_150)
 
 
 @pytest.mark.parametrize('fault', ['', 'overshoot', 'exact_gap', 'missing_start', 'gap', 'missing_tail', 'truth_gap'])
@@ -2156,8 +2188,11 @@ def test_torque_residuals_use_their_own_allocator_and_keep_raw_warnings(secondar
 
 
 @pytest.mark.parametrize('upper,row,joint', [(2, 2, True), (4, 2, False), (2, 3, False)])
-def test_rotor_torque_timing_and_coincident_limits(upper, row, joint):
+@pytest.mark.parametrize('broken_thrust', [False, True])
+def test_rotor_torque_timing_and_coincident_limits(upper, row, joint, broken_thrust):
     log, rotors = transition_log()
+    if broken_thrust:
+        rotors['unallocated_thrust[2]'][3] = float('nan')
     rotors['torque_setpoint_achieved'] = [0, 1, 0, 1, 1, 1, 0]
     rotors['actuator_saturation[3]'][2] = -2
     rotors[f'actuator_saturation[{upper}]'][row] = 2
@@ -2165,6 +2200,33 @@ def test_rotor_torque_timing_and_coincident_limits(upper, row, joint):
     assert '토크 배분 불일치 1/5' in result.back_transition
     assert '첫 로터 토크 불일치 +200ms' in result.back_transition
     assert ('토크 불일치 중 상·하한 동시 1행' in result.back_transition) == joint
+    assert ('추력 배분 미확인' in result.back_transition) == broken_thrust
+
+
+@pytest.mark.parametrize('fault', ['duplicate_end', 'reversed', 'outside_only', 'short'])
+def test_unordered_allocation_keeps_only_time_matched_warnings(fault):
+    _, data = transition_log()
+    data['torque_setpoint_achieved'] = [0, 1, 0, 1, 1, 1, 0]
+    if fault == 'reversed':
+        data['timestamp'][2:4] = data['timestamp'][2:4][::-1]
+    else:
+        for col in data.values():
+            col.append(col[-1])  # 회전익 복귀 시각은 비교 구간에서 제외
+    if fault == 'outside_only':
+        for field in ('thrust_setpoint_achieved', 'torque_setpoint_achieved'):
+            data[field][1:3] = [1, 1]
+    elif fault == 'short':
+        data['torque_setpoint_achieved'].pop()
+    for surfaces in (False, True):
+        warnings = []
+        text = review._allocation_summary(data, 2_700_000, 3_700_000, warnings, surfaces=surfaces)
+        assert '토크 배분 미확인' in text and '표본' not in text
+        expected = []
+        if not surfaces and fault != 'outside_only':
+            expected.append('후방 천이 추력 배분 불일치')
+        if fault in ('duplicate_end', 'reversed'):
+            expected.append('후방 천이 배분기 1 토크 배분 불일치' if surfaces else '후방 천이 토크 배분 불일치')
+        assert warnings == expected
 
 
 @pytest.mark.parametrize('damaged', ['unallocated_thrust[2]', 'actuator_saturation[3]',

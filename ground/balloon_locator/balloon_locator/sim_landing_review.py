@@ -416,16 +416,22 @@ def _allocation_summary(stream, start, stop, warnings, *, surfaces=False):
     unknown = '토크 배분 미확인' if surfaces else '추력 배분 미확인 · 토크 배분 미확인'
     try:
         stamps = _times({'timestamp': stream['timestamp']})
+    except (LookupError, TypeError, OverflowError):
+        return unknown
+    except ValueError:
+        # 순서가 깨진 기록은 정렬하거나 집계하지 않고, 구간 안의 원시 경고만 확인한다.
+        stamps, times = stream['timestamp'], None
+    else:
         lo, hi = bisect_left(stamps, start), bisect_left(stamps, stop)
         times = stamps[lo:hi]
-    except (LookupError, TypeError, ValueError, OverflowError):
-        return unknown
 
     def column(key):
         # 원본 길이를 먼저 확인하고 천이 구간만 한 번씩 파이썬 값으로 읽는다.
         values = stream[key]
         if len(values) != len(stamps):
             raise ValueError('표본 누락')
+        if times is None:
+            return [v for t, v in zip(stamps, values) if start <= t < stop]
         part = values[lo:hi]
         return part.tolist() if hasattr(part, 'tolist') else part
 
@@ -443,6 +449,8 @@ def _allocation_summary(stream, start, stop, warnings, *, surfaces=False):
     thrust_flags, missed = (None, None) if surfaces else misses('thrust_setpoint_achieved', '추력')
     torque_label = '배분기 1 토크' if surfaces else '토크'
     torque_flags, torque = misses('torque_setpoint_achieved', torque_label)
+    if times is None:
+        return unknown
     axes = _checked_residuals(column, thrust_flags, warnings, 'thrust', '추력')
     # 토크 잔차 세 열이 모두 없는 옛 로그에 한해 기록된 판정만 집계한다.
     has_torque = any(f'unallocated_torque[{k}]' in stream for k in range(3))
@@ -465,13 +473,14 @@ def _allocation_summary(stream, start, stop, warnings, *, surfaces=False):
         torque_text += f' · 첫 로터 토크 불일치 +{(times[torque[0]]-start)/1000:g}ms'
     try:
         channels = [column(f'actuator_saturation[{k}]') for k in range(4)]
-        if (missed is None or axes is None
-                or any(value not in (-2, -1, 0, 1, 2) for ch in channels for value in ch)):
+        if any(value not in (-2, -1, 0, 1, 2) for ch in channels for value in ch):
             raise ValueError('invalid allocation data')
-        lower = sum(any(ch[i] == -2 for ch in channels) for i in missed)
         if torque:
             joint = sum({-2, 2} <= {ch[i] for ch in channels} for i in torque)
             torque_text += f' · 토크 불일치 중 상·하한 동시 {joint}행'
+        if missed is None or axes is None:
+            return f'추력 배분 미확인 · {torque_text}'
+        lower = sum(any(ch[i] == -2 for ch in channels) for i in missed)
         per_channel = '/'.join(str(sum(int(ch[i] == -2) for i in missed)) for ch in channels)
         positive = sum(axes[2][i] > 0 for i in missed)
         negative = sum(axes[2][i] < 0 for i in missed)
@@ -492,7 +501,7 @@ def _allocation_summary(stream, start, stop, warnings, *, surfaces=False):
             f'기체 Z 잔차 양수 {positive}건·음수 {negative}건 · {timing}{torque_text}')
 
 
-def _motor_entry(data, start, stop):
+def _motor_entry(data, start, stop, *, fw_start=None):
     """천이 보고와 같은 발행 시계를 쓴다. NaN 표본 사이의 지속 시간은 추정하지 않는다."""
     motors = data.get('actuator_motors')
     if motors is None:
@@ -507,28 +516,38 @@ def _motor_entry(data, start, stop):
         times = _times(motors)
         channels = [motors[f'control[{i}]'] for i in range(4)]
         lo = bisect_left(times, start)
-        hi = bisect_left(times, min(start+BACK_ENTRY_US, stop), lo)
-        text = f'첫 50ms {hi-lo}행'
-        if lo == hi:
-            return prefix + text
-        nan_rows = 0
-        last = None
-        for i in range(lo, hi):
-            values = [channel[i] for channel in channels]
-            if any(map(math.isinf, values)):
-                return prefix + '미확인'
-            if any(map(math.isnan, values)):
-                nan_rows += 1
-                last = i
-        text += f' · NaN {nan_rows}행'
-        if last is not None:
-            after = f'+{(times[last+1]-start)/1000:g}ms' if last+1 < hi else '미확인'
-            text += f' · 마지막 +{(times[last]-start)/1000:g}ms · 이후 4채널 유한 {after}'
-        if times[lo] != start:
-            text += f' · 첫 명령 표본 +{(times[lo]-start)/1000:g}ms'
-        return prefix + text
+        end = bisect_left(times, stop, lo)
+        hi = bisect_left(times, start+BACK_ENTRY_US, lo, end)
     except (LookupError, TypeError, ValueError, OverflowError):
         return prefix + '미확인'
+
+    def window(left, right, *, entry=False):
+        if left == right:
+            return '첫 50ms 0행' if entry else '표본 없음'
+        count, last = 0, None
+        try:
+            rows = zip(*(channel[left:right] for channel in channels))
+            for i, values in enumerate(rows, left):
+                if any(map(math.isinf, values)):
+                    return '미확인'
+                if any(map(math.isnan, values)):
+                    count += 1
+                    last = i
+        except (TypeError, ValueError, OverflowError):
+            return '미확인'
+        if not entry:
+            return f'NaN {count}/{right-left}행'
+        text = f'첫 50ms {right-left}행 · NaN {count}행'
+        if last is not None:
+            after = f'+{(times[last+1]-start)/1000:g}ms' if last+1 < right else '미확인'
+            text += f' · 마지막 +{(times[last]-start)/1000:g}ms · 이후 4채널 유한 {after}'
+        if times[left] != start:
+            text += f' · 첫 명령 표본 +{(times[left]-start)/1000:g}ms'
+        return text
+
+    before = '미확인' if fw_start is None else window(bisect_left(times, fw_start, 0, lo), lo)
+    return (prefix + window(lo, hi, entry=True) + f' · 직전 고정익 {before}'
+            f' · 진입 50ms부터 복귀 전 {window(hi, end)}')
 
 
 def _transition_allocation(data, log, start, stop, warnings):
@@ -564,15 +583,17 @@ def _back_transition(data, arm, end, truth, estimate, warnings, *, log=None):
             return unknown
         start, stop = rows[lo][0], rows[hi][0]
         allocation = _transition_allocation(data, log, start, stop, warnings)
-        allocation += _motor_entry(data, start, stop)
         # Mode timestamps measure the reported interval, not aerodynamic trim.
         entry = lo-1
         while entry and rows[entry-1][1] == 4:
             entry -= 1
         duration = '미확인'
+        fw_start = None
         if (entry and rows[entry-1][1] == 1
                 and all(rows[i][0]-rows[i-1][0] <= VTOL_MAX_GAP_US for i in range(entry, lo))):
-            duration = f'{(start-rows[entry][0])/SECOND:.3f}초'
+            fw_start = rows[entry][0]
+            duration = f'{(start-fw_start)/SECOND:.3f}초'
+        allocation += _motor_entry(data, start, stop, fw_start=fw_start)
         # Use the same peak window as the project log, including the transient
         # just after mode change. Both heights use the simulator peak time.
         stamps = truth['timestamp']
@@ -928,11 +949,14 @@ def _check_crossing(gate, checkpoint, samples):
                 or any(not _finite(checkpoint.get(k)) or abs(checkpoint[k]-crossing[k]) > 1e-6 for k in segment)):
             raise ValueError('검사면 교차 선분 누락 또는 원시 표본과 불일치')
     fraction = crossing['fraction']
+    # 실행기와 같은 순서로 보간한 뒤 고정익 구간 판정과 같은 ns 단위로 비교한다.
+    stamp = plane['own_stamp'] if plane else a['own_stamp']+fraction*(b['own_stamp']-a['own_stamp'])
     speed = (math.hypot(*plane['velocity']) if plane else
              math.hypot(*(v0+fraction*(v1-v0) for v0,v1 in zip(a['velocity'],b['velocity']))))
-    values = dict(stamp=a['own_stamp']+fraction*dt, speed_m_s=speed,
+    values = dict(speed_m_s=speed,
                   lateral_offset_m=crossing['lateral_offset_m'],vertical_offset_m=crossing['vertical_offset_m'])
-    if (crossing['passed'] != (checkpoint['outcome']=='passed')
+    if (_ros_elapsed(stamp, checkpoint['stamp']) != 0
+            or crossing['passed'] != (checkpoint['outcome']=='passed')
             or any(checkpoint.get(k) is not crossing[k] for k in ('valid','crossed','passed','missed'))
             or any(not math.isclose(value,checkpoint[k],abs_tol=1e-6,rel_tol=0.) for k,value in values.items())):
         raise ValueError('검사면 원시 표본과 보고값 불일치')
@@ -953,7 +977,7 @@ def _planned_crossing_speed(plan):
 
     gate = plan['gate']
     keys = ('planned_crossing_time_s', 'planned_crossing_world', 'planned_crossing_speed_m_s')
-    if not any(k in gate for k in keys):
+    if plan.get('target_is_pass_through_gate') is not True and not any(k in gate for k in keys):
         return None
     t, point, speed = (gate.get(k) for k in keys)
     if not (_finite(t) and _finite(plan.get('duration_s')) and 0 < t < plan['duration_s']
@@ -1897,7 +1921,7 @@ def review_mission(path, *, truth=None, airborne_cycle=None, px4_times=None):
         keys = ('stamp','elapsed_since_takeoff_s','speed_m_s','lateral_offset_m','vertical_offset_m')
         if not (_finite(start[0]) and all(_finite(gate.get(k)) for k in keys)
                 and _in_ros_interval(gate['stamp'], start[0], previous['stamp']) and gate['speed_m_s'] >= 0
-                and math.isclose(gate['stamp']-start[0],gate['elapsed_since_takeoff_s'],abs_tol=1e-6)):
+                and _ros_elapsed(gate['stamp']-start[0], gate['elapsed_since_takeoff_s']) == 0):
             raise ValueError('검사면 수치 또는 시간 오류')
         arrival = [e.get('stamp') for e in events if e.get('phase')=='arrived']
         if (report.get('arrived') is not bool(arrival) or len(arrival)>1
