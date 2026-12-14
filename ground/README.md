@@ -344,8 +344,10 @@ UI 녹화용 토픽별 JSONL은 다른 형식입니다. 임의로 지정한 ULog
 - 고정익 구간은 진입 시각을 포함하고 후방 천이 시작 시각을 제외합니다. 관제·모의 교차 시각 모두 나노초 단위로 비교합니다.
 - ‘전방 천이 중 횡변위’와 ‘전방 천이 모의 3축 속력’은 전방 천이 시작과 고정익 진입을 비교합니다. 횡변위는 두 위치의 차이를 횡축에 투영한 값입니다. 속력은 시작 → 진입 순서로 표시합니다. 해당 시각에 표본이 없으면 양쪽 간격이 24ms 이하일 때만 성분별로 보간합니다. 속도 유효성이 없거나 속도 기준이 재설정되면 속력 비교를 보류합니다.
 - 전방 천이 중에는 [MAVLink 수신부](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/mavlink/mavlink_receiver.cpp#L1131-L1143)와 [PX4 내부 작업](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/flight_mode_manager/FlightModeManager.cpp#L337-L361)이 모두 `trajectory_setpoint`를 발행할 수 있습니다. [200ms 간격의 로그](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/logger/logged_topics.cpp#L131)에 수평속도가 빠진 행이 있어도 그 비율로 통신 손실률이나 [위치제어기 입력](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/mc_pos_control/MulticopterPositionControl.cpp#L438-L455) 비율을 계산할 수 없습니다.
+- `recovery`에서 200ms 기록 제한을 해제해도 모든 발행이 저장되지는 않습니다. 이 빌드의 `trajectory_setpoint`는 [가장 최근 값 하나를 보관](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/platforms/common/uORB/uORBDeviceNode.hpp#L225-L236)합니다. [기록기](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/logger/logger.cpp#L444-L464)와 위치제어기가 서로 다른 시점에 읽으면 사용한 지령이 로그에서 빠지거나, 사용하지 않은 지령이 로그에 남을 수 있습니다.
 - 이 속력은 지면 기준입니다. [PX4 테일시터](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/vtol_att_control/tailsitter.cpp#L337-L354)는 고정익 전환 시 피치와, 사용 가능한 경우 보정 대기속도(`VT_ARSP_TRANS`)를 확인합니다. 지면 기준 속력과 보정 대기속도는 다를 수 있습니다.
 - `EKF−계획`과 `모의−계획`은 각각 검사면에서의 3축 속력과 계획 곡선의 교차 속력 차이입니다. `target_is_pass_through_gate=true`인 계획은 교차 시각·위치·속력이 모두 있어야 하며 곡선에서 복원한 값과 진행 방향을 대조합니다. 이 표식과 세 값이 모두 없는 과거 기록에서는 계획 속력 비교를 생략합니다.
+- `관제 주기 지령`은 모의 기체가 검사면을 지날 때의 관제 속력입니다. 검증한 연속 추종 행의 `stamp`로 `desired_velocity` 세 성분을 보간한 뒤 크기를 구합니다. 정확히 일치하는 행이 없으면 양쪽 간격이 100ms 이하일 때만 표시합니다. `모의−관제`는 같은 시각의 모의 3축 속력에서 이 값을 뺀 차이입니다. MAVROS 전송 및 PX4의 선택 여부는 별도 계측이 필요합니다.
 - 기체 위치에 맞춰 경로 시각이 진행되므로 경로의 1초와 모의 비행의 1초가 다를 수 있습니다. 기준점이 이동한 평균 속력을 확인하려면 인접한 `desired_position_at_feedback_stamp` 사이 거리의 합을 같은 구간의 `own_stamp` 경과 시간으로 나눕니다. 같은 행의 `desired_velocity`는 명령 시각에 산출한 값입니다.
 - 이 PX4 고정익 모드는 [수평 속도 벡터로 진로를 계산](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/fw_mode_manager/FixedWingModeManager.cpp#L822-L844)하고 [대기속도 목표를 따로 선택](https://github.com/PX4/PX4-Autopilot/blob/d6f12ad1c4f70ad3230afd7d86e971421e02fef4/src/modules/fw_lateral_longitudinal_control/FwLateralLongitudinalControl.cpp#L631-L666)합니다. 계획 속력을 기체의 속도 상한으로 해석하면 제동 거리와 비행 범위를 과소평가할 수 있습니다.
 - 감속 거리를 계산한 경로에서는 `post_gate_reserve.speed_m_s`와 관제의 최고 수평속도를 대조합니다. 같은 실행의 ULog가 있으면 이륙 단계부터 종료까지 모의 수평속도도 확인합니다. 초과·기록 불일치·관측 공백은 전체 충족에서 제외하며 검사면 판정은 유지합니다. 검사면의 3축 속력과 감속 계산의 수평속도는 별개의 값입니다.
@@ -392,8 +394,10 @@ UI 녹화용 토픽별 JSONL은 다른 형식입니다. 임의로 지정한 ULog
 - ‘SITL 통신 대기 시간 초과’는 PX4 ULog에 남은 `[simulator_mavlink] poll timeout`의 개수와 첫 모의 시각입니다. Gazebo 콘솔의 같은 사건은 더하지 않습니다. 호스트에서 대기가 길어져도 모의 시계는 멈출 수 있으므로 표본 공백과 ULog 누락 표식은 별도로 확인합니다.
 - 귀환 단계가 시작되거나 원점이 처음 기록된 행부터 종료까지 원점과 수평 거리가 매 행에 있어야 합니다. 원점은 처음 기록된 값을 유지합니다. `return_home_error_m`은 제어 상태 시각의 위치로 계산합니다. `controller_stamp`와 `own_stamp`가 1µs 넘게 다를 때만 `controller_position_world`를 추가해 거리를 대조합니다. 같은 시각에 두 위치가 서로 다르면 오류입니다. 예전 기록에서 시각이 다른데 추가 위치가 없으면 해당 행의 대조를 보류하며, 마지막 행이 이 경우라면 귀환 완료를 인정하지 않습니다.
 - 명령 시각 `stamp`에 대응하는 경로 시간은 `reference_time_s`입니다. 측정 시각 `own_stamp`의 경로 시간은 `trajectory_time_s`입니다. `balloon-sim check`는 측정 위치와 `desired_position_at_feedback_stamp`의 3차원 거리를 `tracking_error_m`와 대조하고 행 수를 표시합니다. 같은 측정 시각에 위치나 속도가 달라지면 오류입니다. 자동 착륙 단계에는 이 경로 오차가 없어 대조 행 수에서 제외됩니다. 예전 기록에서는 두 시간 열이 중복될 수 있습니다.
+- 현행 `measured_EKF_path_progress` 계획은 검사면 교차 전후 0.3초 안의 추종 표본 중 교차 판정 주기까지 검사합니다. 명령 시각의 위치·속도·가속도와 측정 시각의 3축 기준 위치를 각각 곡선에서 다시 구합니다. 측정 시각이 기록된 명령 사이에 있으면 경로 시각도 선형 보간해 대조합니다. 범위 밖으로 외삽하지 않습니다. 출구까지 위치 출처가 없고 계획에 `exit_motion_reserve_s`도 없는 구형 기록은 두 시간 열의 독립 검사를 생략합니다.
 - 착륙 확인 시간이 초과되면 최종 착륙·시동 해제 보고가 있어도 경고를 유지합니다. 한 비행의 관제 기록에 시동 상태가 빠지거나 같은 FC 시각에 상태가 바뀌거나 해제 뒤 재시동하면 기록 오류로 처리합니다. 동일한 해제 상태를 여러 번 받은 경우는 허용합니다.
 - 시뮬 화면과 CSV의 경로 횡오차는 `flight_path_cross_track_error_m`입니다. 기존 `flight_tracking_error_m`은 선행하는 명령 기준점까지의 거리입니다. 자료가 없을 때는 빈칸으로 둡니다.
+- 진행량 상한에 닿으면 현재 진행 구간까지의 3차원 거리에는 진행 방향 오차도 포함됩니다. `tracking_error_exceeded`로 중단되면 해당 주기부터 착륙 행이 기록됩니다. 중단을 판단한 거리·한계·측정 시각은 `events.json`에서 같은 이름의 `action`을 확인하세요. 경로를 투영한 경우 경로 시각과 상한 도달 여부도 남깁니다. `balloon-sim check`에서 ‘추종 오차 중단’으로 표시하며, 예전 기록은 직전 행의 값으로 중단 거리를 추정하지 않습니다.
 - 그래프는 위치·속도·오차 측정이 0.2초, 자세 측정이 0.3초를 넘게 건너뛰면 그 구간의 선을 끊습니다. 경로 명령은 별도 시계로 표시합니다. 원시 데이터는 그대로 둡니다.
 - [비행 기록 그래프](tools/plot_flight_data.py)는 측정값에 `own_stamp`, 자세에 `controller_stamp`, 경로 명령에 `stamp`, 별도 귀환 명령에 `return_setpoint_stamp`를 사용합니다. 귀환 시 [MAVROS 2.16.0의 PositionTarget](https://github.com/mavlink/mavros/blob/2.16.0/mavros_msgs/msg/PositionTarget.msg)에서 무시하도록 표시된 축은 비워 둡니다. 세 속도 성분이 모두 유효할 때만 명령 속력 곡선을 표시합니다.
 
@@ -404,6 +408,9 @@ UI 녹화용 토픽별 JSONL은 다른 형식입니다. 임의로 지정한 ULog
 `vehicle_type`과 천이 플래그는 비행 방식 확인에 사용합니다. 기본 기체와 프로젝트 기체가 같은 형식 번호를 사용하므로 이 검사만으로 두 모델을 구별할 수 없습니다.
 기종 근거와 천이 표본은 착륙 결과와 별도로 표시합니다. 호버 표본만 있으면 천이는 미검증이며, 천이 표본이 있어도 성공 여부는 별도 분석이 필요합니다.
 VTOL 호버 표본은 회전익 모드를 뜻합니다. 상승 중에도 이 값이 기록됩니다. 자동 착륙 모드에 들어가기 직전 5초 동안 시뮬레이터 기준 고도의 최댓값과 최솟값 차이를 함께 표시합니다. 공중 기록이 5초보다 짧으면 고도폭은 미확인입니다. 수평 이동은 이 수치에 포함되지 않습니다.
+
+검사면 판정 전에 귀환하면 요청 시점의 모의 고도를 기준으로 **다음 6초 동안의 최대 상승폭과 최고점까지 걸린 시간**을 표시합니다. 마지막 비행 표본과 첫 자동 착륙 표본 사이에 귀환 요청이 한 번만 있어야 합니다. 같은 실행의 월드와 ULog를 확인할 수 없거나, 위치 표본 간격이 24ms를 넘거나, 위치 기준이 바뀌면 수치 대조를 보류합니다. 이때 귀환과 착륙이 끝나도 코스는 미완주입니다.
+
 후방 천이 진입 속도와 고도는 모드 진입 시점부터 처음 관측한 모의 위치 표본을 기준으로 합니다. 모드 전환보다 위치 표본이 늦으면 `진입 기준 표본 +…ms` 또는 `복귀 기준 표본 +…ms`로 시간차를 표시합니다. 직전 고정익 모드 유지 시간만으로 안정 비행을 판정할 수 없습니다.
 후방 천이 시간은 PX4의 `vtol_vehicle_status`에서 천이 진입부터 회전익 복귀까지 잽니다. [MAVROS의 확장 상태 시각](https://github.com/mavlink/mavros/blob/2.16.0/mavros/src/plugins/sys_status.cpp#L905-L915)은 메시지를 처리할 때 기록하므로 PX4의 모드 변경 시각과 다를 수 있습니다. 최대 하강은 이 구간 안에서 진입 고도보다 가장 많이 내려간 거리입니다.
 천이 시작부터 회전익 복귀 후 4초까지의 최대 상승속도와 최대 상승량을 표시합니다. 그 전에 시동이 해제되거나 다른 비행 모드로 전환되면 직전까지만 계산합니다. NED의 하강속도는 부호를 바꿔 상승속도로 표시합니다. 속도 표본이 무효이거나 속도 기준이 바뀌면 해당 속도는 미확인으로 남깁니다.
