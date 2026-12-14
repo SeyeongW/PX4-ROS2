@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
@@ -20,7 +21,7 @@ from sensor_msgs.msg import Image, JointState
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
-from jol_perception.experiment_ui import Dashboard, ExperimentNode, SessionRecorder
+from jol_perception.experiment_ui import Dashboard, ExperimentNode, SessionRecorder, WorldPlot
 
 
 class ExperimentUITests(unittest.TestCase):
@@ -72,6 +73,23 @@ class ExperimentUITests(unittest.TestCase):
         self.node.receive_packet('flight',String(data=json.dumps(dict(stamp=now,phase='aborted',reason='test'))))
         self.window.refresh_observation(now)
         self.assertFalse(self.window.plot.observation_path)
+
+    def test_expired_flight_completion_is_only_a_previous_report(self):
+        self.fixed_clock(10.)
+        self.packet('flight', stamp=10., phase='complete')
+        self.window.refresh_observation(10.)
+        self.assertEqual(self.window.observer_summary.property('tone'), 'good')
+        self.assertTrue(self.window.observer_summary.text().startswith('비행 완료'))
+        self.fixed_clock(13.)
+        self.window.refresh_observation(13.)
+        for label in (self.window.observer_summary, self.window.observer_detail):
+            self.assertTrue(label.text().startswith('현재 비행 상태 미확인'))
+            self.assertIn('마지막 보고 · 비행 완료', label.text())
+            self.assertEqual(label.property('tone'), 'warning')
+        self.packet('flight', stamp=13., phase='landing')
+        self.window.refresh_observation(13.)
+        self.assertEqual(self.window.observer_summary.property('tone'), 'neutral')
+        self.assertNotIn('비행 완료', self.window.observer_detail.text())
 
     def test_actual_qt_buttons_wait_for_ros_response_and_record_events(self):
         calls = []
@@ -460,6 +478,24 @@ class ExperimentUITests(unittest.TestCase):
         self.assertIn('last_observation_age_s', rows[0])
         self.assertIn('image_exposure_age_s', rows[0])
 
+    def test_recording_rows_do_not_restyle_badge_or_hide_errors(self):
+        window = self.window
+        recorder = Mock(active=True, directory=self.directory.name, rows=1, error='')
+        with patch.object(self.node, 'recorder', recorder):
+            window.refresh_recording()
+            with patch.object(window.record_badge, 'setToolTip') as tooltip:
+                recorder.rows = 2
+                window.refresh_recording()
+                tooltip.assert_not_called()
+                self.assertIn('2행', window.record_label.text())
+            recorder.error = 'test error'
+            window.refresh_recording()
+            self.assertEqual(window.record_badge.property('tone'), 'error')
+            self.assertIn('test error', window.record_label.text())
+            recorder.error = ''
+            window.refresh_recording()
+            self.assertEqual(window.record_badge.property('tone'), 'good')
+
     def test_recorder_creates_distinct_sessions_and_exposes_disk_error(self):
         recorder = SessionRecorder()
         self.assertTrue(recorder.start(self.directory.name, True))
@@ -820,6 +856,59 @@ class StaticFlightUITests(unittest.TestCase):
         self.status(phase='detecting',coordinate_valid=False,camera_centered=False,target_world=None,target_ned=None)
         self.assertFalse(self.window.resume_button.isEnabled())
 
+    def test_static_csv_does_not_mix_tracking_topics_into_the_camera_row(self):
+        self.status(target_stamp=9.8)
+        self.node.packets['tracks'] = dict(stamp=10., tracks=[dict(id=4, position=[0.,1.,2.])])
+        self.node.received['tracks'] = time.monotonic_ns()
+        with patch.object(self.node, 'fusion_packet', wraps=self.node.fusion_packet) as fusion:
+            row = self.node.snapshot()
+        self.assertEqual(row['x_m'], 39.)
+        for name in ('track_count', 'track_stamp', 'tracks_communication_fresh', 'fusion_stamp'):
+            self.assertIsNone(row.get(name), name)
+        fusion.assert_not_called()
+
+    def test_static_csv_separates_world_observation_lock_and_stale_display(self):
+        self.status(target_stamp=9.9)
+        row = self.node.snapshot()
+        self.assertEqual(row['coordinate_frame'], 'world')
+        self.assertIs(row['coordinate_valid'], True)
+        self.assertIs(row['position_observed'], True)
+        self.assertEqual(row['position_stamp'], 9.9)
+        self.assertAlmostEqual(row['position_source_age_s'], .1)
+        self.status(locked=True, target_stamp=8.)
+        row = self.node.snapshot()
+        self.assertIs(row['coordinate_valid'], True)
+        self.assertIs(row['position_observed'], False)
+        self.assertEqual(row['coordinate_reason'], 'locked_snapshot')
+        self.assertEqual(row['position_source_age_s'], 2.)
+        self.assertEqual(row['x_m'], 39.)
+        self.node.received['static_status'] -= int(3e9)
+        row = self.node.snapshot()
+        self.assertIs(row['coordinate_valid'], False)
+        self.assertEqual(row['coordinate_reason'], 'status_stale_or_waiting')
+        self.assertIsNone(row['position_stamp'])
+        self.assertIsNone(row['x_m'])
+        self.status(coordinate_valid=False, locked=True, target_stamp=8.)
+        row = self.node.snapshot()
+        self.assertIs(row['coordinate_valid'], False)
+        self.assertEqual(row['coordinate_reason'], 'measurement_stale_or_invalid')
+        self.assertIsNone(row['position_stamp'])
+
+    def test_static_csv_expires_repeated_stamp_when_simulation_clock_stops(self):
+        self.node.simulation_display = True
+        self.status(locked=True, target_stamp=9.5)
+        self.assertTrue(self.node.snapshot()['coordinate_valid'])
+        self.node._display_samples['static_status'] = (10., time.monotonic_ns() - 3_000_000_000)
+        self.status(locked=True, target_stamp=9.5)
+        self.assertTrue(self.node.state_fresh('static_status'))
+        self.assertFalse(self.node.display_fresh('static_status'))
+        row = self.node.snapshot()
+        self.assertFalse(row['coordinate_valid'])
+        for key in ('x_m', 'ned_x_m', 'drone_x_m', 'position_stamp', 'flight_tracking_error_m'):
+            self.assertIsNone(row[key])
+        self.status(stamp=10.01, locked=True, target_stamp=9.5)
+        self.assertTrue(self.node.snapshot()['coordinate_valid'])
+
     def test_qt_lock_preview_launch_duplicate_abort_and_reset_flow(self):
         calls = []
         self.connect_services(calls)
@@ -917,6 +1006,30 @@ class StaticFlightUITests(unittest.TestCase):
         self.status(phase='preview_ready', locked=True, plan_ready=True, can_launch='true')
         self.assertNotIn('static_status', self.node.packets)
         self.assertFalse(self.window.static_buttons['static_launch'].isEnabled())
+        self.assertEqual(calls, [])
+
+    def test_sim_reset_uses_ground_confirmation_with_an_ekf_height_offset(self):
+        calls = []
+        self.connect_services(calls)
+        self.node.simulation_display = True
+        feedback = dict(phase='aborted', simulation_only=True, flight_backend='mavros_px4',
+                        autopilot_connected=True, armed=False, landed_state=1, can_reset=True,
+                        position_world=[-5., -6., .4076])
+        self.status(**feedback)
+        self.assertTrue(self.window.static_buttons['static_reset'].isEnabled())
+        for mutation in (dict(can_reset=False, position_world=[0., 0., .1]),
+                         dict(can_reset=1, position_world=[0., 0., .1]),
+                         dict(phase='autopilot_landing'), dict(armed=True), dict(landed_state=2),
+                         dict(autopilot_connected=False), dict(controller_ready=False),
+                         dict(own_stamp=9.7), dict(velocity_world=[.16, 0., 0.]),
+                         dict(simulation_only=False), dict(flight_backend='native')):
+            with self.subTest(mutation=mutation):
+                self.status(**dict(feedback, **mutation))
+                self.assertFalse(self.window.static_buttons['static_reset'].isEnabled())
+                self.assertFalse(self.node.static_action_allowed('static_reset'))
+        self.status(**feedback)
+        self.node._display_samples['static_status'] = (10., time.monotonic_ns() - 3_000_000_000)
+        self.assertFalse(self.node.static_action_allowed('static_reset'))
         self.assertEqual(calls, [])
 
     def test_reset_requires_fresh_stationary_ground_pose_and_confirmed_px4_disarm(self):
@@ -1108,6 +1221,57 @@ class StaticFlightUITests(unittest.TestCase):
         self.assertIn('native', self.window.observer_policy.text())
         self.assertIn('ideal_gazebo_self_odometry', self.window.flight_3d.summary.toolTip())
 
+    def test_px4_model_name_comes_from_status(self):
+        for aircraft, vtol, mass, expected in (
+                ('stl_pacer_quad', True, 2., 'STL 테일시터 · 2 kg'),
+                ('stl_pacer_quad', False, 2., 'STL 4로터 · 2 kg'),
+                ('stl_pacer_quad', None, None, 'STL 기체'),
+                ('iris_proxy', False, None, 'Iris 대리 모델'),
+                (None, None, None, '기종 미확인')):
+            self.status(flight_backend='mavros_px4', simulation_only=True, aircraft_type=aircraft,
+                        native_vtol=vtol, simulation_mass_kg=mass)
+            text = self.window.observer_policy.text()
+            self.assertIn('PX4 · MAVROS · '+expected, text)
+            if aircraft != 'iris_proxy':
+                self.assertNotIn('Iris', text)
+
+    def test_stl_vtol_reports_actual_transition_state(self):
+        self.status(phase='spline_tracking', flight_backend='mavros_px4', simulation_only=True,
+                    aircraft_type='stl_pacer_quad', native_vtol=True, vtol_state=2,
+                    autopilot_connected=True, armed=True, autopilot_mode='OFFBOARD')
+        self.assertIn('호버 복귀 중', self.window.observer_policy.text())
+
+    def test_sim_px4_missing_pose_source_keeps_status_without_enabling_actions(self):
+        self.status(phase='autopilot_landing', flight_backend='mavros_px4', simulation_only=True,
+                    aircraft_type='stl_pacer_quad', native_vtol=True, simulation_mass_kg=2.,
+                    autopilot_connected=False, armed=None, own_pose_source=None,
+                    controller_ready=False, emergency_local_landing=True)
+        self.assertIn('static_status', self.node.packets)
+        self.assertIn('연결 두절', self.window.observer_policy.text())
+        self.assertIn('STL 테일시터 · 2 kg', self.window.observer_policy.text())
+        self.assertIn('FC 상태 미확인', self.window.mode_label.text())
+        self.assertIn('비상착륙 요청', self.window.mode_label.text())
+        self.assertEqual(self.window.observation_card.value.text(), '상태 미확인')
+        self.assertIn('미수신', self.window.flight_3d.summary.toolTip())
+        self.assertNotIn('None', self.window.observer_detail.text())
+        self.assertFalse(any(button.isEnabled() for button in self.window.static_buttons.values()))
+        self.assertFalse(self.node.static_actual_path)
+        self.assertTrue(self.window.plot.stale)
+        self.assertIn('과거 궤적', self.window.flight_3d.summary.text())
+        self.assertEqual(self.node.static_launch_block_reason(), 'FC 측위 미수신')
+        self.status(flight_backend='mavros_px4', simulation_only=True, autopilot_connected=True,
+                    own_pose_source='mavros_px4_ekf', controller_ready=True)
+        self.assertFalse(self.window.plot.stale)
+        self.assertNotIn('과거 궤적', self.window.flight_3d.summary.text())
+
+    def test_missing_pose_source_does_not_validate_inconsistent_status(self):
+        for change in (dict(own_pose_source=1), dict(simulation_only=False),
+                       dict(controller_ready=True), dict(can_launch=True), dict(autopilot_connected=True)):
+            data = dict(simulation_only=True, flight_backend='mavros_px4', autopilot_connected=False,
+                        own_pose_source=None, controller_ready=False, can_launch=False)
+            self.status(**dict(data, **change))
+            self.assertNotIn('static_status', self.node.packets)
+
     def test_tailsitter_screen_discloses_reference_model_and_observed_transition(self):
         self.status(phase='spline_tracking',locked=True,plan_ready=True,flight_backend='mavros_px4',
                     aircraft_type='tailsitter20cm_reference',vtol_state=1,armed=True,
@@ -1141,6 +1305,82 @@ class StaticFlightUITests(unittest.TestCase):
         self.assertFalse(self.node.static_actual_path)
         self.status(phase='arming', locked=True, plan_ready=True, position_world=[-5., -6., .1])
         self.assertEqual(list(self.node.static_actual_path), [[-5., -6., .1]])
+
+    def test_unconfirmed_px4_does_not_present_reported_arrival_as_current(self):
+        feedback = dict(phase='arrived', flight_backend='mavros_px4', autopilot_mode='POSCTL')
+        for connection in ({'autopilot_connected': False}, {}):
+            for armed, state in ((True, '무장'), (False, '비무장')):
+                with self.subTest(connection=connection, armed=armed):
+                    self.status(**feedback, **connection, armed=armed)
+                    for label in (self.window.observer_policy, self.window.observation_card.detail,
+                                  self.window.status_detail):
+                        self.assertIn('모드 미확인 · 무장 미확인', label.text())
+                        self.assertIn('보고값 · POSCTL · '+state, label.text())
+                    self.assertEqual(self.window.observation_card.value.text(), '상태 미확인')
+                    for label in (self.window.observer_summary, self.window.mode_label, self.window.observer_policy):
+                        self.assertEqual(label.property('tone'), 'warning')
+                    self.assertNotIn('위치 유지 중', self.window.observer_summary.text())
+        self.status(**feedback, autopilot_connected=True, armed=True)
+        self.assertEqual(self.window.observation_card.detail.text(), 'PX4 · POSCTL · 무장')
+        self.assertEqual(self.window.observation_card.value.text(), '도달 유지')
+        self.assertEqual(self.window.observer_summary.property('tone'), 'good')
+        self.assertEqual(self.window.mode_label.property('tone'), 'good')
+
+    def test_sim_course_arrival_is_a_report_until_postrun_review(self):
+        feedback = dict(phase='arrived', simulation_only=True, flight_backend='mavros_px4',
+                        autopilot_mode='OFFBOARD', autopilot_connected=True, armed=True,
+                        checkpoint={'outcome':'passed'}, locked=True, plan_ready=True)
+        for error in (.20, .32):
+            self.status(**feedback, arrival_error_m=error)
+            for label in (self.window.mode_label, self.window.observer_summary):
+                self.assertIn('출구 도달 보고', label.text())
+                self.assertNotIn('위치 유지 중', label.text())
+                self.assertEqual(label.property('tone'), 'neutral')
+            self.assertEqual(self.window.observation_card.value.text(), '도달 보고')
+        self.status(**dict(feedback,autopilot_connected=False))
+        self.assertEqual(self.window.observation_card.value.text(), '상태 미확인')
+        self.assertNotIn('목표 주변 정지', self.window.mode_label.text())
+        self.assertEqual(self.window.observer_summary.property('tone'), 'warning')
+
+    def test_sim_course_miss_stays_visible_during_return_and_after_landing(self):
+        status = dict(phase='autopilot_landing', simulation_only=True, flight_backend='mavros_px4',
+                      autopilot_mode='OFFBOARD', autopilot_connected=True, armed=True,
+                      reason='checkpoint_missed_return_to_takeoff', checkpoint={'outcome':'missed'})
+        self.status(**status, return_stage='returning')
+        self.assertIn('검사면 미통과', self.window.mode_label.text())
+        self.assertEqual(self.window.observation_card.value.text(), '귀환 중')
+        self.status(**dict(status, phase='aborted', armed=False, landed_state=1,
+                           return_stage='complete', return_landed_at_home=True))
+        self.assertIn('검사면 미통과', self.window.observer_summary.text())
+        self.assertIn('출발점 착륙', self.window.mode_label.text())
+        self.assertEqual(self.window.observation_card.value.text(), '시동 해제')
+        self.status(**status, return_stage='failed_emergency_landing')
+        self.assertIn('귀환 실패', self.window.observer_summary.text())
+        self.assertEqual(self.window.observation_card.value.text(), '귀환 실패')
+
+    def test_sim_landing_timeout_remains_visible_after_disarm_report(self):
+        feedback = dict(phase='aborted', simulation_only=True, flight_backend='mavros_px4',
+                        autopilot_mode='AUTO.LAND', autopilot_connected=True, armed=False,
+                        landed_state=1, return_stage='complete', return_landed_at_home=True)
+        for reason in ('PX4_landing_timeout', 'PX4_landing_timeout_unverified'):
+            self.status(**feedback, reason=reason)
+            for label in (self.window.mode_label, self.window.observer_summary):
+                self.assertIn('착륙 확인 시간 초과', label.text())
+                self.assertIn('시동 해제 보고', label.text())
+                self.assertEqual(label.property('tone'), 'warning')
+            self.assertEqual(self.window.observation_card.value.text(), '시간 초과')
+        self.status(**feedback, reason='PX4_landing_timeout', emergency_local_landing=True)
+        self.assertIn('현지 비상착륙', self.window.mode_label.text())
+        self.assertEqual(self.window.observation_card.value.text(), '비상착륙')
+
+    def test_connected_px4_requires_both_mode_and_arming_to_confirm_arrival(self):
+        for fields, expected in ((dict(armed=True), '모드 미수신 · 무장'),
+                                 (dict(autopilot_mode='POSCTL'), 'POSCTL · 무장 미확인')):
+            with self.subTest(fields=fields):
+                self.status(phase='arrived', flight_backend='mavros_px4', autopilot_connected=True, **fields)
+                self.assertIn(expected, self.window.observation_card.detail.text())
+                self.assertEqual(self.window.observer_summary.property('tone'), 'warning')
+                self.assertEqual(self.window.mode_label.property('tone'), 'warning')
 
     def test_px4_actual_mode_and_arming_remain_visible_during_flight_and_arrival(self):
         calls = []
@@ -1285,6 +1525,277 @@ class StaticFlightUITests(unittest.TestCase):
         self.assertIn('비전 추적 대기', self.window.turret_feedback.text())
         self.status(camera_centered='true', camera_alignment_error_deg=.42, gimbal_tracking=True)
         self.assertNotIn('static_status', self.node.packets)
+
+
+class StaticXYDisplayOfflineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def test_long_static_exit_and_return_remain_inside_plot(self):
+        plot = WorldPlot()
+        plot.static_flight_display = plot.flight_path_display = True
+        plot.stale = False
+        plot.observation_goal = [9., -188., 10.]
+        # 계획 점선을 화면 위쪽에만 두어 아래쪽에서 마름모만 검사한다.
+        plot.observation_path = [[-2., 0., .2], [0., 29., 10.]]
+        plot.actual_path = [[-2., 0., .2], [7., -189., 10.], [-2., 0., .2]]
+        self.addCleanup(plot.close)
+        for width, height in ((300, 135), (640, 480), (360, 720)):
+            plot.resize(width, height)
+            image = plot.grab().toImage()
+            # 목표점 마름모는 중앙에서 아래쪽, 범례보다 위에 있어야 한다.
+            self.assertTrue(any(image.pixelColor(x, y).name() == '#edbd63'
+                                for y in range(height//2+4, height-42)
+                                for x in range(width//2-5, width//2+36)))
+        self.assertEqual(plot.grid_step(), 70)
+        plot.observation_goal = None
+        plot.observation_path = []
+        self.assertEqual(plot.grid_step(), 70)
+        plot.actual_path = [[0.,0.,0.], [-251.,0.,0.], [0.,0.,0.]]
+        self.assertEqual(plot.grid_step(), 90)
+        plot.actual_path = []
+        self.assertEqual(plot.grid_step(), 20)
+
+    def test_static_xy_skips_repeated_frames_but_repaints_changed_inputs(self):
+        plot = WorldPlot()
+        plot.static_flight_display = plot.flight_path_display = True
+        plot.show()
+        self.addCleanup(plot.close)
+        self.app.processEvents()
+        with patch.object(plot, 'update') as update:
+            def check_redraw():
+                update.reset_mock()
+                plot.refresh_static_xy()
+                plot.refresh_static_xy()
+                update.assert_called_once_with()
+
+            check_redraw()
+            plot.stale = False
+            check_redraw()
+            plot.yaw = 25.
+            check_redraw()
+            plot.tracks = [dict(id=1, observed=True, position=[2., 3., 1.])]
+            check_redraw()
+            plot.observation_path = [[0., 0., 0.], [1., 1., 1.], [2., 2., 2.]]
+            plot.observation_goal = [2., 2., 2.]
+            check_redraw()
+            plot.observation_path[1][0] = 3.
+            check_redraw()
+            plot.observation_goal[0] = 4.
+            check_redraw()
+            plot.actual_path = [[0., 0., 0.], [1., 1., 1.]]
+            check_redraw()
+            plot.actual_path[0][1] = 3.
+            check_redraw()
+            plot.hide()
+            update.reset_mock()
+            plot.refresh_static_xy()
+            update.assert_not_called()
+            plot.show()
+            check_redraw()
+
+
+class StaticTakeoffDisplayOfflineTests(unittest.TestCase):
+    """ROS를 초기화하지 않고 실제 표시 메서드에 합성 상태를 전달한다."""
+    def setUp(self):
+        self.node = Mock(packets={}, static_actual_path=[])
+        self.node.state_fresh.return_value = True
+        self.node.display_fresh = self.node.state_fresh
+        self.node.static_launch_block_reason.return_value = ''
+        self.node.control_clients = {'static_launch': Mock()}
+        self.window = Mock(node=self.node,
+                           static_buttons={'static_launch': Mock()},
+                           health_labels={key: Mock() for key in ('tracks', 'camera', 'background')})
+
+    def refresh(self, status):
+        self.node.packets['static_status'] = status
+        Dashboard.refresh_static_flight(self.window, 10.)
+        Dashboard.refresh_static_readouts(self.window, dict(
+            yaw_deg=None, elevation_deg=None, image_exposure_age_s=None))
+
+    def test_static_path_error_is_separate_from_reference_distance_in_card_and_csv(self):
+        self.node.static_flight_mode = True
+        self.node.clocks.return_value = dict(sim_stamp=10.)
+        self.node.joint_stamp = None
+        self.node.display_image.return_value = None
+        self.node.fusion_packet.return_value = {}
+        self.node.parse_errors = {}
+        self.node.age.return_value = 0.
+        status = dict(phase='spline_tracking', stamp=10., tracking_error_m=5.4, path_cross_track_error_m=0.)
+        self.refresh(status)
+        value, detail = self.window.speed_card.update_value.call_args.args
+        self.assertEqual(value, '0.000 m')
+        self.window.speed_card.value.setAccessibleName.assert_called_with('경로 횡오차')
+        self.assertIn('5.400 m', detail)
+        text = self.window.observer_detail.setText.call_args.args[0]
+        self.assertIn('경로 횡오차 0.000 m', text)
+        self.assertIn('기준점 거리 5.400 m', text)
+        row = ExperimentNode.snapshot(self.node)
+        with tempfile.TemporaryDirectory() as directory:
+            recorder = SessionRecorder()
+            self.assertTrue(recorder.start(directory, True))
+            recorder.write('selected_target.csv', row)
+            recorder.close()
+            with (recorder.directory/'selected_target.csv').open() as stream:
+                saved, = csv.DictReader(stream)
+            self.assertEqual(float(saved['flight_tracking_error_m']), 5.4)
+            self.assertEqual(float(saved['flight_path_cross_track_error_m']), 0.)
+        for invalid in (None, True, -1., '5', float('inf'), float('nan')):
+            with self.subTest(invalid=invalid):
+                self.refresh(dict(status, path_cross_track_error_m=invalid))
+                self.assertEqual(self.window.speed_card.update_value.call_args.args[0], '— m')
+                self.assertIsNone(ExperimentNode.snapshot(self.node)['flight_path_cross_track_error_m'])
+                self.refresh(dict(status, tracking_error_m=invalid))
+                self.assertEqual(self.window.speed_card.update_value.call_args.args[0], '0.000 m')
+                self.assertIsNone(ExperimentNode.snapshot(self.node)['flight_tracking_error_m'])
+        # A repeated packet can pass state_fresh even when the simulation clock stalls.
+        self.node.display_fresh = Mock(return_value=False)
+        self.refresh(status)
+        self.assertEqual(self.window.speed_card.update_value.call_args.args[0], '— m')
+        row = ExperimentNode.snapshot(self.node)
+        self.assertIsNone(row['flight_tracking_error_m'])
+        self.assertIsNone(row['flight_path_cross_track_error_m'])
+
+    def test_legacy_reference_distance_never_claims_cross_track_measurement(self):
+        self.refresh(dict(phase='spline_tracking', tracking_error_m=.12))
+        self.window.speed_card.value.setAccessibleName.assert_called_with('기준점 거리')
+        self.assertEqual(self.window.speed_card.update_value.call_args.args[0], '0.120 m')
+        self.assertIn('기준점 거리 0.120 m', self.window.observer_detail.setText.call_args.args[0])
+        self.assertIn('경로 횡오차 — m', self.window.observer_detail.setText.call_args.args[0])
+
+    def test_takeoff_target_uses_reported_height_separate_from_current_altitude(self):
+        for height in (3., 7.):
+            with self.subTest(height=height):
+                self.refresh(dict(phase='takeoff', takeoff_height=height, takeoff_height_m=1.25))
+                self.assertIn(f'초기 수직 이륙 목표 {height:.2f} m',
+                              self.window.observer_detail.setText.call_args.args[0])
+                value, detail = self.window.distance_card.update_value.call_args.args
+                self.assertEqual(value, '1.250 m')
+                self.assertIn(f'초기 수직 이륙 {height:.2f} m', detail)
+                self.window.mode_label.setText.assert_called_with('수직 이륙')
+
+    def test_missing_or_invalid_takeoff_target_has_no_default_height(self):
+        for status in ({}, {'takeoff_height': None}, {'takeoff_height': float('nan')},
+                       {'takeoff_height': float('inf')}, {'takeoff_height': 'invalid'}):
+            with self.subTest(status=status):
+                self.refresh(status)
+                self.assertIn('초기 수직 이륙 목표 — m',
+                              self.window.observer_detail.setText.call_args.args[0])
+                self.assertIn('초기 수직 이륙 — m',
+                              self.window.distance_card.update_value.call_args.args[1])
+                self.assertNotIn('3m', self.window.distance_card.setToolTip.call_args.args[0])
+
+    def test_stale_status_does_not_retain_takeoff_target(self):
+        self.refresh(dict(takeoff_height=7., takeoff_height_m=1.25))
+        self.node.state_fresh.return_value = False
+        self.refresh(dict(takeoff_height=7., takeoff_height_m=1.25))
+        self.assertIn('초기 수직 이륙 목표 — m',
+                      self.window.observer_detail.setText.call_args.args[0])
+        value, detail = self.window.distance_card.update_value.call_args.args
+        self.assertEqual(value, '— m')
+        self.assertIn('초기 수직 이륙 — m', detail)
+
+    def test_sim_abort_is_not_a_landing_confirmation(self):
+        self.node.simulation_display = True
+        feedback = dict(simulation_only=True, phase='aborted', flight_backend='mavros_px4',
+                        autopilot_connected=True, autopilot_mode='AUTO.LAND', armed=False)
+        for fields, label, card in (
+                (dict(flight_backend='native', phase='abort_braking'), '감속', '감속 중'),
+                (dict(flight_backend='native', phase='abort_landing'), '착륙', '착륙 중'),
+                (dict(flight_backend='native'), '비행 중단', '중단'),
+                (dict(armed=True, landed_state=2, reason='PX4_landing_timeout'), '착륙 미확인', '중단'),
+                (dict(landed_state=0), '착륙 미확인', '중단'),
+                (dict(landed_state=True), '착륙 미확인', '중단'),
+                (dict(landed_state=1, armed=True), '시동 유지', '시동 유지'),
+                (dict(landed_state=1), '착륙·시동 해제 보고', '시동 해제'),
+                (dict(landed_state=1, autopilot_connected=False), 'FC 상태 미확인', '상태 미확인')):
+            with self.subTest(fields=fields):
+                self.refresh(dict(feedback, **fields))
+                text = self.window.mode_label.setText.call_args.args[0]
+                self.assertIn(label, text)
+                self.assertNotIn('중단 완료', text)
+                self.assertIn(text, self.window.observer_summary.setText.call_args.args[0])
+                self.assertIn(text, self.window.observer_policy.setText.call_args.args[0])
+                self.assertEqual(self.window.observation_card.update_value.call_args.args[0], card)
+
+    def test_sim_return_progress_failure_and_expired_feedback(self):
+        self.node.simulation_display = True
+        feedback = dict(simulation_only=True, phase='autopilot_landing', flight_backend='mavros_px4',
+                        autopilot_connected=True, autopilot_mode='OFFBOARD', armed=True, landed_state=2)
+        stopped = dict(phase='aborted', armed=False, landed_state=1)
+        rejected = 'user_abort; return_rejected_emergency_local_landing'
+        for fields, label, card in (
+                (dict(return_stage='braking'), '귀환 감속', '감속 중'),
+                (dict(return_stage=None), 'PX4 모드 전환 대기', '전환 대기'),
+                (dict(return_stage='returning'), '귀환 중', '귀환 중'),
+                (dict(return_stage='returning', emergency_local_landing=True, reason='user_abort'),
+                 '현지 비상착륙 요청', '비상착륙'),
+                (dict(stopped, reason='own_or_controller_lost_watchdog_descent'),
+                 '현지 비상착륙 전환 · 착륙·시동 해제 보고', '비상착륙'),
+                (dict(stopped, reason='NED_reference_changed_watchdog_descent', landed_state=2),
+                 '현지 비상착륙 전환 · 착륙 미확인', '비상착륙'),
+                (dict(return_stage='landing', return_home_reached=True), '자동 착륙 모드 확인 대기', '착륙 대기'),
+                (dict(return_stage='landing', return_home_reached=True, autopilot_mode='AUTO.LAND'),
+                 'PX4 자동 착륙', '착륙 중'),
+                (dict(return_stage='failed_emergency_landing'), '귀환 실패', '귀환 실패'),
+                (dict(stopped, return_stage='failed_emergency_landing'), '귀환 실패 · 착륙 위치 미확인', '귀환 실패'),
+                (dict(stopped, return_stage='failed_emergency_landing', return_landed_at_home=False),
+                 '귀환 실패 · 출발점 외 착륙', '귀환 실패'),
+                (dict(stopped, return_stage='failed_emergency_landing', return_landed_at_home=True),
+                 '귀환 실패 · 출발점 착륙', '귀환 실패'),
+                (dict(reason=rejected), '귀환 요청 거부 · 비상 착륙 단계', '귀환 실패'),
+                (dict(stopped, reason=rejected), '귀환 요청 거부 · 착륙·시동 해제 보고', '귀환 실패'),
+                (dict(stopped, reason=rejected+'_other'), '비행 중단', '시동 해제'),
+                (dict(stopped, return_stage='landed_away_from_takeoff', return_landed_at_home=False),
+                 '출발점 외 착륙', '귀환 실패'),
+                (dict(stopped, return_stage='landing_position_unknown', return_landed_at_home=None),
+                 '착륙 위치 미확인', '위치 미확인'),
+                (dict(stopped, return_stage='complete', return_landed_at_home=True), '출발점 착륙', '시동 해제')):
+            with self.subTest(fields=fields):
+                self.refresh(dict(feedback, **fields))
+                self.assertIn(label, self.window.mode_label.setText.call_args.args[0])
+                self.assertEqual(self.window.observation_card.update_value.call_args.args[0], card)
+                if card in ('귀환 실패', '비상착륙'):
+                    self.window.mode_label.setProperty.assert_called_with('tone', 'warning')
+        self.node.display_fresh = Mock(return_value=False)
+        self.refresh(dict(feedback, **stopped, return_stage='complete', return_landed_at_home=True))
+        self.assertEqual(self.window.observation_card.update_value.call_args.args[0], '상태 미확인')
+        self.assertNotIn('출발점 착륙', self.window.mode_label.setText.call_args.args[0])
+        self.assertNotIn('준비 완료', self.window.observer_summary.setText.call_args.args[0])
+        self.assertNotIn('발사 준비', self.window.observer_policy.setText.call_args.args[0])
+
+    def test_sim_path_ignores_out_of_order_replayed_and_expired_samples(self):
+        node = Mock(simulation_display=True, packets={}, received={}, last_ros_stamp=10.,
+                    stale_timeout=1., _display_samples={}, static_actual_path=[])
+        node.recorder.active = False
+        for stamp, pose_stamp, x in ((8., 8., 8), (9.9, 9.85, 1), (9.9, 9.9, 2), (9.85, 9.8, 3),
+                                     (10.2, 10., 4), (9.95, 9.85, 1), (9.96, 9.8, 6), (10., 9.98, 5)):
+            data = dict(stamp=stamp, own_stamp=pose_stamp, phase='autopilot_landing', position_world=[x, 0., 1.],
+                        coordinate_valid=False, locked=True, plan_ready=True, controller_ready=True,
+                        can_launch=False, simulation_only=True)
+            ExperimentNode.receive_packet(node, 'static_status', String(data=json.dumps(data)))
+        self.assertEqual(node.static_actual_path, [[1, 0., 1.], [5, 0., 1.]])
+
+    def test_sim_display_uses_ros_nanoseconds_at_future_boundary(self):
+        node = Mock(simulation_display=True, packets={}, received={}, last_ros_stamp=10.,
+                    stale_timeout=1., _display_samples={})
+        node.recorder.active = False
+        node.clocks.return_value = dict(sim_stamp=10.)
+        node.fresh.return_value = True
+        node.state_fresh.return_value = False
+        for key in ('static_status', 'static_estimate'):
+            packet = dict(phase='detecting', coordinate_valid=False, locked=False, plan_ready=False,
+                          controller_ready=False, can_launch=False)
+            for stamp, expected in ((10.05, True), (10.050000001, False)):
+                with self.subTest(key=key, stamp=stamp):
+                    msg = String(data=json.dumps(dict(packet, stamp=stamp)))
+                    ExperimentNode.receive_packet(node, key, msg)
+                    self.assertEqual(ExperimentNode.display_fresh(node, key), expected)
+                    self.assertEqual(node._display_samples[key][0], 10.05)
+        node.simulation_display = False
+        self.assertFalse(ExperimentNode.display_fresh(node, 'static_status'))
+        node.state_fresh.assert_called_once_with('static_status')
 
 
 if __name__ == '__main__':

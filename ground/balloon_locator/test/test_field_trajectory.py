@@ -22,7 +22,7 @@ def plan():
         home_source='manual_user', frame_id='world_z_up', target_source='camera_size_estimate',
         target_stamp_sec=1234.5, home_world=home, target_world=target,
         local_geometry_ready=True, command_ready=False,
-        plan=build_plan(home, target, takeoff_height=3.)))['plan']
+        plan=dict(build_plan(home, target, takeoff_height=3.), target_world=list(target))))['plan']
 
 
 @pytest.fixture

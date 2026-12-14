@@ -39,6 +39,41 @@ def make_node(monkeypatch, tmp_path):
         rclpy.shutdown()
 
 
+def test_simulation_prepares_inference_before_subscribing_without_a_detection(make_node, monkeypatch):
+    calls = []
+    monkeypatch.setattr(DetectionPipeline, 'warmup', lambda detector: calls.append(detector))
+    make_node()
+    assert calls == []
+    sim = make_node(use_sim_time=True)
+    assert calls == [sim.detector]
+    assert sim.last_stamp_ns is None and sim.last_clock_ns is None
+
+
+def test_only_opt_in_camera_releases_idle_input_and_resubscribes_once(make_node, monkeypatch):
+    def images(node):
+        return [sub for sub in node.subscriptions if sub.msg_type is implementation.Image]
+
+    assert len(images(make_node())) == 1
+    node = make_node(require_output_subscriber=True, detector_backend='opencv')
+    assert images(node) == []
+    counts = [0, 0]
+    monkeypatch.setattr(node.pub, 'get_subscription_count', lambda: counts[0])
+    monkeypatch.setattr(node.aiming_pub, 'get_subscription_count', lambda: counts[1])
+    for index in (0, 1):
+        counts[index] = 1
+        node._sync_image_subscription()
+        active = images(node)
+        assert len(active) == 1
+        counts[:] = [1, 1]
+        node._sync_image_subscription()
+        counts[index] = 0
+        node._sync_image_subscription()
+        assert images(node) == active
+        counts[:] = [0, 0]
+        node._sync_image_subscription()
+        assert images(node) == []
+
+
 @pytest.mark.parametrize('tiles', [False, True])
 @pytest.mark.parametrize('batch', [False, True])
 def test_ros_acquisition_tiles_do_not_enable_static_camera_tracker(make_node, tiles, batch):
@@ -57,7 +92,7 @@ def test_ros_acquisition_tiles_do_not_enable_static_camera_tracker(make_node, ti
     ('yolo_class_id', 1), ('yolo_confidence', .7), ('yolo_imgsz', 960),
     ('yolo_device', '0'), ('yolo_color_candidate_rois', False),
     ('yolo_min_color_fraction', .2), ('yolo_acquisition_tiles', True),
-    ('yolo_batch_rois', True),
+    ('yolo_batch_rois', True), ('require_output_subscriber', True),
     ('hsv_ranges', [0, 100, 60, 10, 255, 255]), ('max_image_age_sec', .2),
 ])
 def test_startup_configuration_cannot_silently_change_without_rebuilding_detector(make_node, name, value):

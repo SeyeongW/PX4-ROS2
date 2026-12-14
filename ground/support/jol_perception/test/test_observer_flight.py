@@ -66,6 +66,16 @@ def test_causal_odometry_defers_future_dds_samples_without_hiding_loss():
     assert causal_odometry(history,21.) is None
 
 
+@pytest.mark.parametrize('stamp,valid', [
+    (10.2,True), (10.2-1e-9,False), (10.4,True), (10.4+1e-9,False),
+    (float('nan'),False), (float('inf'),False),
+])
+def test_causal_odometry_uses_ros_nanosecond_boundary(stamp,valid):
+    from jol_perception.observer_flight import causal_odometry
+    row=dict(stamp=stamp)
+    assert (causal_odometry([row],10.4) is row) is valid
+
+
 def test_plan_no_longer_requires_a_physical_arm():
     data=inputs()
     data['status']['prediction_state']=data['status'].pop('arm_state')

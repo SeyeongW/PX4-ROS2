@@ -7,6 +7,7 @@ through its existing RF owner instead. An accepted ACK and
 a later AUTO.RTL heartbeat are separate evidence; neither proves arrival/landing.
 """
 import argparse
+import re
 import time
 
 from pymavlink.dialects.v20 import common as M
@@ -106,14 +107,17 @@ LEVEL_TIMEOUT_SEC = 40.   # PX4 level calibration normally finishes in a few sec
 class NativeLevelCalibration:
     """One PX4 board-level (accelerometer horizon) calibration; only while the FC reports DISARMED.
 
-    MAV_CMD_PREFLIGHT_CALIBRATION param5=2. PX4 acknowledges the command and then reports
-    '[cal] ... progress', '... done' or '... failed' in STATUSTEXT; done/failed are the result.
+    MAV_CMD_PREFLIGHT_CALIBRATION param5=2.
+    Success requires its ACK, followed by PX4's level-start and level-done texts.
+    COMMAND_ACK/STATUSTEXT have no transaction nonce; one bounded send and exact
+    message ordering reduce ambiguity but do not authenticate delayed FC messages.
     The vehicle must stand still in its reference (hover-level) attitude while it runs.
     """
     def __init__(self, link):
         self.link = link
         self.heartbeat = None
         self.started = self.accepted_at = None
+        self.level_started_at = self.last_received = None
         self.state, self.reason, self.progress = 'idle', '', None
 
     @property
@@ -144,8 +148,12 @@ class NativeLevelCalibration:
         return True
 
     def receive(self, message, now):
+        """Return true only for new ACK/text evidence belonging to this transaction."""
         if (message.get_srcSystem(), message.get_srcComponent()) != (self.link.system_id, self.link.component_id):
-            return
+            return False
+        self.status(now)
+        self.last_received = now
+        before = (self.state, self.accepted_at, self.level_started_at, self.progress)
         kind = message.get_type()
         if kind == 'HEARTBEAT':
             if (message.autopilot != M.MAV_AUTOPILOT_PX4 or message.type not in _VEHICLES
@@ -153,7 +161,7 @@ class NativeLevelCalibration:
                 self.heartbeat = None
                 if self.active and not self.terminal:
                     self.state, self.reason = 'link_lost', 'FC_identity_changed'
-                return
+                return False
             armed = bool(message.base_mode & M.MAV_MODE_FLAG_SAFETY_ARMED)
             self.heartbeat = dict(received=now, armed=armed)
             if armed and self.active and not self.terminal:
@@ -167,22 +175,42 @@ class NativeLevelCalibration:
                     self.accepted_at, self.state = now, 'accepted'
             else:
                 self.state, self.reason = 'rejected', 'FC_result_'+str(message.result)
-        elif kind == 'STATUSTEXT' and self.active and not self.terminal and now > self.started:
+        elif (kind == 'STATUSTEXT' and self.active and not self.terminal
+                and self.accepted_at is not None and now > self.started):
             text = str(getattr(message, 'text', '')).strip().lower()
-            if '[cal]' not in text and 'calibration' not in text:
-                return
-            if 'progress' in text:
-                digits = ''.join(ch for ch in text.split('progress', 1)[1] if ch.isdigit())[:3]
-                if digits:
-                    self.progress = max(0, min(100, int(digits)))
-            elif 'done' in text or 'success' in text:
+            if text == '[cal] calibration started: 2 level':
+                if self.level_started_at is None:
+                    self.level_started_at = now
+            elif text == '[cal] calibration failed: level':
+                self.state, self.reason = 'failed', text
+            elif self.level_started_at is None:
+                return False
+            elif text == '[cal] calibration done: level':
                 self.state, self.progress = 'confirmed', 100
-            elif 'fail' in text or 'cancel' in text:
-                self.state, self.reason = 'failed', text[:120]
+            elif text == '[cal] calibration cancelled':
+                self.state, self.reason = 'failed', text
+            else:
+                progress = re.fullmatch(r'\[cal\] progress <(\d{1,3})>', text)
+                if (progress and 0 <= int(progress[1]) <= 100
+                        and (self.progress is None or int(progress[1]) > self.progress)):
+                    self.progress = int(progress[1])
+        return (kind in ('COMMAND_ACK', 'STATUSTEXT') and
+                before != (self.state, self.accepted_at, self.level_started_at, self.progress))
+
+    def invalidate(self, reason):
+        if self.active and not self.terminal:
+            self.state, self.reason = 'link_lost', reason
 
     def status(self, now):
         if self.active and not self.terminal and now-self.started > LEVEL_TIMEOUT_SEC:
             self.state, self.reason = 'timeout', ('result_unconfirmed' if self.accepted_at is not None else 'ACK_unconfirmed')
+        if self.active and not self.terminal:
+            if now < max(self.started, self.last_received or self.started):
+                self.invalidate('receiver_clock_reversed')
+            elif getattr(self.link.mav, 'portdead', False):
+                self.invalidate('FC_port_closed')
+            elif self.heartbeat is None or not 0. <= now-self.heartbeat['received'] <= 2.:
+                self.invalidate('FC_heartbeat_stale')
         return dict(state=self.state, accepted=self.accepted_at is not None, progress=self.progress,
                     reason=self.reason, terminal=self.terminal, confirmed=self.state == 'confirmed')
 
@@ -212,7 +240,7 @@ def run_radio(settings, device, baud, nonce, action='rtl'):
         confirmed = False
         while True:
             now = time.monotonic()
-            if not confirmed and now >= next_ping:
+            if (not confirmed or action == 'level') and now >= next_ping:
                 link._encoder.ping_send(challenge, 0, preflight.REMOTE_ID, preflight.COMPONENT)
                 next_ping = now+.7
             for _ in range(64):

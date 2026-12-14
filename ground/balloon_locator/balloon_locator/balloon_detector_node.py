@@ -6,16 +6,15 @@ import math
 from pathlib import Path
 import time
 
-import rclpy
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from vision_msgs.msg import Detection2D, Detection2DArray, ObjectHypothesisWithPose
 
-from .balloon_detector import parse_hsv_ranges
+from .balloon_detector import RED_HSV_RANGES, parse_hsv_ranges
 from .detector_backend import DetectionPipeline
-from .ros_utils import image_to_bgr
+from .ros_utils import image_to_bgr, spin_node
 
 
 # Sensor and /clock messages travel independently. This bounds delivery skew,
@@ -29,8 +28,8 @@ DETECTOR_CONFIGURATION_PARAMETERS = (
 
 
 PARAMS = dict(image_topic='/camera/image_raw', detections_topic='/balloon/detections',
-    aiming_topic='/balloon/aiming_target',
-    hsv_ranges=[0, 120, 70, 10, 255, 255, 170, 120, 70, 180, 255, 255],
+    aiming_topic='/balloon/aiming_target', require_output_subscriber=False,
+    hsv_ranges=list(RED_HSV_RANGES),
     min_diameter_px=6.0, max_diameter_px=1000.0, min_circularity=0.6,
     min_fill=0.55, process_scale=0.5, max_detections=3,
     detector_backend='opencv', yolo_model_path='', yolo_class_id=-1,
@@ -61,15 +60,35 @@ class BalloonDetectorNode(Node):
         selected = {name:self.get_parameter(name).value for name in DETECTOR_CONFIGURATION_PARAMETERS}
         if self.detector.backend == 'yolo_opencv':
             selected['yolo_model_path'] = str(Path(selected['yolo_model_path']).expanduser().resolve())
+            if self.get_parameter('use_sim_time').value:
+                started = time.monotonic()
+                self.detector.warmup()
+                self.get_logger().info(f'시뮬 영상 구독 전 모델 준비 {time.monotonic()-started:.3f}초')
         selected['temporal_tracking'] = False  # The ROS camera/gimbal may move.
         self.get_logger().info('DETECTOR_CONFIGURATION ' + json.dumps(selected, allow_nan=False))
         self.last_stamp_ns = None
         self.last_clock_ns = None
+        self.require_output_subscriber = self.get_parameter('require_output_subscriber').value
         self.pub = self.create_publisher(Detection2DArray, str(self.get_parameter('detections_topic').value), 10)
         self.aiming_pub = self.create_publisher(Detection2DArray, str(self.get_parameter('aiming_topic').value), 10)
-        self.create_subscription(Image, str(self.get_parameter('image_topic').value), self._on_image,
-                                 QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self._image_subscription = None
+        self._sync_image_subscription()
+        if self.require_output_subscriber:
+            self.create_timer(.2, self._sync_image_subscription)
         self.add_on_set_parameters_callback(self._validate_parameters)
+
+    def _sync_image_subscription(self):
+        # Only the optional onboard detector can pause. The UI owns its own
+        # image subscription and the ground detector stays connected.
+        needed = (not self.require_output_subscriber or self.pub.get_subscription_count()
+                  or self.aiming_pub.get_subscription_count())
+        if needed and self._image_subscription is None:
+            self._image_subscription = self.create_subscription(
+                Image, self.get_parameter('image_topic').value, self._on_image,
+                QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        elif not needed and self._image_subscription is not None:
+            self.destroy_subscription(self._image_subscription)
+            self._image_subscription = None
 
     def _validate_parameters(self, parameters):
         topics = ('image_topic', 'detections_topic', 'aiming_topic')
@@ -77,7 +96,7 @@ class BalloonDetectorNode(Node):
                    and p.value != self.get_parameter(p.name).value]
         if changed:
             return SetParametersResult(successful=False, reason='topics_require_restart')
-        fixed = (*DETECTOR_CONFIGURATION_PARAMETERS, 'hsv_ranges', 'max_image_age_sec')
+        fixed = (*DETECTOR_CONFIGURATION_PARAMETERS, 'hsv_ranges', 'max_image_age_sec', 'require_output_subscriber')
         changed = [p.name for p in parameters if p.name in fixed
                    and p.value != self.get_parameter(p.name).value]
         return SetParametersResult(successful=not changed,
@@ -95,6 +114,10 @@ class BalloonDetectorNode(Node):
                 or self.last_stamp_ns is not None and stamp_ns <= self.last_stamp_ns):
             return
         self.last_stamp_ns = stamp_ns
+        # A final frame can arrive before the next subscription check.
+        if (self.require_output_subscriber and not self.pub.get_subscription_count()
+                and not self.aiming_pub.get_subscription_count()):
+            return
         started = time.monotonic()
         try:
             frame = image_to_bgr(msg)
@@ -152,17 +175,7 @@ class BalloonDetectorNode(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
-    node = None
-    try:
-        node = BalloonDetectorNode()
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        if node is not None:
-            node.destroy_node()
-        if rclpy.ok():rclpy.shutdown()
+    spin_node(BalloonDetectorNode, args)
 
 
 if __name__ == '__main__':

@@ -281,7 +281,7 @@ def test_parameter_change_cutoff_resets_with_simulation_clock(locator):
 
 
 def test_pending_exposure_waits_for_late_attitude_without_new_frames_starving_it(locator):
-    node,_,_=locator
+    node,_,statuses=locator
     node.pose_source='gimbal'
     def attitude(stamp):
         msg=Vector3Stamped();msg.header.stamp=Time(seconds=stamp).to_msg()
@@ -289,6 +289,7 @@ def test_pending_exposure_waits_for_late_attitude_without_new_frames_starving_it
     attitude(1.9)
     feed(node,2.)
     assert node.reason=='waiting_for_exposure_attitude'
+    assert statuses[-1]['tf_wait']==dict(exposures=0,recovered=0,expired=0,pending=0,discarded=0)
     feed(node,2.1)  # A newer image arrives before the earlier exposure's pose.
     assert node.pending[0].header.stamp==Time(seconds=2.).to_msg()
     attitude(2.05)
@@ -489,16 +490,26 @@ def test_hardware_rejects_intrinsics_from_another_camera_frame(locator):
     assert statuses[-1]['reason'] == 'camera_frame_mismatch'
 
 
-def test_old_dynamic_tf_cannot_be_disguised_as_exposure_time(locator):
+def test_old_dynamic_tf_cannot_be_disguised_as_exposure_time(locator,monkeypatch):
     from tf2_ros import Buffer
+    from balloon_locator import balloon_locator_node as module
     node,points,statuses=locator
     node.tf=Buffer()
+    calls=[]
+    inverse=module.sphere_optical_position
+    def counted(*args):
+        calls.append(args)
+        return inverse(*args)
+    monkeypatch.setattr(module,'sphere_optical_position',counted)
     transform=TransformStamped();transform.header.frame_id='world';transform.child_frame_id='optical'
     transform.header.stamp=Time(seconds=1.1).to_msg();transform.transform.rotation.w=1.
     node.tf.set_transform(transform,'old_gimbal_feedback')
     for stamp in (2.,2.1,2.2):feed(node,stamp)
     assert not points and not statuses[-1]['valid'] and node.est.n==0
     assert statuses[-1]['reason']=='waiting_for_exposure_tf'
+    assert statuses[-1]['tf_wait']==dict(exposures=1,recovered=0,expired=0,pending=1,discarded=0)
+    assert node.skipped['tf']>1 and node.skipped['pending_busy']==2
+    assert not calls
     # A delayed transform completes the first pending exposure, kept within its
     # original deadline instead of being replaced by every newer image.
     for stamp in (1.9,2.1):
@@ -506,7 +517,53 @@ def test_old_dynamic_tf_cannot_be_disguised_as_exposure_time(locator):
         node.tf.set_transform(transform,'delayed_gimbal_feedback')
     node._process_pending();node._publish()
     assert node.est.n==1
+    assert calls and len(calls)==len(set(calls))
     assert statuses[-1]['camera_tf_stamp']==pytest.approx(2.0)
+    assert statuses[-1]['tf_wait']==dict(exposures=1,recovered=1,expired=0,pending=0,discarded=0)
+
+
+def test_waiting_exposure_expires_once_without_counting_retries_as_frames(locator):
+    from tf2_ros import Buffer
+    node,_,statuses=locator
+    node.tf=Buffer()
+    feed(node,2.)
+    for _ in range(5):node._process_pending()
+    assert node.skipped['tf']==6
+    node.get_clock().set_ros_time_override(Time(seconds=3.+node.value('max_measurement_age_sec')))
+    node._process_pending();node._process_pending();node._publish()
+    assert statuses[-1]['tf_wait']==dict(exposures=1,recovered=0,expired=1,pending=0,discarded=0)
+    assert node.skipped['stale']==1 and node.skipped['pending_busy']==0
+    node.reset_observations()
+    node._on_info(camera_info(0.))
+    feed(node,4.+node.value('max_measurement_age_sec'))
+    assert statuses[-1]['tf_wait']==dict(exposures=2,recovered=0,expired=1,pending=1,discarded=0)
+
+
+@pytest.mark.parametrize('outcome',['no_detection','ambiguous_targets','measurement_rejected','reset'])
+def test_tf_wait_discard_is_counted_once_when_pending_exposure_is_cleared(locator,outcome):
+    from tf2_ros import Buffer
+    node,_,statuses=locator
+    if outcome=='measurement_rejected':
+        for i in range(node.est.min_gate_samples,0,-1):feed(node,2.-i*.05)
+    original_tf=node.tf
+    node.tf=Buffer()
+    feed(node,2.,diameter=90.)
+    assert statuses[-1]['tf_wait']['pending']==1
+    if outcome=='reset':
+        node.reset_observations()
+    elif outcome=='measurement_rejected':
+        node.tf=original_tf
+        node._process_pending()
+        assert node.est.rejects==1
+    else:
+        node.get_clock().set_ros_time_override(Time(seconds=2.1))
+        msg=Detection2DArray()
+        msg.header.stamp=node.get_clock().now().to_msg()
+        if outcome=='ambiguous_targets':msg.detections=[Detection2D(),Detection2D()]
+        node._on_det(msg)
+    assert node.reason==outcome and node.pending is None
+    node._publish();node._publish()
+    assert statuses[-1]['tf_wait']==dict(exposures=1,recovered=0,expired=0,pending=0,discarded=1)
 
 
 def test_hardware_camera_time_uncertainty_uses_measured_gimbal_rate(locator):

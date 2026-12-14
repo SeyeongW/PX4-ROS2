@@ -31,6 +31,7 @@ def test_active_execution_uses_its_owner_for_rtl_and_fc_instruments(screen, monk
     now = time.monotonic()
     status = dict(home_packet(), transport='telemetry', ssh_state='disabled',
                   radio_rx_bytes=180, radio_session_confirmed=True)
+    status['global_position'].update(latitude_deg=37.5001, longitude_deg=127.0002)
     calls = []
     execution = SimpleNamespace(running=True, rtl_requested=False, detail='RF 수신',
         status=dict(fc_status=status), received_at=now,
@@ -44,6 +45,8 @@ def test_active_execution_uses_its_owner_for_rtl_and_fc_instruments(screen, monk
         window._refresh_station_status()
         assert window.station_status.horizon.live
         assert window.station_status.values['home_distance'].text() == '24.6 m'
+        assert window.field_map.drone == dict(lat=37.5001, lon=127.0002, heading_deg=3.)
+        assert window.field_map.home == dict(lat=37., lon=127.)
         assert 'RF' in window.station_status.toolTip()
         assert window.station_status.values['pi'].text() == '수신 대기'
         assert ('monitor', True) in calls
@@ -87,7 +90,7 @@ def test_rf_connection_summary_ignores_unused_ssh_clock_and_wifi(screen):
     window.preflight._finished(0, QtCore.QProcess.NormalExit)
     window._refresh_connection_checks()
     assert window.preflight.connection_ready
-    assert '모두 통과' in window.check_summary.text()
+    assert window.check_summary.text() == '마지막 연결 점검 · 수신 확인, 비행 미검증'
     assert window.connection_labels['ssh'].text() == 'SSH 사용 안 함'
 
 

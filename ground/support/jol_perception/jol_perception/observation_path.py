@@ -51,14 +51,19 @@ def _composed_derivative_bounds(points, time_control_points=None):
                 result[i+j] += x*y*math.comb(n, i)*math.comb(m, j)/math.comb(n+m, i+j)
         return result
 
-    def bound(control, depth=6):
-        if depth == 0:
-            return float(np.max(np.linalg.norm(control, axis=1)))
-        left, right = [control[0]], [control[-1]]
-        while len(control) > 1:
-            control = (control[:-1]+control[1:])*.5
-            left.append(control[0]); right.append(control[-1])
-        return max(bound(np.asarray(left), depth-1), bound(np.asarray(right[::-1]), depth-1))
+    def bound(control):
+        # 같은 깊이의 구간들을 한 번에 이등분한다. 구간마다 양쪽 경계를 모두 보존한다.
+        curves = control[None, ...]
+        for _ in range(6):
+            count, width, axes = curves.shape
+            halves = np.empty((2*count, width, axes), dtype=curves.dtype)
+            for i in range(width):
+                halves[::2, i] = curves[:, 0]
+                halves[1::2, -1-i] = curves[:, -1]
+                if i+1 < width:
+                    curves = (curves[:, :-1]+curves[:, 1:])*.5
+            curves = halves
+        return float(np.max(np.linalg.norm(curves, axis=-1)))
 
     u = (np.array([0., 0., 0., 1., 1., 1.]) if time_control_points is None
          else np.asarray(time_control_points, dtype=float)); v = 1.-u
@@ -108,7 +113,7 @@ def _evaluate(segment, time_s):
     if points.shape != (4, 3) or not np.isfinite(points).all():
         raise ValueError('Segment needs four finite XYZ control points')
     inverse = 1./duration
-    tau = float(np.clip((time_s-start)*inverse, 0., 1.))
+    tau = min(max(float((time_s-start)*inverse), 0.), 1.)
     if 'time_control_points' in segment:
         timing = np.asarray(segment['time_control_points'], dtype=float)
         if (timing.shape != (6,) or not np.isfinite(timing).all()
@@ -119,7 +124,8 @@ def _evaluate(segment, time_s):
             degree = len(timing)-1
             derivatives.append(sum(math.comb(degree,i)*(1.-tau)**(degree-i)*tau**i*x
                                    for i,x in enumerate(timing))*inverse**order)
-            timing = degree*np.diff(timing)
+            if order < 3:
+                timing = degree*np.diff(timing)
         u,du,ddu,dddu = derivatives
     else:
         u = tau**3*(10.-15.*tau+6.*tau**2)
@@ -128,11 +134,11 @@ def _evaluate(segment, time_s):
         dddu = (60.-360.*tau+360.*tau**2)*inverse**3
     v = 1.-u
     delta = np.diff(points, axis=0)
-    second = np.diff(points, n=2, axis=0)
+    second = np.diff(delta, axis=0)
     position = v**3*points[0]+3*v*v*u*points[1]+3*v*u*u*points[2]+u**3*points[3]
     first = 3*(v*v*delta[0]+2*v*u*delta[1]+u*u*delta[2])
     curvature = 6*(v*second[0]+u*second[1])
-    third = 6*np.diff(points, n=3, axis=0)[0]
+    third = 6*(second[1]-second[0])
     return dict(time_s=float(time_s), phase=segment['phase'], position=position.tolist(),
                 velocity=(first*du).tolist(), acceleration=(curvature*du**2+first*ddu).tolist(),
                 jerk=(third*du**3+3*curvature*du*ddu+first*dddu).tolist())

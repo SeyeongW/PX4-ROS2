@@ -1073,11 +1073,31 @@ def test_ack_timeout_releases_pending_without_fake_ack_and_ignores_late_ack(link
             link.receive(ack(M.MAV_CMD_COMPONENT_ARM_DISARM, M.MAV_RESULT_IN_PROGRESS), now)
         feedback = link.feedback(now)
     assert not feedback['pending_control_command'] and feedback['command_error']
-    actual_ack = 12.04 if progress_ack else before
+    # IN_PROGRESS proves receipt, not a final disposition of the ARM request.
+    actual_ack = before
     assert feedback['last_control_finished'] >= 13.04 and feedback['last_control_ack'] == actual_ack
     assert not link.receive(ack(M.MAV_CMD_COMPONENT_ARM_DISARM), now+.01)
     assert link.feedback(now+.01)['last_control_ack'] == actual_ack
     assert link.send_command(DISARM, now+.02)
+
+
+@pytest.mark.parametrize('event,command', [
+    (OFFBOARD, M.MAV_CMD_DO_SET_MODE), (ARM, M.MAV_CMD_COMPONENT_ARM_DISARM),
+    (DISARM, M.MAV_CMD_COMPONENT_ARM_DISARM),
+])
+def test_progress_reply_is_not_final_control_ack(link, event, command):
+    establish(link)
+    previous = link.feedback(10.02)['last_control_ack']
+    assert link.send_command(event, 10.04)
+    assert link.receive(ack(command, M.MAV_RESULT_IN_PROGRESS), 10.06)
+    feedback = link.feedback(10.06)
+    assert feedback['pending_control_command']
+    assert feedback['last_control_ack'] == previous
+    assert not feedback['mode_ack']
+    assert link.receive(ack(command), 10.08)
+    feedback = link.feedback(10.08)
+    assert feedback['last_control_ack'] == 10.08
+    assert feedback['pending_control_command']  # A new state observation is still required.
 
 
 @pytest.mark.parametrize(('system', 'component'), [(0, 1), (1, 0), (256, 1), (1, 256), (True, 1)])

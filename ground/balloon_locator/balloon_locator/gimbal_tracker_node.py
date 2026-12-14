@@ -10,13 +10,13 @@
 import math
 import time
 
-import rclpy
 from geometry_msgs.msg import Vector3, Vector3Stamped
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from std_msgs.msg import Bool, Float32
 from vision_msgs.msg import Detection2DArray
 
+from .ros_utils import spin_node
 from .gimbal_configuration import TRACKER_DEFAULTS, tracker_configuration_errors
 
 
@@ -253,16 +253,7 @@ class GimbalTrackerNode(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args)
-    node = GimbalTrackerNode()
-    try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+    spin_node(GimbalTrackerNode, args)
 
 
 if __name__ == '__main__':

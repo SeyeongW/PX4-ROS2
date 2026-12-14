@@ -1,0 +1,14 @@
+newmtl rubber
+Ka 0.289 0.258 0.251
+Kd 0.289 0.258 0.251
+illum 1
+
+newmtl straight
+Ka 0.477 0.207 0.17
+Kd 0.477 0.207 0.17
+illum 1
+
+newmtl paint
+Ka 0.82 0.80 0.76
+Kd 0.82 0.80 0.76
+illum 1

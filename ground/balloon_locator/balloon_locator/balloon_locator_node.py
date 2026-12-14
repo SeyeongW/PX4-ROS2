@@ -14,7 +14,6 @@ from collections import deque
 from functools import lru_cache
 
 import numpy as np
-import rclpy
 from geometry_msgs.msg import PointStamped, PoseWithCovarianceStamped, Vector3Stamped
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.duration import Duration
@@ -27,6 +26,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener, StaticTransformBroadcaster
 from vision_msgs.msg import Detection2DArray
 
+from .ros_utils import spin_node
 from .geometry import (calibrated_intrinsics, focal_px, gimbal_to_azel,
                        ned_from_cam, sphere_optical_position,
                        _sphere_measurement_covariance)
@@ -108,7 +108,9 @@ class BalloonLocatorNode(Node):
         self.pending=None;self.measurement=None;self.last_seen_stamp=None;self.last_clock=None
         self.last_published_stamp=None;self.revision=None;self.reason='waiting_for_detection'
         self.calibration_change_stamp=None
-        self.skipped=dict(no_att=0,range=0,small=0,stale=0,invalid=0,tf=0)
+        self.skipped=dict(no_att=0,range=0,small=0,stale=0,invalid=0,tf=0,pending_busy=0)
+        self.tf_wait=dict(exposures=0,recovered=0,expired=0)
+        self.pending_waited_for_tf=False
         self.pub_pt=self.create_publisher(PointStamped,self.value('position_topic'),10)
         self.pub_est=self.create_publisher(PoseWithCovarianceStamped,'/balloon/estimate',10)
         self.pub_vel=self.create_publisher(Vector3Stamped,'/balloon/estimated_velocity',10)
@@ -301,8 +303,11 @@ class BalloonLocatorNode(Node):
             # An exposure needs a later pose sample for interpolation. Replacing
             # it on every image can starve estimation when telemetry arrives late.
             self._process_pending()
-            if self.pending is not None:return  # One bounded wait, no image queue.
+            if self.pending is not None:
+                self.skipped['pending_busy']+=1
+                return
         self.pending=(msg,time.monotonic())
+        self.pending_waited_for_tf=False
 
     @staticmethod
     def _matrix(transform):
@@ -340,6 +345,7 @@ class BalloonLocatorNode(Node):
         msg,received=self.pending;stamp_ns=Time.from_msg(msg.header.stamp).nanoseconds;stamp=stamp_ns*1e-9
         age=self.value('max_measurement_age_sec')
         if current-stamp>age or time.monotonic()-received>age:
+            if self.pending_waited_for_tf:self.tf_wait['expired']+=1
             self.pending=None;self.reason='stale_detection';self.skipped['stale']+=1;return
         if stamp>current:return
         if self.measurement and (stamp-self.measurement['stamp']>age
@@ -365,6 +371,12 @@ class BalloonLocatorNode(Node):
             width,height=(self.info['width'],self.info['height']) if self.info else (int(self.value('image_width')),int(self.value('image_height')))
             if min(u-diameter/2,v-diameter/2)<0 or u+diameter/2>width or v+diameter/2>height:
                 raise ValueError('clipped_detection')
+            # A delayed transform leaves this exposure pending. Avoid repeating
+            # calibration hashing and the sphere inverse on each timer tick.
+            origin_world=tf_stamp=None
+            if self.pose_source=='tf':
+                rotation,origin_world,tf_stamp=self._tf_pose(msg.header.frame_id,stamp)
+                old_rotation,old_origin,_=self._tf_pose(msg.header.frame_id,stamp-.02)
             calibration=dict(info=self.info,pose_source=self.pose_source,geometry_model='known_sphere_perspective',
                 zoom=self.zoom if intrinsics is None else None,
                 configuration={name:self.value(name) for name in CALIBRATION_PARAMETERS})
@@ -382,13 +394,10 @@ class BalloonLocatorNode(Node):
             if rng>self.value('max_range_m'):
                 self.skipped['range']+=1;raise ValueError('target_out_of_range')
             alignment=math.degrees(math.acos(np.clip(optical[2]/rng,-1.,1.)))
-            timing=np.zeros((3,3));origin_world=None;tf_stamp=None
             if self.pose_source=='tf':
-                rotation,origin_world,tf_stamp=self._tf_pose(msg.header.frame_id,stamp)
                 world=origin_world+rotation@optical
                 enu_ned=np.array([[0.,1.,0.],[1.,0.,0.],[0.,0.,-1.]])
                 optical_to_ned=enu_ned@rotation;pos=enu_ned@world
-                old_rotation,old_origin,_=self._tf_pose(msg.header.frame_id,stamp-.02)
                 # Differentiate the same measured optical lever, including both
                 # camera-origin motion and image-pose timing during a slew.
                 motion=(origin_world-old_origin+(rotation-old_rotation)@optical)/.02
@@ -422,6 +431,7 @@ class BalloonLocatorNode(Node):
             common=optical_to_ned@common@optical_to_ned.T
             common+=np.eye(3)*self.value('extrinsic_translation_std_m')**2
             if self.est.update(pos,random,systematic_covariance=common,stamp=stamp):
+                if self.pending_waited_for_tf:self.tf_wait['recovered']+=1
                 self.measurement=dict(stamp=stamp,received=received,bbox=[u-diameter/2,v-diameter/2,diameter,diameter],
                     image_size=[int(width),int(height)],camera_centered=alignment<=self.value('center_tolerance_deg'),
                     alignment_error_deg=alignment,camera_origin_world=origin_world.tolist() if origin_world is not None else None,
@@ -434,8 +444,13 @@ class BalloonLocatorNode(Node):
             self.pending=None
         except TransformException as te:
             self.reason='waiting_for_exposure_tf';self.skipped['tf']+=1
-            if self.skipped['tf']<=3 or self.skipped['tf']%200==0:
-                self.get_logger().warn(f'LOC_TF_FAIL: {te} (sim_t={current:.2f} tf_skips={self.skipped["tf"]})')
+            if not self.pending_waited_for_tf:
+                self.pending_waited_for_tf=True
+                self.tf_wait['exposures']+=1
+                if self.tf_wait['exposures']==1 or self.tf_wait['exposures']%100==0:
+                    self.get_logger().warn(f'LOC_TF_WAIT: {te} (sim_t={current:.2f} tf_waits={self.skipped["tf"]} '
+                        f'exposures={self.tf_wait["exposures"]} recovered={self.tf_wait["recovered"]} '
+                        f'expired={self.tf_wait["expired"]} pending_busy={self.skipped["pending_busy"]})')
         except (ValueError,TypeError,KeyError,np.linalg.LinAlgError) as error:
             self.reason=str(error);self.pending=None;self.skipped['invalid']+=1
 
@@ -464,9 +479,13 @@ class BalloonLocatorNode(Node):
                 vv.vector.x,vv.vector.y,vv.vector.z=map(float,vel)
                 self.pub_vel.publish(vv)
             self.last_published_stamp=source_stamp
+        # Only one exposure can remain queued. Account for all other closed
+        # waits without attributing a cause to resets or discarded observations.
+        tf_wait=dict(self.tf_wait,pending=int(self.pending is not None and self.pending_waited_for_tf))
+        tf_wait['discarded']=tf_wait['exposures']-tf_wait['recovered']-tf_wait['expired']-tf_wait['pending']
         status=dict(stamp=current,valid=valid,reason=reason,measurement_stamp=source_stamp,
             measurement_wall_age=wall_age,n=self.est.n,sigma_m=self.est.sigma if self.est.n else None,
-            rejects=self.est.rejects,skipped=self.skipped,zoom=self.zoom,ned=mean.tolist() if mean is not None else None,
+            rejects=self.est.rejects,skipped=self.skipped,tf_wait=tf_wait,zoom=self.zoom,ned=mean.tolist() if mean is not None else None,
             velocity_ned=vel.tolist() if vel is not None else None,
             covariance=cov.tolist() if cov is not None else None,frame_id=self.value('frame_id'),
             calibration_revision=self.revision,calibration_valid=bool(self.value('calibration_valid')),
@@ -480,12 +499,7 @@ class BalloonLocatorNode(Node):
 
 
 def main(args=None):
-    rclpy.init(args=args);node=BalloonLocatorNode()
-    try:rclpy.spin(node)
-    except KeyboardInterrupt:pass
-    finally:
-        node.destroy_node()
-        if rclpy.ok():rclpy.shutdown()
+    spin_node(BalloonLocatorNode, args)
 
 
 if __name__=='__main__':main()

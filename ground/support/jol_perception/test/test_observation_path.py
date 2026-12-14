@@ -4,7 +4,16 @@ import json
 import numpy as np
 import pytest
 
-from jol_perception.observation_path import build_plan, sample_plan
+from jol_perception.observation_path import _composed_derivative_bounds, build_plan, sample_plan
+
+
+def test_subdivision_preserves_all_three_bounds_in_both_directions():
+    # 기존 6회 이등분 결과. 속도·가속도·저크 모두 내부에서 최대인 곡선을 뒤집어 대조한다.
+    points = np.array([[1., 2., 3.], [-3., 3., 4.], [7., -6., 7.], [9., 2., 6.]])
+    timing = np.array([0., .01, .05, .78, .99, 1.])
+    expected = [26.95729415862701, 149.33195469756586, 1374.6350797374803]
+    for xyz, clock in ((points, timing), (points[::-1], 1.-timing[::-1])):
+        np.testing.assert_allclose(_composed_derivative_bounds(xyz, clock), expected, rtol=1e-11)
 
 
 def test_takeoff_then_rising_curve_reaches_exact_goal_and_survives_json():

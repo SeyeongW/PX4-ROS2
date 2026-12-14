@@ -33,6 +33,26 @@ def complete_good_window(widget, p=None):
     assert widget.states['fc']['state'] == 'ok'
 
 
+@pytest.mark.parametrize('change,state', [('fault', 'fault'), ('critical', 'fault'),
+    ('charging', 'unknown'), ('unmeasured', 'unknown'), ('stale', 'unknown'), ('invalid', 'unknown')])
+def test_primary_battery_evidence_can_revoke_healthy_sensor_immediately(app, change, state):
+    widget = AirframeStatusWidget()
+    complete_good_window(widget)
+    p = packet()
+    p['battery'] = dict(age_sec=.1, voltage_v=12., current_a=1., remaining_pct=80)
+    p['battery_status'] = dict(age_sec=.1, charge_state=1, fault_bitmask=0)
+    if change == 'fault': p['battery_status']['fault_bitmask'] = 4
+    if change == 'critical': p['battery_status']['charge_state'] = 3
+    if change == 'charging': p['battery_status']['charge_state'] = 7
+    if change == 'unmeasured': p['battery'] = dict(age_sec=.1, voltage_v=None, current_a=None, remaining_pct=None)
+    if change == 'invalid': p['battery'] = dict(age_sec=.1, voltage_v=-1., current_a=None, remaining_pct=101)
+    if change == 'stale': p['battery']['age_sec'] = 6.
+    assert component_states(p, 21., now=21.)['battery']['state'] == state
+    widget.update_status(p, 21., now=21.)
+    assert widget.states['battery']['state'] == state
+    widget.close()
+
+
 def test_ten_second_window_keeps_one_valid_receipt_without_changing_raw_gates():
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     widget = AirframeStatusWidget()
@@ -93,6 +113,23 @@ def test_display_history_never_masks_explicit_change(change):
     assert widget.states['battery']['state'] == ('fault' if change == 'fault' else 'unknown')
     if change == 'failed_RF':
         assert widget.states['radio']['state'] == 'fault'
+    widget.close()
+
+
+@pytest.mark.parametrize('reason', ['missing_timestamp', 'invalid_coordinates', 'invalid_fix',
+                                    'fc_restart_unconfirmed'])
+def test_gps_rejection_cancels_green_history_even_with_fix_type_3(app, reason):
+    widget = AirframeStatusWidget()
+    complete_good_window(widget)
+    p = packet()
+    if reason == 'fc_restart_unconfirmed':
+        p.update(gps=None, home_relative=dict(valid=False, reason=reason))
+    else:
+        p['gps'].update(valid=False, reason=reason)
+    widget.update_status(p, 21., now=21.)
+    assert widget.states['gps']['state'] == 'unknown'
+    widget.update_status(None, None, now=30.)
+    assert widget.states['gps']['state'] == 'unknown'
     widget.close()
 
 

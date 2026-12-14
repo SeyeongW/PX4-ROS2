@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
 import signal
 import subprocess
 import sys
@@ -18,6 +19,7 @@ import cv2
 import rclpy
 import yaml
 
+from .balloon_detector import RED_HSV_RANGES
 from .gazebo_scene import GROUND_CAMERA_PROFILES
 from .detector_backend import validate_backend_configuration
 from .sensor_sim_scene import make_sensor_world, sample_target, validate_sway
@@ -50,8 +52,8 @@ def arguments(argv=None):
     p.add_argument('--stop-after-valid',type=int,default=0,help='유효 좌표 N프레임 및 10초 연속 중앙 추적 검증 후 종료')
     p.add_argument('--max-error-m',type=float,default=1.,help='검증 최대 3D 오차 기준; locator 가드를 바꾸지 않음')
     p.add_argument('--headless',action='store_true',help='실제 Gazebo 렌더링 유지, 미리보기 창만 생략')
-    p.add_argument('--mirror-view',action=argparse.BooleanOptionalAction,default=True,
-                   help='공통 대시보드 표시만 좌우반전; 측정 좌표는 원본 방향 유지')
+    p.add_argument('--mirror-view',action=argparse.BooleanOptionalAction,default=False,
+                   help='기본은 원본 방향. 이 옵션은 대시보드 표시만 좌우로 반전합니다.')
     p.add_argument('--plugin-dir',type=Path,help='재사용할 CMake 빌드 폴더. 현재 소스로 다시 확인·빌드; 생략 시 임시 빌드')
     args=p.parse_args(argv)
     try:
@@ -113,7 +115,7 @@ def trial(args,workspace,runtime,plugins,seed,stop):
     vfov=math.degrees(2*math.atan(math.tan(math.radians(optics['hfov_deg']/2))*optics['height']/optics['width']))
     params={
         'balloon_detector_node':dict(use_sim_time=True,image_topic='/jol/camera/image_raw',
-            process_scale=1.,hsv_ranges=[0,120,70,10,255,255,170,120,70,180,255,255],
+            process_scale=1.,hsv_ranges=list(RED_HSV_RANGES),
             **detector_parameters(args)),
         'balloon_locator_node':dict(use_sim_time=True,pose_source='tf',fixed_frame='world',
             camera_info_topic='/jol/camera/camera_info',calibration_valid=True,require_camera_info=True,
@@ -177,7 +179,80 @@ def trial(args,workspace,runtime,plugins,seed,stop):
         for log in logs:log.close()
 
 
+def camera_trial(argv):
+    """Keep the scene and the reader in different processes, without a truth publisher."""
+    from .sensor_sim_scene import make_camera_world
+    from .zoom_review import add_review_profile
+    parser = argparse.ArgumentParser(prog='balloon-sim camera', allow_abbrev=False,
+        description='고정 카메라 영상 수신과 검출만 확인합니다. 기체와 비행제어기는 실행하지 않습니다.')
+    parser.add_argument('--model', required=True, type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--device', required=True, help=argparse.SUPPRESS)
+    parser.add_argument('--seconds', type=float, help='첫 영상부터 검사할 시간(초). 창 모드는 기본 Q로 종료, 무창은 기본 60초')
+    parser.add_argument('--headless', action='store_true', help='창 없이 수신과 검출 건수만 출력')
+    add_review_profile(parser)
+    parser.add_argument('--balloon-diameter-m', type=float, default=.20,
+                        help='영상 시험 풍선 지름(m). 실물 관제 기본값 0.20, 기존 비교 조건 0.30')
+    parser.add_argument('--empty', action='store_true', help='풍선을 제거한 장면에서 오검출 확인')
+    parser.add_argument('--stadium', action='store_true', help='청주대 종합운동장 무대에서 운동장 쪽을 봅니다')
+    args = parser.parse_args(argv)
+    if not .01 <= args.balloon_diameter_m <= 5.:
+        parser.error('풍선 지름은 0.01~5m 사이여야 합니다.')
+    if ((args.seconds is not None and (not math.isfinite(args.seconds) or args.seconds <= 0))
+            or not args.model.is_file()):
+        parser.error('양수인 검사 시간과 로컬 모델 파일이 필요합니다.')
+    workspace = Path(os.environ.get('BALLOON_WORKSPACE_ROOT', Path(__file__).resolve().parents[2]))
+    topic = '/camera_check/img_' + secrets.token_hex(8)
+    reader = [sys.executable, '-m', 'balloon_locator.sim_camera_review',
+              '--topic', topic, '--device', args.device, '--model', str(args.model.resolve()),
+              '--profile', args.profile]
+    if args.seconds is not None or args.headless:
+        reader.extend(['--seconds', str(args.seconds or 60.)])
+    if args.headless:
+        reader.append('--headless')
+    with tempfile.TemporaryDirectory(prefix='balloon_camera_', dir=os.getenv('XDG_RUNTIME_DIR')) as temp:
+        root = Path(temp)
+        world = root/'camera.world'
+        stadium_dir = workspace/'balloon_locator/worlds/cju_stadium' if args.stadium else None
+        world.write_text(make_camera_world(workspace/'support/jol_sim', image_topic=topic,
+                                           empty=args.empty, stadium_dir=stadium_dir,
+                                           diameter_m=args.balloon_diameter_m))
+        scene = '풍선 없음' if args.empty else f'풍선 지름 {args.balloon_diameter_m:g}m · 사선거리 30m'
+        print(f'고정 카메라 영상 시험 · {scene}', flush=True)
+        env = dict(os.environ, TMPDIR=temp, ROS_LOG_DIR=str(root/'ros'), XDG_CACHE_HOME=str(root/'cache'),
+                   GAZEBO_LOG_PATH=str(root/'gazebo'), YOLO_CONFIG_DIR=str(root/'yolo'))
+        viewer_env = {k:v for k,v in env.items() if not k.startswith('GAZEBO_')}
+        jobs = []
+        with (root/'gazebo.log').open('w') as log:
+            previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+            try:
+                gazebo = subprocess.Popen(['gzserver', str(world), '-s', 'libgazebo_ros_init.so'],
+                    start_new_session=True, env=dict(env, HOME=temp), stdout=log, stderr=subprocess.STDOUT)
+                jobs.append(gazebo)
+                viewer = subprocess.Popen(reader, start_new_session=True, env=viewer_env)
+                jobs.append(viewer)
+                while viewer.poll() is None:
+                    if gazebo.poll() is not None:
+                        print('Gazebo 종료 · 영상 수신 불가', file=sys.stderr)
+                        return 2
+                    time.sleep(.1)
+                code = viewer.returncode
+            except KeyboardInterrupt:
+                code = 130
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+                for job in reversed(jobs):
+                    stop_group(job)
+            if jobs and jobs[0].returncode not in (0, -signal.SIGINT, -signal.SIGTERM):
+                print(f'Gazebo 비정상 종료 · {jobs[0].returncode}', file=sys.stderr)
+                return code or 1
+            return code
+
+
 def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv[:1] == ['--image-only']:
+        return camera_trial(argv[1:])
     args=arguments(argv);cv2.setNumThreads(1)
     print('SIMULATION_DETECTOR '+json.dumps(detector_parameters(args),allow_nan=False),flush=True)
     workspace=Path(os.environ.get('BALLOON_WORKSPACE_ROOT',Path(__file__).resolve().parents[2]))

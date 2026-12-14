@@ -1,0 +1,535 @@
+{
+  "schema_version": 1,
+  "aircraft": "stl_pacer_quad",
+  "data_status": "SIMULATION_ONLY_native_PX4_tailsitter_with_unmeasured_2kg_aerodynamics_drag_proxy_v2",
+  "sources": {
+    "mass": "User confirmed total mass 2kg including airframe and battery. Component masses and inertia unmeasured.",
+    "inertia": "Unmeasured central equivalent uniform cylinder r=.10m h=.30m, total2kg. Conservative engineering assumption, not inferred from shell volume or weighing.",
+    "rotor": "Assumed .004kg per propeller, uniform three-blade disc inertia. Motor bell inertia omitted.",
+    "motor": "T-MOTOR official P2207 V3 1950KV / 6S / P49436-3 thrust-RPM table. Reaction torque = thrust * .01m is an UNMEASURED assumption; response time constants also assumed.",
+    "aerodynamics": "Explicit unmeasured LiftDrag assumptions retained from the previous experimental STL model: wing .20m2 CLalpha4.8 alpha_stall.45rad, fin .15m2. NOT measured on this 2kg aircraft.",
+    "wing_drag": "SITL sensitivity model only. The linear LiftDrag model matches the value CDi=CL^2/(pi*AR*e) at one nominal condition, 18 m/s and CL=0.503 for level flight at 2 kg. AR=0.272^2/0.20 uses STL width as a span proxy with idealized e=1. The secant through zero gives cda=2.08/rad. No measured polar or profile drag. Previous assumption: 0.45/rad.",
+    "gps_timing": "Simulation only: EKF2_GPS_DELAY=120ms matches the Gazebo Classic GPS FIFO (PX4-SITL_gazebo-classic 6697ab169ceab512dc706acea63df4c882662c60, include/gazebo_gps_plugin.h). Measured receive-minus-sample delay median119ms; PX4 v1.17 MAVLink SITL default10ms does not match this plugin. Not a hardware GPS calibration.",
+    "heading_timing": "Simulation only: defer route yaw until measured clearance reaches 3m, after the early in-air EKF yaw reset observed on PX4 d6f12ad1c4f70ad3230afd7d86e971421e02fef4. Mitigates rotation during the stale magnetometer LPF reset; upstream fix 66cbdb30eba168c3722a7d5d16341b9278b66718 is not applied. Not a yaw-alignment wait or a hardware setting.",
+    "geometry": "User ten STL parts share assembly coordinates; units assumed millimeters. Rx(+90deg), centered at raw [0,1013.5,0]. Rotor plane rawY998.5mm is assumed, not mounting confirmation.",
+    "native_vtol": "PX4 v1.17.0 d6f12ad1c4f70ad3230afd7d86e971421e02fef4, airframe1045: four-rotor differential-thrust tailsitter. Native front/back transitions; no pose actuation.",
+    "fixed_wing_thrust": "Simulation-only initial trim .06/max .16 of fitted four-rotor thrust, instead of stock1045 .35/.8 which produced >20m/s acceleration on this 2kg/69N model. Requires runtime verification; not hardware tuning.",
+    "native_takeoff": "Simulation-only 7m takeoff and .5m/s continuous join. Higher 8m/.8m/s profile failed continuous-curve motion validation at 30m target; 7m/.5m/s passed nominal input validation, actual flight still unverified."
+  },
+  "mass_kg": 2.0,
+  "center_of_mass_body_m": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "inertia_body_kg_m2": [
+    [
+      0.02,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      0.02,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      0.010000000000000002
+    ]
+  ],
+  "rotor_mass_kg": 0.004,
+  "rotor_inertia_kg_m2": [
+    [
+      3.8725729e-06,
+      0.0,
+      0.0
+    ],
+    [
+      0.0,
+      3.8725729e-06,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      7.7451458e-06
+    ]
+  ],
+  "rotor_positions_body_m": [
+    [
+      0.0,
+      -0.12,
+      -0.015
+    ],
+    [
+      0.0,
+      0.12,
+      -0.015
+    ],
+    [
+      0.12,
+      0.0,
+      -0.015
+    ],
+    [
+      -0.12,
+      0.0,
+      -0.015
+    ]
+  ],
+  "rotor_axes_body": [
+    [
+      0.0,
+      0.0,
+      1.0
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "rotor_spin_directions": [
+    "ccw",
+    "ccw",
+    "cw",
+    "cw"
+  ],
+  "motor": {
+    "model": "T-MOTOR PACER P2207 V3",
+    "kv_rpm_per_volt": 1950,
+    "battery_cells": 6,
+    "propeller": "T-MOTOR P49436-3",
+    "test_voltage_V": [
+      25.2,
+      25.2,
+      25.1,
+      24.9,
+      24.8
+    ],
+    "test_current_A": [
+      2.6,
+      9.2,
+      16.9,
+      28.1,
+      43.8
+    ],
+    "test_thrust_gf": [
+      259.3,
+      634.4,
+      928.1,
+      1378.8,
+      1760.1
+    ],
+    "motor_mass_kg": 0.0343,
+    "outer_diameter_m": 0.0281,
+    "max_rpm": 33011,
+    "time_constant_up_s": 0.025,
+    "time_constant_down_s": 0.05,
+    "reaction_torque_model": "assumed_Q_over_T_0.01m_NOT_measured",
+    "rpm_thrust_torque_samples": [
+      [
+        13110,
+        2.542864345,
+        0.02542864345
+      ],
+      [
+        19960,
+        6.22133876,
+        0.0622133876
+      ],
+      [
+        24042,
+        9.101551865000001,
+        0.09101551865000002
+      ],
+      [
+        28976,
+        13.52140902,
+        0.1352140902
+      ],
+      [
+        33011,
+        17.260684665,
+        0.17260684665
+      ]
+    ],
+    "source_url": "https://www.tmotorhobby.com/goods-1181-T-MOTORHOBBY%2BP2207%2BV3.html",
+    "specification_image_url": "https://www.tmotorhobby.com/images/20220411/1649663656669244.jpg",
+    "thrust_table_image_url": "https://www.tmotorhobby.com/images/20220411/1649663656357709.jpg"
+  },
+  "geometry": {
+    "stl_scale_m": 0.001,
+    "stl_origin_source": [
+      0.0,
+      1013.5,
+      0.0
+    ],
+    "propeller_diameter_m": 0.12446,
+    "pod_inner_diameter_m": 0.027,
+    "body_height_m": 0.409
+  },
+  "home_world": [
+    -2.0,
+    0.0,
+    0.2045
+  ],
+  "home_yaw_world": 0.0,
+  "flight_parameters": {
+    "max_speed": 20.0,
+    "max_acceleration": 5.0,
+    "max_jerk": 12.0,
+    "takeoff_height": 7.0,
+    "takeoff_min_duration": 5.0,
+    "continuous_takeoff": true,
+    "takeoff_join_speed": 0.5,
+    "path_kind": "spline",
+    "heading_offset_rad": 0.0,
+    "heading_turn_min_height_m": 3.0,
+    "overrun_distance": 0.0,
+    "target_is_virtual_waypoint": true,
+    "standoff": 0.0,
+    "target_is_pass_through_gate": true,
+    "gate_width": 1.2,
+    "gate_height": 1.2,
+    "gate_exit_distance": 160.0,
+    "body_radius": 0.3,
+    "controller_profile": "stl_native_tailsitter",
+    "vision_vel_gain": 0.4,
+    "vision_max_speed": 5.0,
+    "fw_min_airspeed_m_s": 14.0,
+    "front_transition_duration_s": 1.5,
+    "back_transition_duration_s": 5.0,
+    "front_entry_ground_speed_m_s": 3.0,
+    "front_entry_planned_speed_m_s": 3.0,
+    "progress_control": true,
+    "path_lookahead_s": 0.3,
+    "horizontal_limit_m": 250.0,
+    "height_limit_m": 40.0,
+    "abort_on_fw_overspeed": false
+  },
+  "px4_parameters": {
+    "EKF2_GPS_DELAY": 120.0,
+    "COM_RC_IN_MODE": 4,
+    "COM_RCL_EXCEPT": 4,
+    "SYS_HAS_NUM_ASPD": 1,
+    "FW_USE_AIRSPD": 1,
+    "THR_MDL_FAC": 1.0,
+    "MPC_THR_HOVER": 0.2834135861012246,
+    "MPC_THR_MIN": 0.05,
+    "MPC_LAND_SPEED": 0.3,
+    "COM_SPOOLUP_TIME": 0.5,
+    "MPC_TKO_RAMP_T": 0.5,
+    "MPC_ACC_HOR": 3.0,
+    "MPC_ACC_HOR_MAX": 5.0,
+    "MPC_ACC_DOWN_MAX": 5.0,
+    "MPC_ACC_UP_MAX": 6.0,
+    "MPC_JERK_MAX": 8.0,
+    "MPC_JERK_AUTO": 8.0,
+    "MPC_TILTMAX_AIR": 89,
+    "MPC_XY_VEL_MAX": 20.0,
+    "MPC_XY_P": 0.95,
+    "MPC_XY_VEL_P_ACC": 1.8,
+    "MPC_XY_VEL_I_ACC": 0.4,
+    "MPC_XY_VEL_D_ACC": 0.2,
+    "MPC_Z_P": 1.0,
+    "MPC_Z_VEL_P_ACC": 4.0,
+    "MPC_Z_VEL_I_ACC": 2.0,
+    "VT_TYPE": 0,
+    "VT_FW_DIFTHR_EN": 7,
+    "VT_F_TRANS_DUR": 1.5,
+    "VT_B_TRANS_DUR": 5.0,
+    "VT_ARSP_TRANS": 15.0,
+    "FW_AIRSPD_STALL": 10.0,
+    "FW_AIRSPD_MIN": 14.0,
+    "FW_AIRSPD_TRIM": 18.0,
+    "FW_AIRSPD_MAX": 22.0,
+    "FW_THR_TRIM": 0.06,
+    "FW_THR_MAX": 0.16,
+    "FW_THR_MIN": 0.02
+  },
+  "physics_numerics": {
+    "contact_stiffness_N_m": 100000.0,
+    "contact_damping_N_s_m": 1000.0
+  },
+  "limitations": [
+    "User confirms total2kg including battery/airframe, not 2kg additional payload.",
+    "No measured CG/inertia, motor reaction torque, battery sag/endurance, rotor inflow or body aerodynamic model.",
+    "Official 28.1mm motor diameter exceeds STL pod 27mm inner diameter. Physical fit is NOT verified.",
+    "Native transition is enabled only for simulation. Wing/fin polars and inertia remain unmeasured; successful SITL does not validate physical flight.",
+    "Simulation only: no hardware launch, no ground-truth target control, no pose teleporting.",
+    "Camera and avionics are visual-only partitions within the existing assumed 2kg total; no measured component mass or updated inertia is claimed.",
+    "Camera Module 3 bracket adapter and cable route are concept visuals; narrow nominal clearances are not a manufacturing fit verification.",
+    "Camera drawing total 11.3mm and interpreted sub-dimensions 2.75+1.12+6.98=10.85mm differ by 0.45mm; the optical origin is a simulation assumption pending mechanical datum and entrance-pupil measurement.",
+    "The 30m target is unchanged. 160m beyond-target corridor is reserved for native back transition and braking; this is not a 30m stopping mission.",
+    "Native profile uses a simulated forward pitot. State4 alone still does not prove horizontal flight; verify actual attitude, height and velocity.",
+    "User requested simulation overspeed-abort disabled. Actual speed above planned20m/s is recorded and invalidates the nominal braking reserve; other control/watchdog failures remain observable."
+  ],
+  "mass_specification": "User confirmed 2kg TOTAL including airframe and battery; component mass split not measured.",
+  "onboard_camera": {
+    "model": "Raspberry Pi Camera Module 3 standard (concept mounting)",
+    "source_url": "https://datasheets.raspberrypi.com/camera/camera-module-3-standard-mechanical-drawing.pdf",
+    "placement_source": "User assembly section; official PCB/lens dimensions; adapter, optical center and component mounting are simulation assumptions, NOT manufacturing approval.",
+    "pcb_center_source_mm": [
+      0,
+      1205.56,
+      -2.469
+    ],
+    "pcb_size_mm": [
+      25,
+      1.12,
+      23.862
+    ],
+    "optical_center_source_mm": [
+      0,
+      1213.2,
+      0
+    ],
+    "horizontal_fov_deg": 66.0,
+    "width": 640,
+    "height": 360,
+    "update_rate_hz": 30,
+    "near_clip_m": 0.001,
+    "far_clip_m": 500,
+    "namespace": "/jol",
+    "camera_name": "onboard_camera",
+    "frame_name": "jol/onboard_camera_optical",
+    "mount_status": "Concept adapter: old holes x=+/-10.5,z=-5 only; rails y1202..1203,z-13.9..1.6; new posts z=-12.4,+.1 y1203..1205. Original 1.8mm holes are not verified M2 clearance.",
+    "clearance_status": "Ideal mesh envelope only: PCB-to-shell approx0.333mm, rear connector-to-bracket0.25mm. Tolerances, wiring, cooling and mechanical strength unverified.",
+    "optics_status": "Ideal fixed-focus pinhole, 66deg nominal horizontal FOV, 640x360 downsampled simulation. No measured calibration, autofocus, distortion, exposure or rolling shutter."
+  },
+  "internal_visuals": {
+    "status": "VISUAL ONLY: approximate placement read from user section; no component mass/inertia addition, actual dimensions and mounting must be measured.",
+    "boxes_source_mm": [
+      {
+        "name": "battery_pack",
+        "center": [
+          0,
+          934,
+          0
+        ],
+        "size": [
+          36,
+          120,
+          34
+        ],
+        "color": ".16 .18 .21 1"
+      },
+      {
+        "name": "battery_label",
+        "center": [
+          0,
+          934,
+          17.1
+        ],
+        "size": [
+          26,
+          58,
+          0.2
+        ],
+        "color": ".65 .24 .12 1"
+      },
+      {
+        "name": "esc_board",
+        "center": [
+          0,
+          1010,
+          0
+        ],
+        "size": [
+          40,
+          2,
+          40
+        ],
+        "color": ".13 .18 .22 1"
+      },
+      {
+        "name": "flight_controller_board",
+        "center": [
+          0,
+          1023,
+          0
+        ],
+        "size": [
+          40,
+          2,
+          40
+        ],
+        "color": ".10 .40 .28 1"
+      },
+      {
+        "name": "flight_controller_chip",
+        "center": [
+          0,
+          1025,
+          0
+        ],
+        "size": [
+          12,
+          2,
+          12
+        ],
+        "color": ".08 .09 .10 1"
+      },
+      {
+        "name": "raspberry_pi5_board",
+        "center": [
+          2,
+          1081,
+          0
+        ],
+        "size": [
+          1.6,
+          86,
+          56
+        ],
+        "color": ".12 .43 .25 1"
+      },
+      {
+        "name": "raspberry_pi5_heatsink",
+        "center": [
+          8,
+          1080,
+          0
+        ],
+        "size": [
+          10,
+          48,
+          25
+        ],
+        "color": ".53 .56 .59 1"
+      },
+      {
+        "name": "radio_module",
+        "center": [
+          -14,
+          1074,
+          0
+        ],
+        "size": [
+          10,
+          44,
+          24
+        ],
+        "color": ".15 .19 .23 1"
+      },
+      {
+        "name": "bec_module",
+        "center": [
+          -15,
+          1042,
+          0
+        ],
+        "size": [
+          12,
+          12,
+          16
+        ],
+        "color": ".21 .25 .29 1"
+      },
+      {
+        "name": "gps_board",
+        "center": [
+          8,
+          1168,
+          0
+        ],
+        "size": [
+          24,
+          1.6,
+          24
+        ],
+        "color": ".12 .42 .23 1"
+      },
+      {
+        "name": "gps_patch",
+        "center": [
+          8,
+          1172,
+          0
+        ],
+        "size": [
+          20,
+          6,
+          20
+        ],
+        "color": ".84 .79 .63 1"
+      }
+    ]
+  },
+  "native_vtol": true,
+  "air_density_kg_m3": 1.2041,
+  "aerodynamics": {
+    "status": "UNMEASURED simulation assumption, not a hardware flight model",
+    "wing_area_m2": 0.2,
+    "CL_max": 2.16,
+    "surfaces": [
+      {
+        "name": "tailsitter_wing_pitch",
+        "a0": 0.14,
+        "cla": 4.8,
+        "cda": 2.08,
+        "cma": -0.15,
+        "alpha_stall": 0.45,
+        "cla_stall": -3.5,
+        "cda_stall": 1.2,
+        "cma_stall": 0.0,
+        "cp": [
+          0.0,
+          0.0,
+          -0.02
+        ],
+        "area": 0.2,
+        "forward": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "upward": [
+          -1.0,
+          0.0,
+          0.0
+        ]
+      },
+      {
+        "name": "tailsitter_fin_yaw",
+        "a0": 0.0,
+        "cla": 3.5,
+        "cda": 0.35,
+        "cma": -0.15,
+        "alpha_stall": 0.45,
+        "cla_stall": -3.0,
+        "cda_stall": 1.0,
+        "cma_stall": 0.0,
+        "cp": [
+          0.0,
+          0.0,
+          -0.04
+        ],
+        "area": 0.15,
+        "forward": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "upward": [
+          0.0,
+          1.0,
+          0.0
+        ]
+      }
+    ]
+  }
+}

@@ -190,7 +190,7 @@ def process_alive(pid):
 
 
 @pytest.fixture
-def ground_rig(inputs, tmp_path):
+def ground_rig(inputs, tmp_path, *, field_profile=None):
     """Private transport rig; caller owns/stops its ground subprocess or QProcess."""
     pairs = [os.openpty() for _ in range(3)]  # FC, ground radio, Pi radio.
     peer = bridge = None
@@ -200,7 +200,14 @@ def ground_rig(inputs, tmp_path):
             tty.setraw(slave)
         fc_path, local_path, remote_path = [os.ttyname(slave) for _, slave in pairs]
         source = tmp_path/'execution.json'
-        source.write_text(json.dumps(config_for(inputs, fc_path, remote_path)))
+        config = config_for(inputs, fc_path, remote_path)
+        if field_profile is not None:
+            # The mock FC is at the manual home and uses the camera profile's north axis.
+            context = field_profile.mission_context
+            config['field_profile_revision'] = field_profile.revision
+            config['reference'].update(origin_world=context['home_world'],
+                north_yaw_world_rad=context['ned_reference']['north_yaw_world_rad'])
+        source.write_text(json.dumps(config))
         pidfile = tmp_path/'relay.pid'
         relay = None
 
@@ -237,6 +244,7 @@ def ground_rig(inputs, tmp_path):
             raise AssertionError('local persistent relay startup timed out')
         ready = json.loads(relay.stdout.readline())
         assert ready.get('event') == 'relay' and ready.get('state') == 'ready', ready
+        assert ready['execution_enabled'] is True and ready['flight_ready'] is False
         request = deepcopy(inputs[0])
         request['target_stamp_sec'] = time.time()
         yield dict(command=command, environment=environment, peer=peer, config_path=str(source),
@@ -249,17 +257,17 @@ def ground_rig(inputs, tmp_path):
             relay.wait(timeout=3.)
             relay.stdout.close()
             relay.stderr.close()
+        bridge_stop.set()
         if peer is not None:
             peer.stopped.set()
             peer.thread.join(timeout=2.)
-            assert not peer.thread.is_alive()
-        bridge_stop.set()
         if bridge is not None:
             bridge.join(timeout=2.)
-            assert not bridge.is_alive()
         for pair in pairs:
             for fd in pair:
                 os.close(fd)
+        assert peer is None or not peer.thread.is_alive()
+        assert bridge is None or not bridge.is_alive()
 
 
 @pytest.mark.parametrize('ending', ['stdin', 'process_loss', 'wrong_hash', 'prequeued_start', 'unconfirmed'])

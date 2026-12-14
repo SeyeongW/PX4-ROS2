@@ -81,6 +81,7 @@ class SiyiCameraNode(Node):
         self._stop_event = threading.Event()
         self._last_stamp = None
         self._last_preview_stamp = None
+        self._disconnected_at = -math.inf
         self.create_timer(.02, self._publish_latest)
         self._thread = threading.Thread(target=self._loop, name='siyi_capture', daemon=True)
         self._thread.start()
@@ -114,7 +115,7 @@ class SiyiCameraNode(Node):
                     with self._frame_lock:
                         generation, zoom_ok = self._zoom_generation, self._zoom_matches()
                     ok, frame = capture.read()
-                    if not ok or self._stop_event.is_set():
+                    if not ok or frame is None or self._stop_event.is_set():
                         break
                     received = self.get_clock().now().nanoseconds
                     with self._frame_lock:
@@ -129,6 +130,11 @@ class SiyiCameraNode(Node):
             except (cv2.error, RuntimeError) as error:
                 self.get_logger().warn(f'RTSP capture failed: {type(error).__name__}', throttle_duration_sec=3.)
             finally:
+                # A decoder failure also invalidates a frame already being serialized.
+                if not self._stop_event.is_set():
+                    with self._publish_lock, self._frame_lock:
+                        self._disconnected_at = time.monotonic()
+                        self._latest = self._preview_latest = None
                 if capture is not None:
                     capture.release()
             if self._stop_event.wait(self.reconnect_interval):
@@ -147,7 +153,7 @@ class SiyiCameraNode(Node):
         frame, received, wall_received, generation = latest
         now = self.get_clock().now().nanoseconds
         stamp_ns = received - round(self.latency * 1e9)
-        if (stamp_ns <= 0 or stamp_ns > now or not 0 <= time.monotonic() - wall_received <= .5
+        if (stamp_ns <= 0 or stamp_ns > now or not self._current_capture(wall_received)
                 or self._last_stamp is not None and stamp_ns <= self._last_stamp):
             return
         try:
@@ -171,7 +177,7 @@ class SiyiCameraNode(Node):
             # Rectification/serialization may consume the entire freshness budget.
             # Recheck immediately before either message can leave this node.
             now = self.get_clock().now().nanoseconds
-            if (self._stop_event.is_set() or not 0 <= time.monotonic() - wall_received <= .5
+            if (not self._current_capture(wall_received)
                     or stamp_ns > now or self._last_stamp is not None and stamp_ns <= self._last_stamp):
                 return
             if self.calibration is not None:
@@ -182,12 +188,15 @@ class SiyiCameraNode(Node):
             self.pub.publish(image)
             self._last_stamp = stamp_ns
 
+    def _current_capture(self, received):
+        return (not self._stop_event.is_set() and received > self._disconnected_at
+                and 0 <= time.monotonic() - received <= .5)
+
     def _publish_preview(self, latest):
         frame, received, wall_received, _ = latest
         stamp_ns = received - round(self.latency * 1e9)
         def fresh():
-            return (not self._stop_event.is_set() and 0 < stamp_ns <= self.get_clock().now().nanoseconds
-                    and 0 <= time.monotonic() - wall_received <= .5
+            return (self._current_capture(wall_received) and 0 < stamp_ns <= self.get_clock().now().nanoseconds
                     and (self._last_preview_stamp is None or stamp_ns > self._last_preview_stamp))
         if not fresh():
             return

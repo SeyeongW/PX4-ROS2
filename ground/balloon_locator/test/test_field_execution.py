@@ -32,8 +32,8 @@ def inputs():
         home_source='manual_user', frame_id='world_z_up', target_source='camera_size_estimate',
         target_stamp_sec=1000., home_world=home, target_world=target,
         local_geometry_ready=True, command_ready=False,
-        plan=build_plan(home, target, takeoff_height=3., max_speed=1.5,
-                        max_acceleration=.6, max_jerk=1.2)))
+        plan=dict(build_plan(home, target, takeoff_height=3., max_speed=1.5,
+                             max_acceleration=.6, max_jerk=1.2), target_world=list(target))))
     reference = dict(schema_version=1, world_frame='world_z_up', fc_frame='local_ned',
                      origin_world=home, north_yaw_world_rad=0., ground_z_world_m=-1.2,
                      reference_revision='ref1', fc_epoch='boot1', verified=True)
@@ -106,6 +106,13 @@ def test_prepared_holds_exact_start_but_never_autostarts(inputs):
     assert result['can_start']
     assert result['approval_sha256'] == execution.approval_sha256
     assert inputs == before
+
+
+def test_mismatched_plan_target_is_rejected_before_execution_approval(inputs):
+    envelope, reference, limits = deepcopy(inputs)
+    envelope['target_world'][1] += 20.
+    with pytest.raises(ValueError, match='target_mismatch'):
+        FieldExecution(envelope, reference, limits)
 
 
 def test_missing_fc_feedback_cannot_become_ready(inputs):
@@ -844,6 +851,7 @@ def test_path_end_holds_standoff_until_actual_arrival_speed_and_dwell(inputs, no
     envelope, reference, _ = inputs
     envelope['plan'] = build_plan(envelope['home_world'], [12., 0., 7.],
         takeoff_height=3., max_speed=1.5, max_acceleration=.6, max_jerk=1.2)
+    envelope['plan']['target_world'] = list(envelope['target_world'])
     # Rotated reference and an offset goal ensure target coordinates are not
     # silently substituted for the accepted standoff curve endpoint.
     reference['north_yaw_world_rad'] = math.pi/2.

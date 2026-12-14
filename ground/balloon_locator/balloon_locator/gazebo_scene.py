@@ -7,6 +7,10 @@ from string import Template
 import xml.etree.ElementTree as ET
 
 
+# static_sensor_rig.sdf.in의 회전축 중심(월드 좌표)과 렌즈 오프셋(피치 링크 좌표), m.
+GIMBAL_ORIGIN_WORLD = (.25, -.145, .760)
+OPTICAL_MOUNT_XYZ_M = (.084, 0., 0.)
+
 # A8 mini manufacturer nominal optics, not a measured RTSP/calibration model:
 # https://www.siyi.biz/en/product/tri-axis-single-camera-gimbal/a8-mini/spec/
 # Its zoom is digital; narrowing HFOV here would invent optical resolution.

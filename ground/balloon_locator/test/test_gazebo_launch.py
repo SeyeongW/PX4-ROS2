@@ -1,5 +1,6 @@
-"""Launch/model consistency and the actual 40m/10m planner contract."""
+"""Direct launch defaults and consistency checks for the simulation presets."""
 import inspect
+import hashlib
 import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -15,6 +16,8 @@ LAUNCH = Path(__file__).parents[1] / 'launch/gazebo.launch.py'
 
 @pytest.mark.parametrize('transparency', ['0.0', '0.84'])
 def test_exterior_view_ignores_old_cutaway_launch_override(tmp_path, monkeypatch, transparency):
+    from launch.actions import ExecuteProcess
+    from launch.utilities import perform_substitutions
     launch = run_path(str(LAUNCH))
     context = LaunchContext()
     for entity in launch['generate_launch_description']().entities:
@@ -24,7 +27,17 @@ def test_exterior_view_ignores_old_cutaway_launch_override(tmp_path, monkeypatch
     context.launch_configurations.update(static_output=str(tmp_path), airframe_transparency=transparency)
     # Generate the real world without preparing or starting a flight controller.
     monkeypatch.setitem(launch['setup'].__globals__, 'start_stl_mavros', lambda *args, **kwargs: [])
-    launch['setup'](context)
+    messages = []
+    monkeypatch.setitem(launch['setup'].__globals__, 'LogInfo', lambda msg: messages.append(msg))
+    actions = launch['setup'](context)
+    server = next(action for action in actions if type(action) is ExecuteProcess
+                  and perform_substitutions(context, action.cmd[0]) == 'gzserver')
+    cmd = [perform_substitutions(context, arg) for arg in server.cmd]
+    assert str(tmp_path/'balloon.world') in cmd and 'libgazebo_ros_init.so' in cmd
+    assert 'libgazebo_ros_factory.so' not in cmd
+    world_hash = hashlib.sha256((tmp_path/'balloon.world').read_bytes()).hexdigest()
+    assert any('world_sha256='+world_hash in msg for msg in messages)
+    assert Path(context.launch_configurations['physics_profile_path']).name == 'stl_pacer_quad.json'
     model = ET.parse(tmp_path / 'balloon.world').getroot().find("world/model[@name='stl_pacer_quad']")
     assert model is not None
     shells = [v for v in model.iter('visual') if v.find('transparency') is not None]
@@ -74,7 +87,9 @@ def test_default_path_keeps_3m_c2_takeoff_and_crosses_sensor_gate():
                 for entity in description.entities if hasattr(entity, 'default_value')}
     assert defaults['mode'] == 'mission' and defaults['experimental_tailsitter'] == 'false'
     assert [float(defaults[k]) for k in ('target_range','target_height','target_azimuth')] == [40.,10.,-90.]
-    profile_path=Path(defaults['physics_profile_path'])
+    assert defaults['physics_profile_path'] == ''
+    from ament_index_python.packages import get_package_share_directory
+    profile_path=Path(get_package_share_directory('balloon_locator'))/'config/stl_pacer_quad.json'
     profile = json.loads(profile_path.read_text())
     # Delay the route turn past the Classic EKF's early in-air yaw reset.
     from balloon_locator.stl_runtime import multicopter_profile
@@ -100,14 +115,64 @@ def test_default_path_keeps_3m_c2_takeoff_and_crosses_sensor_gate():
     assert plan['motion_validation']['passed']
 
 
-@pytest.mark.parametrize('mode,experimental', [('pymav','false'),('mission','true'),('vision_center','false')])
-def test_controller_and_physics_mismatch_rejected(mode, experimental):
+@pytest.mark.parametrize('mode,experimental,native', [
+    ('pymav','false',False),('mission','true',False),('mission','false',True),
+    ('pymav','true',True),('vision_center','false',False)])
+def test_controller_and_physics_mismatch_rejected(monkeypatch,mode,experimental,native):
     launch = run_path(str(LAUNCH))
     context = LaunchContext()
     context.launch_configurations.update(scenario='static_flight',flight_backend='mavros',
-        aircraft_type='stl_pacer_quad',mode=mode,experimental_tailsitter=experimental)
+        aircraft_type='stl_pacer_quad',mode=mode,experimental_tailsitter=experimental,
+        physics_profile_path='/explicit/profile.json')
+    monkeypatch.setitem(launch['setup'].__globals__,'load_profile',lambda path:{'native_vtol':native})
     with pytest.raises(ValueError):
         launch['setup'](context)
+
+
+@pytest.mark.parametrize('mode,experimental,filename', [
+    ('mission','false','stl_pacer_quad.json'),
+    ('mission','true','stl_pacer_tailsitter.json'),
+    ('pymav','true','stl_pacer_quad.json')])
+@pytest.mark.parametrize('explicit', [False,True])
+def test_profile_selection_reaches_matching_model_without_starting_processes(
+        tmp_path,monkeypatch,mode,experimental,filename,explicit):
+    launch=run_path(str(LAUNCH));context=LaunchContext()
+    for entity in launch['generate_launch_description']().entities:
+        if hasattr(entity,'default_value'):
+            context.launch_configurations[entity.name]=''.join(s.perform(context) for s in entity.default_value)
+    selected=str(tmp_path/'custom profile.json') if explicit else ''
+    context.launch_configurations.update(static_output=str(tmp_path),mode=mode,
+        experimental_tailsitter=experimental,physics_profile_path=selected)
+    native=filename=='stl_pacer_tailsitter.json'
+    monkeypatch.setitem(launch['setup'].__globals__,'load_profile',lambda path:{'native_vtol':native})
+    captured={}
+    def model(*args,**kwargs):
+        captured.update(path=args[4],experimental=kwargs['experimental_tailsitter'])
+        raise RuntimeError('model_reached_without_execution')
+    monkeypatch.setitem(launch['setup'].__globals__,'build_model',model)
+    with pytest.raises(RuntimeError,match='model_reached_without_execution'):
+        launch['setup'](context)
+    assert captured['experimental'] is (experimental=='true')
+    assert captured['path']==context.launch_configurations['physics_profile_path']
+    assert captured['path']==selected if explicit else Path(captured['path']).name==filename
+    assert not (tmp_path/'balloon.world').exists()
+
+
+@pytest.mark.parametrize('flight,limits', [({},(65.,20.)),
+    ({'horizontal_limit_m':250.,'height_limit_m':40.},(250.,40.))])
+def test_adapter_envelope_uses_selected_profile_with_mc_defaults(tmp_path,monkeypatch,flight,limits):
+    launch=run_path(str(LAUNCH));context=LaunchContext()
+    binary=tmp_path/'px4';binary.touch()
+    (tmp_path/'build/px4_sitl_default/etc').mkdir(parents=True)
+    context.launch_configurations.update(px4_root=str(tmp_path),px4_binary=str(binary),
+        static_output=str(tmp_path),physics_profile_path='/chosen/profile.json')
+    nodes=[]
+    monkeypatch.setitem(launch['start_stl_mavros'].__globals__,'Node',lambda **kwargs:nodes.append(kwargs) or kwargs)
+    report=dict(px4_parameters={'SYS_AUTOSTART':1001},px4_sim_model='test',home_world=[0.,0.,0.],home_yaw_world=0.)
+    launch['start_stl_mavros'](context,report,tmp_path,
+        {'prepare_px4_parameter_overrides':lambda etc,*args:etc},lambda node:node,flight=flight)
+    params=next(node for node in nodes if node['executable']=='stl_mavros_adapter')['parameters'][0]
+    assert (params['horizontal_limit_m'],params['height_limit_m'])==limits
 
 
 @pytest.mark.parametrize('auto_launch',[False,True])
@@ -146,10 +211,18 @@ def test_random_patrol_world_preserves_sampled_center_and_sway(tmp_path, monkeyp
     assert mission['patrol_auto_launch'] is auto_launch and mission['patrol_mode'] is True
     locator=next(n for n in nodes if n.get('executable')=='balloon_locator_node')['parameters'][0]
     assert locator['require_camera_info'] is True and locator['max_sigma_m']==.5
+    lens=rig.findtext("link[@name='gimbal_pitch']/sensor[@name='d435_rgb']/pose")
+    assert locator['camera_mount_xyz']==list(map(float,lens.split()[:3]))
     # Truth is scene/evaluation metadata, never a mission/estimator input.
-    for executable in ('balloon_locator_node','gazebo_bridge','stl_static_flight'):
-        parameters=next(n for n in nodes if n.get('executable')==executable)['parameters'][0]
-        assert 'target_world' not in parameters and 'target_seed' not in parameters
+    placement={'target_world','target_seed','target_range','target_azimuth','target_height','ground_truth'}
+    assert not {'vision_center_node','detection_viewer_node','gimbal_tracker_node'} & {
+        node.get('executable') for node in nodes}
+    for node_config in nodes:
+        if node_config.get('executable') in ('balloon_detector_node','balloon_locator_node',
+                'gazebo_bridge','stl_static_flight'):
+            parameters=node_config['parameters'][0]
+            assert placement.isdisjoint(parameters)
+            assert not any(callable(value) for value in parameters.values())
     onboard=next(n for n in nodes if n.get('name')=='onboard_detector_node')
     assert ('/balloon/aiming_target','/balloon/onboard/aiming_target') in onboard['remappings']
 
@@ -189,7 +262,7 @@ def test_yolo_launch_uses_explicit_interpreter_and_keeps_onboard_aiming_separate
             context.launch_configurations[entity.name]=''.join(s.perform(context) for s in entity.default_value)
     weights=tmp_path/'local.pt';weights.write_bytes(b'configuration-only; never loaded')
     context.launch_configurations.update(static_output=str(tmp_path),detector_backend='yolo_opencv',
-        yolo_model_path=str(weights),yolo_class_id='0',yolo_device='0',yolo_acquisition_tiles='true',
+        yolo_model_path=str(weights),yolo_class_id='0',yolo_device='0',yolo_acquisition_tiles='true',yolo_batch_rois='true',
         detector_python=sys.executable)
     monkeypatch.setitem(launch['setup'].__globals__,'start_stl_mavros',lambda *args,**kwargs:[])
     nodes=[];original=launch['setup'].__globals__['Node']
@@ -205,9 +278,22 @@ def test_yolo_launch_uses_explicit_interpreter_and_keeps_onboard_aiming_separate
     assert parameters['detector_backend']=='yolo_opencv' and parameters['yolo_device']=='0'
     assert parameters['yolo_model_path']==str(weights) and parameters['yolo_class_id']==0
     assert parameters['yolo_acquisition_tiles'] is True
+    assert parameters['yolo_batch_rois'] is True
+    # Compare parsed settings without opening a camera or loading the model.
+    from balloon_locator.balloon_detector_node import DETECTOR_CONFIGURATION_PARAMETERS, PARAMS
+    from balloon_locator.usb_balloon_tracker import arguments
+    usb = arguments(['--detector-backend','yolo_opencv','--yolo-model-path',str(weights),
+                     '--yolo-class-id','0','--yolo-device','0','--yolo-batch-rois'])
+    simulated = {**PARAMS, **parameters}
+    assert {k:simulated[k] for k in DETECTOR_CONFIGURATION_PARAMETERS} == {
+        k:getattr(usb,k) for k in DETECTOR_CONFIGURATION_PARAMETERS}
+    ui=next(n for n in nodes if n.get('executable')=='stl_experiment_ui')
+    assert ui['parameters'][0]['mirror_view'] is False
     assert parameters['hsv_ranges']==[0,120,70,10,255,255,170,120,70,180,255,255]
     onboard=next(n for n in nodes if n.get('name')=='onboard_detector_node')
     assert 'prefix' not in onboard and 'detector_backend' not in onboard['parameters'][0]
+    assert onboard['parameters'][0]['require_output_subscriber'] is True
+    assert not parameters.get('require_output_subscriber',False)
     assert ('/balloon/aiming_target','/balloon/onboard/aiming_target') in onboard['remappings']
 
 

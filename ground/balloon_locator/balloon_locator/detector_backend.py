@@ -47,6 +47,8 @@ def validate_backend_configuration(backend='opencv', *, yolo_model_path='', yolo
 
 
 class DetectionPipeline:
+    MIN_COLOR_ROI_SIDE = 96
+
     def __init__(self, backend='opencv', *, yolo_model_path='', yolo_class_id=-1,
                  yolo_confidence=.5, yolo_imgsz=640, yolo_device='cpu', model_factory=None,
                  temporal_tracking=False, track_grace_sec=.8, confirm_frames=3,
@@ -113,6 +115,21 @@ class DetectionPipeline:
                 or (yolo_class_id not in names if isinstance(names, dict) else yolo_class_id >= len(names))):
             raise ValueError('yolo_model_requires_detection_boxes_and_selected_class')
         self.class_id, self.confidence = yolo_class_id, yolo_confidence
+
+    def warmup(self):
+        """Prepare full-frame and enabled crop shapes without recording observations."""
+        if self.model is None:
+            return
+        blank = np.zeros((self.imgsz*9//16, self.imgsz, 3), np.uint8)
+        calls = self.last_inference_calls
+        try:
+            self._infer_proposals(blank, None, self.confidence)
+            if self.color_candidate_rois:
+                side = self.MIN_COLOR_ROI_SIDE
+                self._infer_proposals(np.zeros((side, side, 3), np.uint8), None, self.confidence)
+        finally:
+            self._inference_cache.clear()
+            self.last_inference_calls = calls
 
     def reset_tracking(self, *, preserve_ambiguity=False):
         """Reset search; automatic input recovery must preserve disputed identity."""
@@ -496,7 +513,7 @@ class DetectionPipeline:
         windows = []
         for candidate in selected:
             x, y, w, h = candidate
-            side = max(96, 4*max(w, h))
+            side = max(self.MIN_COLOR_ROI_SIDE, 4*max(w, h))
             crop_w, crop_h = min(width, side), min(height, side)
             left = int(np.clip(math.floor(x+w/2-crop_w/2), 0, width-crop_w))
             top = int(np.clip(math.floor(y+h/2-crop_h/2), 0, height-crop_h))

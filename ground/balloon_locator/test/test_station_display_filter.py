@@ -159,9 +159,47 @@ def test_kalman_predicts_only_within_horizon_then_holds():
     assert f.sample(last+.3)['state'] == 'tracking'
     predicted = f.sample(last+1.)
     assert predicted['state'] == 'predicted' and predicted['value'] == pytest.approx(9., abs=.2)
+    before_end = f.sample(last+PREDICTION_HORIZON_SEC-1e-6)
+    endpoint = f.sample(last+PREDICTION_HORIZON_SEC)
+    assert endpoint['state'] == 'predicted' and endpoint['value'] == pytest.approx(10., abs=.2)
+    assert endpoint['value'] == pytest.approx(before_end['value'], abs=1e-5)
     held = f.sample(last+PREDICTION_HORIZON_SEC+.1)
-    assert held['state'] == 'held' and held['value'] == pytest.approx(7., abs=.2)
-    assert f.sample(last+10.)['value'] == held['value']  # no further extrapolation
+    assert held['state'] == 'held' and held['value'] == endpoint['value']
+    later = f.sample(last+10.)
+    assert later['value'] == held['value']  # no further extrapolation
+    assert later['age_sec'] == 10.  # Holding never renews the source observation.
+
+
+@pytest.mark.parametrize('gap', [2., 4.])
+def test_kalman_new_observation_after_hold_uses_only_original_measurements(gap):
+    from balloon_locator.station_display_filter import KalmanDisplayValue
+    displayed, unpainted = (KalmanDisplayValue() for _ in range(2))
+    for f in (displayed, unpainted):
+        for index in range(8):
+            assert f.observe(index, index*.5, now=index*.5)
+    last = 3.5
+    endpoint = displayed.sample(last+1.5)
+    assert displayed.sample(last+1.6)['value'] == endpoint['value']
+    assert displayed.sample(last+1.9)['state'] == 'held'
+    for f in (displayed, unpainted):
+        assert f.observe(-12., last+gap, now=last+gap)
+    resumed = displayed.sample(last+gap)
+    assert resumed == unpainted.sample(last+gap)
+    assert resumed['state'] == 'tracking' and resumed['age_sec'] == 0.
+    if gap > 3.:
+        assert resumed['value'] == -12.  # Existing long-gap reset remains immediate.
+
+
+def test_kalman_delivery_gap_resets_even_if_repaint_and_replay_continue():
+    from balloon_locator.station_display_filter import KalmanDisplayValue
+    f = KalmanDisplayValue()
+    assert f.observe(20., 10., now=10.)
+    assert not f.observe(999., 10., now=12.)
+    assert not f.observe(999., 9., now=12.5)
+    assert f.sample(13.)['state'] == 'held'
+    # Only 2 s between source stamps, but 3.5 s between accepted deliveries.
+    assert f.observe(0., 12., now=13.5)
+    assert f.sample(13.5) == dict(value=0., age_sec=1.5, state='predicted')
 
 
 def test_kalman_angles_wrap_and_duplicates_are_ignored():

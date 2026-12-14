@@ -256,7 +256,7 @@ def generate_plots(ulog_path, out_dir):
     plt.style.use('default')
     fig, axes = plt.subplots(3, 2, figsize=(15, 12), dpi=160)
     fig.suptitle(
-        f'PX4 Quad-Tailsitter (1045) x500 Target UAV Interception Telemetry\n'
+        'PX4 ULog telemetry (airframe unverified)\n'
         f'Target World=({TARGET_WORLD[0]:.1f}, {TARGET_WORLD[1]:.1f}, {TARGET_WORLD[2]:.1f})m | '
         f'Closest Approach Distance (CPA) = {cpa_dist:.2f} m @ t = {cpa_time:.2f} s (Speed = {cpa_spd:.1f} m/s)',
         fontsize=12.5, fontweight='bold', y=0.985
@@ -337,7 +337,7 @@ def generate_plots(ulog_path, out_dir):
 
     ax = axes[2, 1]
     idx_pass_end = np.searchsorted(t_pos, cpa_time + 1.5)
-    ax.plot(wx[:idx_pass_end], wz[:idx_pass_end], color='#1f77b4', lw=2.2, label='Approach Trajectory (Tailsitter)')
+    ax.plot(wx[:idx_pass_end], wz[:idx_pass_end], color='#1f77b4', lw=2.2, label='Recorded trajectory')
     ax.plot(wx[idx_pass_end:], wz[idx_pass_end:], color='#7f7f7f', lw=1.5, ls='--', alpha=0.8, label='Braking & RTL Return Trajectory')
     ax.plot([HOME_WORLD[0], TARGET_WORLD[0]], [HOME_WORLD[2] + 5.0, TARGET_WORLD[2]],
             color='#2ca02c', ls=':', lw=1.4, alpha=0.7, label='Ideal 3D LOS Line')
@@ -379,7 +379,7 @@ def generate_plots(ulog_path, out_dir):
 
     ax3d = fig2.add_subplot(1, 2, 1, projection='3d')
     ax3d.plot(wx[:idx_pass_end], wy[:idx_pass_end], wz[:idx_pass_end],
-              color='#1f77b4', lw=2.2, label='Tailsitter Approach & Intercept')
+              color='#1f77b4', lw=2.2, label='Recorded trajectory')
     ax3d.plot(wx[idx_pass_end:], wy[idx_pass_end:], wz[idx_pass_end:],
               color='#7f7f7f', lw=1.4, ls='--', label='Back-Transition & RTL')
     ax3d.scatter([HOME_WORLD[0]], [HOME_WORLD[1]], [HOME_WORLD[2]],
@@ -418,8 +418,10 @@ def generate_plots(ulog_path, out_dir):
     plt.close(fig2)
 
     summary = {
-        'firmware': '1045_gazebo-classic_quadtailsitter',
-        'ca_airframe': 4,
+        # 이 파서는 펌웨어 메타데이터와 기체 파라미터를 읽지 않는다.
+        'source_log': Path(ulog_path).name,
+        'firmware': None,
+        'ca_airframe': None,
         'target_world_m': TARGET_WORLD.tolist(),
         'target_span_m': 0.64,
         'duration_s': round(float(t_pos[-1]), 2),

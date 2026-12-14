@@ -13,7 +13,18 @@ def sample():
         north_yaw_world_rad=math.pi/2,ned=[-40.,0.,-10.],covariance=np.diag([.04,.01,.09]).tolist(),
         bbox=[620.,460.,40.,40.],image_size=[1280,960],camera_centered=True,alignment_error_deg=.01,
         calibration_revision='calibrated-sim',calibration_valid=True,measurement_wall_age=.1,
-        camera_origin_world=[0.,0.,.8],camera_tf_stamp=4.)
+        camera_origin_world=[0.,0.,.8],camera_tf_stamp=4.,ground_truth_used=False)
+
+
+@pytest.mark.parametrize('change',[{}, {'ground_truth_used':True}, {'ground_truth_used':0},
+                                    {'ground_truth_used':'false'}, {'ground_truth_used':None},
+                                    {'ground_truth_used':False,'lidar_used':True}])
+def test_bridge_never_overwrites_unverified_sensor_source(change):
+    status=sample()
+    del status['ground_truth_used']
+    status.update(change)
+    with pytest.raises(ValueError,match='camera_only_source_unverified'):
+        mission_estimate(status,4.1,3.)
 
 
 def test_station_ned_is_transformed_to_world_before_px4_alignment():
@@ -127,6 +138,10 @@ def test_world_has_one_balloon_at_requested_position_no_lidar_and_native_motors(
     world=make_world(sim,paths['px4_root'],paths['px4_plugin_dir'],paths['px4_plugin_dir'],profile,
                      aircraft_model=model, camera_profile=camera_profile, **placement)
     root=ET.fromstring(world);target=root.find("world/model[@name='static_target']")
+    physics = root.find("world/physics[@name='default_physics']")
+    assert physics is not None and physics.get('type') == 'ode'
+    assert float(physics.findtext('max_step_size')) == .001
+    assert int(physics.findtext('real_time_update_rate')) == 1000
     np.testing.assert_allclose(np.fromstring(target.findtext('pose'),sep=' ')[:3],expected_position,atol=1e-10)
     assert float(target.findtext('link/visual/geometry/sphere/radius'))==.15
     assert not root.findall(".//plugin[@name='jol_mid360']")
@@ -158,6 +173,7 @@ def test_gimbal_visual_servo_uses_received_intrinsics_not_old_telephoto_constant
     info.header.frame_id='optical';info.k=[fx,0.,cx,0.,fx,cy,0.,0.,1.]
     publisher=SimpleNamespace(publish=lambda msg:None)
     state=SimpleNamespace(now=lambda:10.,last_aiming_stamp=None,last_visual=None,images=[],
+        image_receipts=deque(maxlen=12),last_annotation=None,display_after_stamp=0.,
         restoring=False,start_stamp=None,
         joints=[0.,0.],joint_stamp=9.9,track_yaw=None,track_pitch=None,camera_info=deque(maxlen=12),
         detection_pub=publisher,annotated_pub=publisher)
@@ -198,6 +214,7 @@ def test_visual_servo_rejects_camera_info_without_matching_image(mismatch):
     from balloon_locator.gazebo_bridge import GazeboBridge
     publisher=SimpleNamespace(publish=lambda msg:None)
     state=SimpleNamespace(now=lambda:10.,last_aiming_stamp=None,last_visual=None,images=[],
+        image_receipts=deque(maxlen=12),last_annotation=None,display_after_stamp=0.,
         restoring=False,start_stamp=None,
         joints=[0.,0.],joint_stamp=9.9,track_yaw=None,track_pitch=None,camera_info=deque(maxlen=12),
         detection_pub=publisher,annotated_pub=publisher)
@@ -302,6 +319,148 @@ def test_truncated_image_is_discarded_before_overlay_reshape():
     assert not state.images and not published
 
 
+@pytest.fixture
+def display_bridge(monkeypatch):
+    from collections import deque
+    from types import SimpleNamespace
+    from sensor_msgs.msg import Image
+    from vision_msgs.msg import Detection2D, Detection2DArray
+    from rclpy.time import Time
+    from balloon_locator import gazebo_bridge
+    clock=SimpleNamespace(sim=10.,wall=100.)
+    monkeypatch.setattr(gazebo_bridge.time,'monotonic',lambda:clock.wall)
+    frames=[];packets=[]
+    state=SimpleNamespace(now=lambda:clock.sim,images=deque(maxlen=12),last_detection_stamp=None,
+        image_receipts=deque(maxlen=12),last_annotation=None,display_after_stamp=0.,
+        restoring=False,start_stamp=None,annotated_pub=SimpleNamespace(publish=frames.append),
+        detection_pub=SimpleNamespace(publish=packets.append))
+    def image(stamp,value=0):
+        msg=Image(width=20,height=20,encoding='bgr8',step=60,data=bytes([value])*1200)
+        msg.header.frame_id='ground_optical';msg.header.stamp=Time(seconds=stamp).to_msg()
+        return msg
+    def detect(source,empty=False):
+        box=Detection2D();box.bbox.center.position.x=box.bbox.center.position.y=10.
+        box.bbox.size_x=box.bbox.size_y=6.
+        gazebo_bridge.GazeboBridge.receive_detection(state,
+            Detection2DArray(header=source.header,detections=[] if empty else [box]))
+    return state,clock,frames,packets,image,detect
+
+
+def test_display_keeps_same_exposure_annotation_between_detection_results(display_bridge):
+    from balloon_locator.gazebo_bridge import GazeboBridge
+    state,clock,frames,_,image,detect=display_bridge
+    original=image(10.,11);GazeboBridge.receive_image(state,original);detect(original)
+    annotated=frames[-1]
+    assert annotated.header==original.header and annotated.data!=original.data
+    assert bytes(original.data)==bytes([11])*1200
+    clock.sim=10.07;clock.wall=100.07
+    newer=image(10.07,22);GazeboBridge.receive_image(state,newer)
+    assert len(frames)==2 and frames[-1] is annotated
+    detect(newer)
+    assert len(frames)==3 and frames[-1].header==newer.header
+    assert frames[-1].data[0]==22  # Box belongs to the new exposure, not a carried image.
+
+
+def test_empty_detection_immediately_replaces_previous_box(display_bridge):
+    from balloon_locator.gazebo_bridge import GazeboBridge
+    state,clock,frames,_,image,detect=display_bridge
+    original=image(10.);GazeboBridge.receive_image(state,original);detect(original)
+    clock.sim=10.07;clock.wall=100.07
+    clear=image(10.07,22);GazeboBridge.receive_image(state,clear);detect(clear,empty=True)
+    assert frames[-1].header==clear.header and frames[-1].data==clear.data
+    assert state.last_annotation is None
+
+
+def test_empty_results_never_hold_or_republish_unmarked_frames(display_bridge):
+    from balloon_locator.gazebo_bridge import GazeboBridge
+    state,clock,frames,packets,image,detect=display_bridge
+    for i in range(4):
+        clock.sim,clock.wall=10.+i*.04,100.+i*.04
+        frame=image(clock.sim,i)
+        GazeboBridge.receive_image(state,frame)
+        assert frames[-1] is frame
+        detect(frame,empty=True)
+    assert len(frames)==len(packets)==4
+
+
+def test_delayed_empty_result_clears_box_with_newest_raw_frame(display_bridge):
+    from balloon_locator.gazebo_bridge import GazeboBridge
+    state,clock,frames,_,image,detect=display_bridge
+    first=image(10.);GazeboBridge.receive_image(state,first);detect(first)
+    older=image(10.04);newest=image(10.08)
+    for current in (older,newest):
+        clock.sim+=.04;clock.wall+=.04
+        GazeboBridge.receive_image(state,current)
+    detect(older,empty=True)
+    assert frames[-1] is newest and state.last_annotation is None
+
+
+def test_padded_rgb_overlay_keeps_original_message_intact(display_bridge):
+    from balloon_locator.gazebo_bridge import GazeboBridge
+    state,_,frames,_,image,detect=display_bridge
+    original=image(10.)
+    original.encoding='rgb8';original.step=62
+    raw=(bytes([9,19,29])*20+b'xx')*20
+    original.data=raw
+    GazeboBridge.receive_image(state,original);detect(original)
+    result=frames[-1]
+    assert result.header==original.header and bytes(original.data)==raw
+    assert result.encoding=='bgr8' and result.step==60
+    assert bytes(result.data[:3])==bytes([29,19,9])
+
+
+@pytest.mark.parametrize('expiry',['source','wall'])
+def test_detector_silence_restores_unannotated_live_video(display_bridge,expiry):
+    from balloon_locator.gazebo_bridge import GazeboBridge
+    state,clock,frames,_,image,detect=display_bridge
+    original=image(10.);GazeboBridge.receive_image(state,original);detect(original)
+    clock.sim=10.3 if expiry=='source' else 10.07
+    clock.wall=100.3 if expiry=='wall' else 100.07
+    current=image(clock.sim,22);GazeboBridge.receive_image(state,current)
+    assert frames[-1] is current and frames[-1].data==current.data
+    assert state.last_annotation is None
+
+
+@pytest.mark.parametrize('delay',['source','wall_while_paused'])
+def test_delayed_detection_does_not_rewind_live_video_or_change_metric_packet(display_bridge,delay):
+    import json
+    from balloon_locator.gazebo_bridge import GazeboBridge
+    state,clock,frames,packets,image,detect=display_bridge
+    old=image(10.);GazeboBridge.receive_image(state,old)
+    clock.sim=10.3 if delay=='source' else 10.07;clock.wall=100.3
+    current=image(clock.sim,22);GazeboBridge.receive_image(state,current);detect(old)
+    assert frames[-1] is current and len(frames)==2
+    assert len(json.loads(packets[-1].data)['detections'])==1
+
+
+@pytest.mark.parametrize('event',['reset','start','clock_rollback'])
+def test_display_reset_clears_overlay_and_cannot_replay_pre_reset_box(display_bridge,event):
+    from types import SimpleNamespace
+    from balloon_locator.gazebo_bridge import GazeboBridge
+    state,clock,frames,_,image,detect=display_bridge
+    original=image(10.);GazeboBridge.receive_image(state,original);detect(original)
+    pending=image(10.03);GazeboBridge.receive_image(state,pending)
+    state.reset_generation=0;state.pending_reset=None;state.status={};state.reason='waiting'
+    state._clear_aiming=lambda:None
+    state.reset_client=SimpleNamespace(service_is_ready=lambda:False)
+    clock.sim=10.05;clock.wall=100.05
+    if event=='reset':
+        GazeboBridge.reset(state,None,SimpleNamespace())
+    elif event=='start':
+        future=SimpleNamespace(exception=lambda:None,result=lambda:SimpleNamespace(success=True))
+        GazeboBridge.started_after_reset(state,future,0)
+    else:
+        clock.sim=1.;state.last_clock=10.;state.auto_start=False
+        state.target_is_static=True;state.camera_info=[];state.joints=None;state.joint_stamp=None
+        state.status_wall=100.;state.stage='waiting_start'
+        state.estimate_pub=state.status_pub=SimpleNamespace(publish=lambda msg:None)
+        GazeboBridge.tick(state)
+    assert state.last_annotation is None
+    current=image(clock.sim,22);GazeboBridge.receive_image(state,current)
+    detect(pending)
+    assert frames[-1] is current
+
+
 def test_status_queue_delay_counts_toward_measurement_wall_age():
     with pytest.raises(ValueError,match='wall_stale'):
         mission_estimate(sample(),4.1,3.,status_age=.75)
@@ -314,13 +473,30 @@ def test_mission_requires_actual_exposure_time_tf_evidence(tf_stamp):
         mission_estimate(status,4.1,3.)
 
 
+def test_bridge_tf_origin_matches_static_rig_rotation_center():
+    from runpy import run_path
+    from types import SimpleNamespace
+    from builtin_interfaces.msg import Time
+    from balloon_locator.gazebo_bridge import GazeboBridge
+
+    share = Path(__file__).resolve().parents[2] / 'support/jol_sim'
+    factory = run_path(str(share/'launch/sim.launch.py'))['static_sensor_rig']
+    rig = ET.fromstring(factory(share, 0, camera_only=True))
+    sent = []
+    state = SimpleNamespace(gimbal_tf_br=SimpleNamespace(sendTransform=sent.append))
+    GazeboBridge._broadcast_gimbal_tf(state, .5, -.2, Time(sec=4))
+    translation = sent[0].transform.translation
+    center = rig.findtext("link[@name='gimbal_yaw']/pose")
+    assert [translation.x, translation.y, translation.z] == list(map(float, center.split()[:3]))
+
+
 def test_tick_does_not_refresh_timestamp_of_old_gimbal_feedback():
     import time
     from types import SimpleNamespace
     from balloon_locator.gazebo_bridge import GazeboBridge
     broadcasts=[]
     publisher=SimpleNamespace(publish=lambda msg:None)
-    state=SimpleNamespace(now=lambda:4.1,last_tick=4.,last_clock=4.,auto_start=False,started=False,target_is_static=True,
+    state=SimpleNamespace(now=lambda:4.1,last_clock=4.,auto_start=False,started=False,target_is_static=True,
         restoring=False,joints=[0.,0.],joint_stamp=4.,status={},status_wall=time.monotonic(),
         stage='waiting_start',reason='waiting_for_acquisition_start',command=lambda position:None,
         _broadcast_gimbal_tf=lambda *args:broadcasts.append(args),
@@ -334,7 +510,7 @@ def test_search_can_find_right_side_target_without_truth_and_stale_joints_cannot
     from types import SimpleNamespace
     from balloon_locator.gazebo_bridge import GazeboBridge
     commands=[];publisher=SimpleNamespace(publish=lambda msg:None)
-    state=SimpleNamespace(now=lambda:1.,last_tick=1.,last_clock=1.,auto_start=False,started=True,target_is_static=True,
+    state=SimpleNamespace(now=lambda:1.,last_clock=1.,auto_start=False,started=True,target_is_static=True,
         start_stamp=1.,restoring=False,joints=[-.36,-.14],joint_stamp=1.,status={},status_wall=time.monotonic(),
         last_visual=None,track_yaw=None,track_pitch=None,search_yaw=-.36,search_pitch=-.14,search_yaw_speed=.3,
         stage='camera_search',reason='searching',command=commands.append,estimate_pub=publisher,status_pub=publisher)
@@ -364,6 +540,7 @@ def aiming_bridge():
     from balloon_locator.gazebo_bridge import GazeboBridge
     packets=[];publisher=SimpleNamespace(publish=lambda message:None)
     state=SimpleNamespace(now=lambda:10.,last_detection_stamp=None,last_aiming_stamp=None,
+        image_receipts=deque(maxlen=12),last_annotation=None,display_after_stamp=0.,
         restoring=False,start_stamp=None,target_is_static=True,
         last_visual=None,last_servo_stamp=None,images=deque(maxlen=12),camera_info=deque(maxlen=12),
         joints=[0.,0.],joint_stamp=9.9,track_yaw=None,track_pitch=None,
@@ -458,7 +635,7 @@ def test_sim_reset_discards_aiming_and_old_camera_evidence(aiming_bridge,event):
         future=SimpleNamespace(exception=lambda:None,result=lambda:SimpleNamespace(success=True))
         GazeboBridge.started_after_reset(state,future,0)
     else:
-        state.last_tick=11.;state.last_clock=11.;state.auto_start=False;state.restoring=False
+        state.last_clock=11.;state.auto_start=False;state.restoring=False
         state.status_wall=time.monotonic();state.joint_stamp=None
         publisher=SimpleNamespace(publish=lambda message:None)
         state.command=lambda position:None;state.estimate_pub=state.status_pub=publisher
@@ -478,11 +655,14 @@ def test_sim_nodes_subscribe_to_aiming_separately_from_metric_detections(coarse)
     nodes=[]
     try:
         nodes.append(GazeboBridge())
+        assert '/gimbal/cmd_rate' not in {sub.topic_name for sub in nodes[0].subscriptions}
         assert nodes[0].target_is_static is False
         assert nodes[0].coarse_range_experiment is coarse
         nodes.append(SensorObserver(dict(seed=1,camera_profile='test',target_world=[1.,2.,3.])))
         for node in nodes:
-            assert {'/balloon/aiming_target','/balloon/detections'}<={sub.topic_name for sub in node.subscriptions}
+            topics={sub.topic_name for sub in node.subscriptions}
+            assert {'/balloon/aiming_target','/balloon/detections'} <= topics
+            assert ('/jol/ground_truth' in topics) == isinstance(node, SensorObserver)
     finally:
         for node in reversed(nodes):node.destroy_node()
         rclpy.shutdown()
@@ -497,7 +677,7 @@ def test_expired_aiming_does_not_keep_commanding_old_lock(aiming_bridge):
     old_target=[state.track_yaw,state.track_pitch]
     commands=[];publisher=SimpleNamespace(publish=lambda msg:None)
     state.now=lambda:10.6
-    state.last_tick=state.last_clock=10.5;state.auto_start=False;state.started=True
+    state.last_clock=10.5;state.auto_start=False;state.started=True
     state.start_stamp=9.;state.restoring=False;state.joint_stamp=10.6
     state.status={};state.status_wall=time.monotonic();state.stage='visual_centering'
     state.search_yaw=-.36;state.search_pitch=-.14;state.search_yaw_speed=.3

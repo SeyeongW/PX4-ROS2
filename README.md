@@ -3,9 +3,91 @@
 지상 짐벌 카메라로 풍선을 탐지하고 좌표·경로를 계산하는 ROS 2 프로젝트입니다.
 실물 관측 UI와 Gazebo/PX4 비행 시뮬레이션을 분리하며, 지상국 코드는 [`ground`](ground/)에 있습니다.
 
-실물 지상국은 USB 짐벌 영상·GPU 탐지·3배/5.5배 추적·Pi/텔레메트리 점검과 20cm 가정
-추정 경로 표시를 제공합니다. 실행은 `ground/tools/run_field_station.sh`이며,
-교정된 비행 경로와 표시용 추정 경로를 구분합니다. [현재 실기체 실행 안내](ground/README.md)를 참고하세요.
+## 현재 상태 · 2026-12-14
+
+**`jo`의 비행 검증 대상은 2kg 4로터 테일시터의 PX4·Gazebo 시뮬레이션입니다.**
+카메라로 추정한 30m 코스에서 비접촉 검사면 통과, 출구 정지, 귀환, 착륙과 시동 해제를 확인했습니다.
+후방 천이 때 고도 상승과 추력 배분 불일치가 남아 있습니다. 실기체 비행은 검증하지 않았습니다.
+
+| 목적 | 이 노트북의 명령 | 바로가기가 없는 환경에서 저장소 루트 기준 |
+|---|---|---|
+| 최근 시험과 같은 후방 천이 비교 설정 | `balloon-sim recovery` | `bash ground/tools/run_balloon_sim.sh recovery` |
+| 기본 테일시터 시뮬 | `balloon-sim` | `bash ground/tools/run_balloon_sim.sh` |
+| 장비 없이 관제 화면 재생 검사 | `balloon-sim replay` | `bash ground/tools/run_balloon_sim.sh replay` |
+| 무대 앞 3m 배치 확인 | `balloon-sim stadium setup` | `bash ground/tools/run_balloon_sim.sh stadium setup` |
+
+처음 설치할 때는 [기본 빌드](#비행-시뮬레이션-설치실행)를 진행합니다. `recovery`는 [별도 빌드](ground/README.md#테일시터-후방-천이-비교)가 필요하며 패치 변경 후 다시 빌드합니다.
+운동장 배치도는 정적 장면입니다. 아래 비행 수치는 무풍 가상 코스에서 측정했습니다.
+
+### 이번 변경
+
+- [기존 `jo`의 `balloon_sim/`](https://github.com/SeyeongW/PX4-ROS2/tree/37997ee217f72b2f60315aa77c1c29b86c7c56aa/balloon_sim)에 있던 **지상국·시뮬**은 `ground/`, **온보드**는 `drone/`으로 옮겼습니다. 같은 이름의 ROS 패키지가 두 번 검색되지 않도록 이전 경로는 이력에 남겼습니다.
+- **화면과 통신**은 [원본 영상의 시각과 표시 지연](ground/balloon_locator/balloon_locator/camera_display.py)을 추적하고, [관제 상태](ground/balloon_locator/balloon_locator/station_status_ui.py)에서 RF 수신·FC 상태·GPS 유효성을 구분합니다. GPS 위성 수 255와 HDOP 원시값 65535는 미확인으로 처리합니다.
+- **시뮬과 실물의 차이**는 [실행기별 설명](ground/README.md#시뮬과-실물-화면에서-공유하는-부분)에 정리했습니다. 카메라 검출과 경로 계산 일부를 공유합니다. 고정 화각 시뮬에서는 실물 짐벌의 3배·5.5배 줌과 RF 전송을 시험하지 않습니다.
+- **속력 판정**은 [ULog 검사기](ground/balloon_locator/balloon_locator/sim_landing_review.py)에서 전방 천이 시작이나 검사면 교차가 표본 시각과 일치할 때도 직전 속도 리셋 횟수를 확인합니다. 속도 기준이 바뀌면 위치 교차 결과를 유지하고 속력만 미확인으로 둡니다. [경계 조건 회귀 검사](ground/balloon_locator/test/test_sim_landing_review.py)를 추가했습니다.
+
+### 30m 코스 점검 결과
+
+2026-12-14에 `balloon-sim recovery`로 같은 코스를 5회 반복했습니다. 카메라 기준 사선거리 30m, 높이 10m, 좌우 흔들림 ±0.5m, 주기 3초 조건입니다.
+단안 영상으로 얻은 좌표를 경로 계획에 전달하고, 시뮬레이터의 실제 위치는 사후 평가에만 사용했습니다.
+**30m는 카메라와 표식 사이 거리입니다.** 검사면 뒤 160m를 천이와 감속에 사용해 비행 중 출발점 기준 최대 수평 반경이 약 189m에 달했습니다.
+
+| 시험 | 이륙 단계부터 검사면까지 (s) | 통과 3축 속력 (m/s) | 최고 수평속도 (m/s) | 후방 천이 상승 (m) | 귀환 요청 전 연속 정지 (s) |
+|---|---:|---:|---:|---:|---:|
+| RT315 | 10.643 | 14.719 | 15.756 | 1.066 | 25.90 |
+| RT316 | 10.702 | 14.816 | 15.595 | 0.978 | 24.48 |
+| RT317 | 10.611 | 14.589 | 15.567 | 0.952 | 25.80 |
+| RT318 | 10.640 | 14.461 | 15.317 | 0.796 | 24.56 |
+| RT319 · 임시 계측 제거 | 10.644 | 14.741 | 15.825 | 1.130 | 25.76 |
+
+통과 시각과 속력은 모의 위치·속도를 교차 시각으로 보간한 값입니다. 상승량은 후방 천이 진입 기준입니다.
+5회 모두 검사면 통과 후 출구에서 정지했고, 시험 도구가 귀환을 요청한 뒤 귀환 완료·착륙·시동 해제를 확인했습니다.
+관제 원시 기록 17,785행의 건수가 종료 보고와 일치했습니다. 실행 시 출력한 월드 SHA-256과 실제 월드 파일을 대조했습니다.
+
+**남은 문제**는 검사면 통과 속력이 계획을 3.950~4.395m/s 초과한 점과 후방 천이 중 추력 배분 불일치가 4,420표본 중 3,987표본에서 보고된 점입니다.
+후방 천이 초반에 일부 모터 명령이 유한하지 않은 표본도 있습니다. [종료 기록 검사](ground/README.md#시뮬레이션-착륙-기록-확인)는 5회 모두 `모의 임무 단계 충족 · ULog 경고 있음`으로 종료 코드 1을 반환했습니다.
+다섯 번의 반복 결과를 실물 기체의 비행 안정성이나 바람·통신 단절 조건으로 일반화할 수 없습니다.
+
+### 천이 지령 기록 비교
+
+[`recovery` 전용 패치](ground/tools/tailsitter_recovery.patch)에서 `trajectory_setpoint`의 200ms 기록 제한을 해제했습니다. 지령 발행 주기와 비행 제어값은 이번 기록 변경에서 유지했습니다.
+임시 계측으로 각 천이 구간에서 발행되고 위치제어기가 같은 구간에 실제 사용한 고유 지령을 추렸습니다.
+아래 분수는 그중 시각과 값이 ULog에도 일치한 개수입니다.
+
+| 기록 설정 | 전방 천이 | 후방 천이 | 전체 ULog 용량 ÷ 모의 시간 |
+|---|---:|---:|---:|
+| 기존 200ms · RT315–316 | 23/402 | 70/1,226 | 426 kB/s |
+| 제한 해제 · RT317–318 | 413/413 | 1,239/1,239 | 429 kB/s |
+
+두 조건에서 각각 화면 없이 1회, 관제 UI를 비표시로 구동해 1회 측정했습니다.
+제한 해제 후 전방 천이 로그에는 같은 구간에 사용되지 않은 지령도 61개 있었습니다.
+이 수치는 로그에서 제어기 입력을 확인할 수 있었던 범위입니다. RF 통신 성공률이나 모든 발행의 기록을 보장하지 않습니다.
+임시 계측은 배포 빌드에 포함하지 않았습니다.
+
+### 코드와 패키지 점검
+
+배포 후보를 빈 디렉터리에 풀고 ROS 2 Humble에서 `bash ground/tools/build_workspace.sh`로 `jol_sim`, `jol_perception`, `balloon_locator`를 빌드했습니다.
+관제 화면 재생 6건도 다시 통과했습니다. 아래의 전체 검사 건수와 중복되므로 합산하지 않습니다.
+
+저장소 루트에서 빌드한 환경을 불러오고 두 테스트 디렉터리를 함께 검사합니다.
+
+```bash
+source /opt/ros/humble/setup.bash
+source ground/install/local_setup.bash
+export PYTHONPATH="$PWD:$PWD/ground/balloon_locator:$PWD/ground/support/jol_perception:$PWD/ground/balloon_locator/test:$PWD/ground/support/jol_perception/test:${PYTHONPATH:-}"
+QT_QPA_PLATFORM=offscreen PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -B -m pytest \
+  --import-mode=importlib -q -rs -p no:cacheprovider \
+  ground/balloon_locator/test ground/support/jol_perception/test
+```
+
+기존 PX4·Gazebo 의존성이 설치된 노트북에서 네트워크와 실물 장치를 격리해 실행한 결과는 **6,447개 통과, 51개 건너뜀, 실패 0개**입니다.
+건너뛴 항목은 이 저장소에 포함되지 않은 원본 프로젝트의 독립 관제·시뮬 실행기 27개, 실물 카메라 실행기 1개, 짐벌 자료 도구 3개, 정적 비행 평가 도구 20개입니다.
+실물 기체, GPS, 짐벌, Pi 및 텔레메트리 재연결은 이번 검사에 포함되지 않았습니다.
+
+## 구성과 실물 관제
+
+실물 지상국은 USB 짐벌 영상·GPU 탐지·3배/5.5배 추적·Pi/텔레메트리 점검과 지름 20cm 가정의
+추정 경로 표시를 제공합니다. [실물 관제 실행 안내](ground/README.md)에서 교정된 경로와 표시용 경로의 차이를 확인할 수 있습니다.
 
 | 위치 | 역할 |
 |---|---|
@@ -13,7 +95,7 @@
 | [`drone/`](drone/) | Pi 온보드 통신·비행 제어·Hailo/PiCamera2 탐지 코드 |
 
 `balloon-station`의 상태·경로·명령 통신은 **RF 텔레메트리 전용**입니다.
-Pi에 먼저 [`drone/run_telemetry_relay.sh`](drone/run_telemetry_relay.sh)를 실행해야 하며,
+Pi에서 [중계 프로그램](drone/run_telemetry_relay.sh)이 먼저 실행 중이어야 하며,
 이 명령은 SSH로 자동 설치하거나 프로그램을 시작하지 않습니다. Pi Hailo/HEF 탐지는 별도 로컬
 프로그램이며 실시간 내부 영상은 RF로 전송하지 않습니다. 실제 4로터 테일시터 FC 설정·
 공통 좌표 교정·비행 준비 검증은 남아 있습니다.
@@ -27,11 +109,13 @@ Pi에 먼저 [`drone/run_telemetry_relay.sh`](drone/run_telemetry_relay.sh)를 �
 | 파일 | 담당 화면·기능 |
 |---|---|
 | [`hardware_ui.py`](ground/balloon_locator/balloon_locator/hardware_ui.py) | 전체 배치, 짐벌 영상, 2D·3D 경로, 순찰·좌표 락·출발 버튼 |
+| [`experiment_ui.py`](ground/support/jol_perception/jol_perception/experiment_ui.py) | 시뮬과 실물의 공통 화면·기록기, 정적 관측 표와 기존 LiDAR 목록 |
+| [`camera_display.py`](ground/balloon_locator/balloon_locator/camera_display.py) | 카메라 미리보기, 오래된 영상 숨김, 화면 표시 지연 집계 |
 | [`station_status_ui.py`](ground/balloon_locator/balloon_locator/station_status_ui.py) | FC·Pi·RF 연결 상태, 수평계, 배터리·GPS·HOME 거리/고도 |
 | [`airframe_status_ui.py`](ground/balloon_locator/balloon_locator/airframe_status_ui.py) | 오른쪽 기체 도면, 부품·모터 상태 색상 |
 | [`station_execution_ui.py`](ground/balloon_locator/balloon_locator/station_execution_ui.py) | 경로 실행 요청·진행 상태 |
 | [`station_rtl_ui.py`](ground/balloon_locator/balloon_locator/station_rtl_ui.py) | RTL 복귀 요청·응답 상태 |
-| [`station_display_filter.py`](ground/balloon_locator/balloon_locator/station_display_filter.py) | 10초 상태 집계와 수치 표시용 선형 보간 |
+| [`station_display_filter.py`](ground/balloon_locator/balloon_locator/station_display_filter.py) | 10초 상태 집계와 표시 전용 칼만 평활화·제한 예측 |
 
 실행 스크립트는 **[`ground/tools/run_field_station.sh`](ground/tools/run_field_station.sh)**입니다.
 저장소 루트에서 아래 명령을 사용하면 영상·탐지 프로세스와 UI를 함께 시작합니다.
@@ -52,9 +136,15 @@ balloon-station
 두 명령 중 **하나만** 실행합니다. 기본값은 1080p/30FPS 입력 요청, 설치된 GPU 환경 우선,
 짐벌 정지 상태입니다. UI에서 **연결 점검 → 순찰 → 좌표 락 · 5.5×** 순서로 조작합니다.
 Pi 중계가 없으면 영상 관제는 계속 열리며 RF 상태는 미수신으로 표시합니다.
-왼쪽에는 크기를 줄인 짐벌 영상과 XY 평면·거리/고도·고정 시점 XYZ 경로를 묶습니다.
-오른쪽에는 기체 도면·FC 수평계·모드·ARM·배터리·GPS·위치를 크게 표시하고,
-그 아래 **HOME 수평 직선거리/상대고도**를 큰 숫자로 표시합니다.
+영상은 HDMI→USB 캡처 장치에서 노트북으로 직접 받고, 짐벌 제어용 USB-UART와
+FC→Pi→RF 텔레메트리는 따로 연결합니다. 기본 실행에서는 SSH 영상 수신을 끕니다.
+화면의 **기준 기체 · 4로터 테일시터**는 요청한 기종입니다. FC가 보고한 기종과
+실행기 지원 여부는 별도로 표시합니다. [영상 재연결과 점검 기준](ground/README.md#영상-수신과-재연결)을 참고하세요.
+
+현재 main의 Hummingbird 화면은 짐벌 영상 옆에 **지도 / 3D 경로** 탭을 표시합니다.
+오른쪽 **FC** 패널에서 기체 도면·모드·ARM·배터리·GPS·위치와 HOME 거리/고도를 확인합니다.
+영상·경로·오른쪽 패널 사이 경계를 끌어 크기를 조절하고, 드론 자세창은 **왼쪽 아래 ↙**를
+끌어 확대·축소합니다. FC 패널의 기체 그림·상태표·HOME 사이 경계도 조절할 수 있습니다.
 사용자 원본 STL을 상부 사선으로 내려다본 고정 도면과 내부 부품의 투시 개략 박스를 표시합니다.
 상태는10초마다 표시를 갱신하며 해당 구간에 유효 응답이1회 이상이면 초록, 미수신이면 주황입니다.
 확인된 이상은 즉시 빨강으로 표시합니다. P1–P4는 도면 위치이며
@@ -62,13 +152,14 @@ Pi 중계가 없으면 영상 관제는 계속 열리며 RF 상태는 미수신�
 장착 위치나 배선을 보증하지 않습니다. 도면은 한 번만 그려 재사용하며 실물 UI는 최대화해 열립니다.
 수신 경로는 **FC USB/UART → Pi 상시 중계 → RF → 노트북**입니다.
 HOME 거리는 누적 비행거리가 아니며 카메라 원점과도 다릅니다. ESC 실측 메시지가 없으면
-모터 상태는 `실측 미수신`으로 표시합니다. 연속 수치는 새 수신값까지 0.4초 선형 보간하며,
-수신 공백에는 마지막 수치를 고정하고 흐린 색으로 구분합니다. `이전`·경과시간 문구는
-툴팁에만 표시하며 외삽하지 않습니다. 상태 수신은 한 RF 포트·세션을 유지하는 연속 방식이며,
+모터 상태는 `실측 미수신`으로 표시합니다. 자세는 yaw를 포함한 회전을0.4초 보간하며,
+다음 관측이 없으면 그 자세를 유지합니다. 위치·속도 등은 표시 전용 칼만 필터로 최대1.5초
+예측한 뒤 종료값에 고정합니다. 이력·경과시간은 툴팁에
+남기며 원본 관측 시각은 갱신하지 않습니다. 상태 수신은 한 RF 포트·세션을 유지하는 연속 방식이며,
 3초마다 닫고 다시 열지 않습니다. 처음10초는 수신 대기이며, 같은 원본의 반복 표시는 새 수신으로
 세지 않습니다. 명령 전송 시에만 포트를 넘기고 끝나면 수신을 재개합니다.
 GPS는 FIX·위성 수·HDOP를 함께 표시합니다. 누락된 GPS/HOME은 Pi에서 제한된 단발 조회를
-하며, 수신되지 않은 값은 `—`로 둡니다. 보간·표시 이력은 FC 위치 유효성이나 실행 조건에 사용하지 않습니다.
+하며, 수신되지 않은 값은 `—`로 둡니다. 평활화·예측·표시 이력은 FC 위치 유효성이나 실행 조건에 사용하지 않습니다.
 **RTL · 복귀**는 명시적으로 눌렀을 때 FC의 복귀 명령을 요청합니다.
 명령 ACK와 실제 AUTO.RTL 모드 관측을 구분하며 착륙 완료를 뜻하지 않습니다.
 실행 중 RTL로 넘기면 이전 경로·STOP/LAND 루프가 복귀를 덮어쓰지 않습니다.
@@ -96,13 +187,18 @@ GPS는 FIX·위성 수·HDOP를 함께 표시합니다. 누락된 GPS/HOME은 Pi
 함께 저장합니다. **상세 → 기록 → UI 기록 종료** 또는 창 닫기로 종료합니다.
 녹화 준비 실패나 출발 조건 변경 시 명령을 보내지 않습니다. [녹화 형식과 범위](ground/README.md#영상과-좌표-기록)
 
+저장한 텔레메트리를 조회하려면 이 노트북에서 `balloon-station logs`를 실행합니다.
+기본 폴더의 기존 JSONL과 새 압축 기록을 자동으로 읽고 모의 시험 표식, GPS·RF, 좌표 유효 건수, 영상 색인과 사건 수를 집계합니다.
+장비 연결은 필요 없습니다. [기록 형식과 판정 범위](ground/README.md#영상과-좌표-기록)를 참고하세요.
+
 | 할 일 | 명령 또는 UI 조작 | 범위 |
 |---|---|---|
 | 영상·Pi RF 중계·FC 수신 점검 | UI의 **연결 점검** | 링크별 결과를 구분. FC 수신 점검은 비행 명령을 보내지 않음 |
 | Pi·RF 경로 송수신 시험 | **상세 → 통신 시험 → 시험 경로 준비 → 모의 출발** | 실제 Pi·RF 필요. 모의 위치·시험 상태만 사용하며 FC를 구동하지 않음 |
 | 장비 없이 계산·시험 프로토콜 검사 | [로컬 모의 검사 명령](ground/README.md#터미널에서-연결-점검과-로컬-모의-검사) | 합성 입력 검사이며 실제 통신·비행 검증과 다름 |
 | 카메라 센서 시뮬레이션 | 아래 `run_sensor_sim.sh` | Gazebo 영상·좌표 검사, PX4 및 실물 장치 없음 |
-| MC 비행 시뮬레이션 | `bash ground/tools/build_workspace.sh` 후 `bash ground/tools/run_gazebo.sh` | Gazebo/PX4/MAVROS 설치·빌드 필요. 실물 비행 실행과 분리 |
+| 운동장 배치 확인 | `balloon-sim stadium setup` | [무대 위 책상과 트랙의 3m 표식](ground/README.md#청주대-종합운동장)을 정적 장면으로 확인 |
+| 비행 시뮬레이션 구분 | [실행기별 화면과 기종](ground/README.md#시뮬과-실물-화면에서-공유하는-부분) | 기본 테일시터와 기존 멀티콥터 비교 환경을 분리 |
 
 ```bash
 # 반경 50m 원 안, 높이 5~20m, 중심 기준 좌우 ±0.5m 흔들림
@@ -118,7 +214,7 @@ bash ground/tools/run_sensor_sim.sh --seed 42 --radius 50 \
 현재 실행기는 **일반 멀티콥터 전용**이며,
 사용자의 **4로터 테일시터 VTOL 실기체 비행은 지원·검증이 완료되지 않았습니다.**
 
-## 진행 현황
+## 실물 관제 구현과 이전 점검 기록
 
 **2026-12-07 업데이트. 이전 공개 기준: [b61fc25](https://github.com/SeyeongW/PX4-ROS2/commit/b61fc250e6096bca70a9ca700eb79f23e05ef16d).**
 실물 관측·짐벌 추적·추정 경로 표시와 모의 명령 전달을 구현했습니다.
@@ -131,7 +227,7 @@ bash ground/tools/run_sensor_sim.sh --seed 42 --radius 50 \
 | 짐벌 | SIYI A8 mini USB-UART 제어, 순찰→중앙 조준→3배 추적→사용자 좌표 락·5.5배 추적. 표적 유실 조건에 따라 3배 재탐색. 고배율 미세 보정과 반복 순찰 후 락 상태 전환 보완 |
 | 짧은 미탐 | 동일한 확정 표적·유효 움직임 보정·신선 영상일 때 3배의 실제 검출 3회를 0.8초 창에서 누적. 확인 기억과 락 의도를 마지막 실제 검출부터 최대 0.8초 유지. 미탐은 회전·새 줌·거리 측정 또는 기억 시각 갱신의 근거로 사용하지 않음 |
 | 좌표·경로 | 원본 박스·풍선 지름·줌·짐벌 자세로 추정. 표시용 목표를 정수m로 채택하고 마지막 채택 원본값에서5m 이내 변화는 유지. 최신 후보 확인100Hz·경로 생성 최대1Hz, 5.5배 락 직후 첫 관측은 즉시 계산 시도. 교정된 UKF·실제 명령 경로는 별도 흐름 |
-| 관제 UI | 왼쪽 짐벌 영상·지름(cm) 입력과 XY·거리/고도·시점 고정 XYZ 그래프, 오른쪽 확대 기체 도면·상태. USB 화면은 최신 영상을 유지하고 화면용 박스만 최대250ms 지연을 허용해 시차 표시. 아래에 수평계·HOME 거리/고도·GPS·Pi/FC·ARM·모드·배터리·LOCAL_NED 상태. 락 진행과 출발 불가 이유 표시 |
+| 관제 UI | Hummingbird 영상·지도/3D 경로와 FC 상태 패널. 경계 드래그 및 자세창 모서리로 크기 조절. 지름(cm) 입력, HOME·GPS·Pi/FC·ARM·모드·배터리·LOCAL_NED, 락 진행과 출발 불가 이유 표시. USB 최신 영상·화면용 박스 최대250ms 지연 처리 |
 | 연결 점검 | 영상·RF 왕복·FC 수신 점검. 네트워크/SSH/호스트 시계 검사는 사용하지 않음. Pi 상시 중계 설치·시작은 별도 필요 |
 | 명령 전달 | 경로 준비·해시/ACK 대조·출발·중지 상태 전환 구현. 실물 Pi/RF의 합성 경로 시험과 가상 FC의 전체 흐름 검증 완료. 실제 비행은 별도 승인·설정·현재 FC 상태 검사를 요구 |
 
@@ -142,7 +238,7 @@ bash ground/tools/run_sensor_sim.sh --seed 42 --radius 50 \
 [명령 준비](ground/balloon_locator/balloon_locator/station_prepare.py),
 [FC 상태 수신](ground/balloon_locator/balloon_locator/station_live_status.py).
 
-### 최근 검증 결과
+### 이전 장비 연결과 모의 시험 결과
 
 **2026-12-07 RF 전용 전환:** 상태·사전점검·경로 준비·모의 명령·선택 실행·RTL을 Pi 상시
 중계에 연결했습니다. 수평계·HOME 거리/고도·GPS 표시를 추가했습니다. 가상 FC/직렬 포트와
@@ -240,6 +336,7 @@ PX4-ROS2/
 │   │   │                         # station_*·field_*: RF 상태·명령과 선택형 Pi/FC 실행
 │   │   ├── config/               # 실측 교정·현장/실행 설정 템플릿, 시뮬 설정
 │   │   ├── launch/               # ROS 실행 구성
+│   │   ├── worlds/cju_stadium/   # 청주대 종합운동장과 3m 배치도 전용 정적 장면
 │   │   └── test/                 # 계산·UI·모의 통신/FC 회귀 검사
 │   ├── support/jol_perception/   # 공통 UI·경로 계획·MAVROS 지원
 │   └── support/jol_sim/          # Gazebo 월드·모델·지원 코드
@@ -273,7 +370,7 @@ flowchart LR
 
 ## 시뮬레이션 조건과 기존 결과
 
-**기본 MC 비행 시뮬레이션 조건:** 사용자 STL 조립 기체·배터리 포함 총 2kg 가정, 멀티콥터 1대, 지름 30cm 정적 풍선 1개, 시스템 오른쪽 40m·높이 10m. LiDAR는 사용하지 않습니다.
+**저수준 `run_gazebo.sh`의 기본 MC 조건:** 사용자 STL 조립 기체·배터리 포함 총 2kg 가정, 멀티콥터 1대, 지름 30cm 정적 풍선 1개, 시스템 오른쪽 40m·높이 10m. LiDAR는 사용하지 않습니다.
 
 기본 카메라는 SIYI A8 mini의 **명목 1920×1080·HFOV 81°·25Hz**입니다. 실물 교정·코덱·노출·지연까지 재현한 모델은 아닙니다. 현재 이 조건에서는 풍선은 검출되지만 거리 불확실도가 커서 **좌표 락·발사가 차단됩니다.** 아래 비행 결과는 명시적으로 선택한 12° 망원 대조 조건입니다.
 
@@ -312,19 +409,55 @@ flowchart LR
 
 새 속도의 정상 비행 수치는 **대조 조건 성공 실행 1회**입니다. 통과 판정은 센서 추정 좌표 중심의 **1.2m × 1.2m 가상 게이트**에 기체 반경 0.3m를 반영한 기준입니다. 실제 30cm 풍선 접촉·실기체 성능·성공률 근거가 아닙니다. 이전 저속 설정의 중단·귀환·착륙·초기화 성공(귀환 수평 오차 0.187m)을 새 속도 검증으로 대체하지 않습니다.
 
-## MC 비행 시뮬레이션 설치·실행
+## 카메라 영상만 확인
+
+`balloon-sim camera`를 실행하면 고정 카메라의 1080p 영상이 뜹니다. 창을 닫거나 Q를 누르면 종료됩니다. 바로가기가 없으면 저장소 루트에서 `bash ground/tools/run_balloon_sim.sh camera`를 사용하세요.
+
+- 렌즈부터 풍선 중심까지의 거리는 30m입니다. 풍선은 지상 10m에 정지하고 방향은 실행마다 시야 안에서 달라집니다.
+- 영상 전용 시험의 기본 지름은 실물 관제와 같은 20cm입니다. 기존 30cm 영상과 윤곽 설정은 `balloon-sim camera --balloon-diameter-m 0.30 --profile sim`으로 재현합니다. PX4 비행 비교는 30cm를 유지합니다.
+- Gazebo가 배치를 정하고 별도 검출기는 영상만 구독합니다. 정답 좌표 발행, 짐벌 구동, 비행제어기, 녹화는 사용하지 않습니다.
+- 노란 박스는 YOLO 후보, 초록 박스는 선택한 윤곽 검사를 통과한 결과입니다. 기본 `usb`는 실물 USB의 단일 프레임 윤곽 기준입니다. 실물의 시간 추적과 짐벌 움직임 보정은 이 영상 시험에 포함되지 않습니다.
+- `balloon-sim camera --headless --seconds 20`은 첫 영상부터 20초 동안 집계합니다. 같은 명령 끝에 `--empty`를 붙이면 풍선 없는 장면에서 오검출을 확인할 수 있습니다.
+
+## 비행 시뮬레이션 설치·실행
+
+이 노트북에서 설치된 PX4·Gazebo·GPU 환경으로 바로 실행합니다.
+
+```bash
+balloon-sim                         # 30m 풍선, PX4 네이티브 테일시터 시험
+balloon-sim --far                   # 50m 풍선, 같은 테일시터 시험
+balloon-sim --mc                    # 30m 풍선, 기존 멀티콥터 대조
+balloon-sim --near                  # 약7.84m 정지 풍선, 기존 MC·3m 이륙 조건
+```
+
+위 명령 중 하나만 실행하고 UI에서 **탐색 → 락·경로 → 발사** 순서로 조작합니다.
+바로가기가 없는 PC에서는 저장소 루트의 `bash ground/tools/run_balloon_sim.sh`를 사용합니다.
+기본 풍선은 높이10m, 중앙정렬 카메라 사선거리30m, 좌우±0.5m/3초 조건입니다.
+`--far`는50m입니다. 무작위 배치는 `random_target:=true target_seed:=`로 선택합니다.
+1080p·YOLO+OpenCV ROI·GPU 추론을 사용하며 실물3×/5.5× 디지털줌은 아직 모사하지 않습니다.
+원거리 좌표의 불확실도를 유지한 실험이며 풍선 접촉 정확도는 검증되지 않았습니다.
+기본은 `stl_pacer_tailsitter.json`의 총 2kg·4로터·PX4 기체 설정 1045를 사용하는 천이 시험입니다.
+수직7m 이륙 후 전방천이를 요청하며, 풍선 뒤160m를 후방천이·제동 공간으로 둡니다.
+공력·관성은 미측정 가정입니다. UI의 실제 VTOL 상태와 기수 수직편차를 확인해야 하며,
+전환 명령 수락이나 계획 통과만으로 안정 비행을 보증하지 않습니다.
+시뮬의 속도 초과 자동중단은 사용자 요청으로 껐습니다. 계획의20m/s는 기준속도이며,
+실제 초과 시 계산한 제동 여유를 보장하지 않습니다. 관측한90° 천이와 풍선 통과 성공은 구분합니다.
+`run_tailsitter_sim.sh`와 `run_vision_center.sh`도 `balloon-sim`과 같은 테일시터 기본 설정을 사용합니다. 저수준 `run_gazebo.sh`는 여전히 MC가 기본입니다.
+출력은 기본적으로 종료 시 삭제됩니다.
+
+새 환경을 설치하거나 개별 구성요소를 지정할 때는 다음 절차를 사용합니다.
 
 Ubuntu 22.04, ROS 2 Humble, Gazebo Classic 11, MAVROS 및 패키지 의존성이 설치된 환경에서 실행합니다.
 
 ```bash
-git clone --branch main --single-branch https://github.com/SeyeongW/PX4-ROS2.git
+git clone --branch jo --single-branch https://github.com/SeyeongW/PX4-ROS2.git
 cd PX4-ROS2/ground
 ./tools/build_px4.sh       # PX4·Gazebo 플러그인이 없을 때 최초 빌드
 ./tools/build_workspace.sh
-./tools/run_tailsitter_sim.sh
+./tools/run_balloon_sim.sh
 ```
 
-`run_tailsitter_sim.sh`는 기존 명령 호환 이름이며 기본 비행은 멀티콥터입니다. 기존 로컬 PX4 빌드를 사용하는 명령은 [패키지 실행 안내](ground/README.md)에 있습니다. 새 PC의 클린 빌드는 별도 비행 검증이 필요합니다. 실행 자료는 기본적으로 임시 저장하며, 명시적 `static_output:=/절대경로` 지정 시에만 보존합니다.
+기본 테일시터 실행에는 YOLO 가중치와 추론용 Python 환경도 필요합니다. 경로와 기존 로컬 PX4 빌드 사용법은 [패키지 실행 안내](ground/README.md)에 있습니다. 새 PC의 클린 빌드는 별도 비행 검증이 필요합니다. 실행 자료는 기본적으로 임시 저장하며, 명시적 `static_output:=/절대경로` 지정 시에만 보존합니다.
 
 ## 남은 작업
 

@@ -1,4 +1,5 @@
 """Gimbal commands require current observations; fake UDP never touches hardware."""
+import signal
 import struct
 import time
 from types import SimpleNamespace
@@ -14,6 +15,62 @@ from vision_msgs.msg import Detection2D, Detection2DArray
 from balloon_locator.gimbal_tracker_node import GimbalTrackerNode
 from balloon_locator.siyi_gimbal_node import SiyiGimbalNode
 from balloon_locator import siyi_protocol as sp
+
+
+@pytest.mark.parametrize('signum', (signal.SIGINT, signal.SIGTERM))
+@pytest.mark.parametrize('entry', ['gimbal_tracker_node', 'balloon_locator_node', 'gazebo_bridge', 'balloon_detector_node'])
+def test_shutdown_finishes_callback_and_restores_handlers(monkeypatch, signum, entry):
+    from importlib import import_module
+    from rclpy.executors import SingleThreadedExecutor
+    from rclpy.node import Node
+    before = signal.getsignal(signum)
+    calls = []
+    destroy = Node.destroy_node
+
+    def check_destroy(self):
+        try:
+            assert rclpy.ok()
+            assert self.executor is None
+            assert not rclpy.get_global_executor().get_nodes()
+            calls.append('destroy')
+        finally:
+            destroy(self)
+
+    def receive(self, timeout_sec=None):
+        assert timeout_sec is not None and not calls
+        signal.raise_signal(signum)
+        assert rclpy.ok()
+        calls.append('callback')
+
+    monkeypatch.setattr(SingleThreadedExecutor, 'spin_once', receive)
+    monkeypatch.setattr(Node, 'destroy_node', check_destroy)
+    args = ['--ros-args', '-p', 'use_sim_time:=true']
+    if entry == 'balloon_locator_node':
+        args += ['-p', 'pose_source:=tf']
+    import_module('balloon_locator.' + entry).main(args=args)
+    assert calls == ['callback', 'destroy'] and not rclpy.ok()
+    assert signal.getsignal(signum) == before
+
+
+def test_shutdown_restores_context_and_signals_after_destroy_error():
+    from rclpy.node import Node
+    from balloon_locator.ros_utils import spin_node
+
+    class BrokenCleanup(Node):
+        def destroy_node(self):
+            super().destroy_node()
+            raise RuntimeError('cleanup error')
+
+    def factory():
+        node = BrokenCleanup('cleanup_test')
+        signal.raise_signal(signal.SIGTERM)
+        return node
+
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(RuntimeError, match='cleanup error'):
+        spin_node(factory, args=[])
+    assert not rclpy.ok()
+    assert signal.getsignal(signal.SIGTERM) == before
 
 
 def ack_frame(command, data, seq=7):

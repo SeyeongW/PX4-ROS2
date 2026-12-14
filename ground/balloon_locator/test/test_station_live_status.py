@@ -296,6 +296,45 @@ def test_no_fix_and_malformed_gps_cannot_validate_home_distance(change):
     json.dumps(packet, allow_nan=False)
 
 
+@pytest.mark.parametrize('change,reason', [
+    ({}, 'ok'), (dict(fix=0, stamp=0), 'no_gps'), (dict(fix=1), 'no_fix'),
+    (dict(fix=2), 'fix_2d'), (dict(fix=255), 'invalid_fix'),
+    (dict(stamp=0), 'missing_timestamp'), (dict(lat=2147483647), 'invalid_coordinates'),
+])
+def test_gps_diagnostic_preserves_source_time_and_distinguishes_silence(change, reason):
+    state = live.FCStatus(1, 1)
+    state.feed(packed(heartbeat()), 10.)
+    assert state.snapshot(10., None)['gps'] is None
+    state.feed(packed(gps(**change)), 10.)
+    report = state.snapshot(10., None)['gps']
+    assert report['reason'] == reason and report['valid'] is (reason == 'ok')
+    assert report['source_time_usec'] == change.get('stamp', 1000)
+    assert report['coordinates_in_range'] is ('lat' not in change)
+    expired = state.snapshot(12.01, None)['gps']
+    assert not expired['valid'] and expired['reason'] == 'stale'
+
+
+def test_px4_zero_stamp_no_gps_revokes_fix_without_reopening_old_samples():
+    state = live.FCStatus(1, 1)
+    state.feed(packed(heartbeat(), gps(1000000), home(), global_position()), 10.)
+    assert state.snapshot(10., None)['home_relative']['valid']
+    fault = packed(gps(0, fix=0, satellites=255, eph=65535, epv=65535))
+    for now in (11.01, 11.5):
+        assert len(state.feed(fault, now)) == 1
+        packet = state.snapshot(now, None)
+        assert packet['gps']['fix_type'] == 0 and not packet['gps']['valid']
+        assert packet['gps']['satellites'] is packet['gps']['hdop'] is None
+        assert not packet['home_relative']['valid']
+        assert packet['observation_ids']['GPS_RAW_INT'] == [0, now]
+        assert state.stamps['GPS_RAW_INT'] == 1000000  # Keep the high-water mark.
+    for stamp in (0, 999999, 1000000):
+        assert not state.feed(packed(gps(stamp)), 11.6)
+        assert state.snapshot(11.6, None)['gps']['fix_type'] == 0
+    assert not state.feed(packed(gps(2000000), system=2), 11.7)
+    assert len(state.feed(packed(gps(2000000)), 11.8)) == 1
+    assert state.snapshot(11.8, None)['gps']['valid']
+
+
 def test_gps_sentinels_and_missing_accuracy_extensions_do_not_become_zero_accuracy():
     state = live.FCStatus(1, 1)
     state.feed(packed(gps(satellites=255, eph=65535, epv=65535, h_acc=0, v_acc=4294967295)), 1.)
@@ -336,7 +375,7 @@ def test_rf_home_and_global_display_are_forwarded_within_existing_bandwidth_budg
     forwarder, sender = live.TelemetryForwarder(radio, 57600), live.FCStatus(1, 1)
     for index in range(100):
         stamp, now = (index+1)*1000, index*.01
-        forwarder.forward(sender.feed(packed(heartbeat(), sys_status(), gps(stamp),
+        forwarder.forward(sender.feed(packed(heartbeat(), _gps_health(), gps(stamp),
             home(), global_position(stamp), odometry(stamp)), now), now)
     assert 0 < len(wire) <= 2048
     received = live.FCStatus(1, 1)
@@ -487,6 +526,48 @@ def test_primary_battery_cells_and_unknown_values():
     message.voltages = [65535]*10
     state.feed(packed(message), 2.)
     assert state.snapshot(2., None)['battery']['voltage_v'] is None
+
+
+def test_primary_battery_warning_has_its_own_age_and_never_comes_from_pack_one():
+    state = live.FCStatus(1, 1)
+    pack = M.MAVLink_battery_status_message(0, 0, 0, 32767, [65535]*10, -1, -1, -1, -1,
+        charge_state=M.MAV_BATTERY_CHARGE_STATE_FAILED, fault_bitmask=M.MAV_BATTERY_FAULT_CELL_FAIL)
+    state.feed(packed(pack), 10.)
+    state.feed(packed(sys_status()), 11.)
+    pack.id, pack.charge_state, pack.fault_bitmask = 1, M.MAV_BATTERY_CHARGE_STATE_OK, 0
+    state.feed(packed(pack), 12.)
+    packet = state.snapshot(12.25, None)
+    assert packet['battery']['source_message'] == 'SYS_STATUS'
+    assert packet['battery_status'] == dict(age_sec=2.25, charge_state=5, fault_bitmask=4)
+    pack.id = 0
+    state.feed(packed(pack), 13.)
+    assert state.snapshot(13., None)['battery_status'] == dict(age_sec=0., charge_state=1, fault_bitmask=0)
+
+
+@pytest.mark.parametrize('pack_first', [False, True])
+def test_battery_same_receipt_prefers_measurements_but_newer_empty_report_wins(pack_first):
+    state = live.FCStatus(1, 1)
+    empty = sys_status(65535, -1, -1)
+    pack = M.MAVLink_battery_status_message(0, 0, 0, 32767,
+        [12300] + [65535]*9, 125, -1, -1, 77)
+    state.feed(packed(pack, empty) if pack_first else packed(empty, pack), 10.)
+    report = state.snapshot(10.25, None)['battery']
+    assert report['source_message'] == 'BATTERY_STATUS' and report['source_message_id'] == 147
+    assert report['battery_id'] == 0 and report['age_sec'] == .25
+    assert (report['voltage_v'], report['current_a'], report['remaining_pct']) == (12.3, 1.25, 77)
+    state.feed(packed(empty), 11.)
+    newest = state.snapshot(11., None)['battery']
+    assert newest['source_message'] == 'SYS_STATUS' and newest['battery_id'] is None
+    assert newest['voltage_v'] is newest['current_a'] is newest['remaining_pct'] is None
+
+
+def test_battery_same_receipt_keeps_partial_sys_status_without_mixing():
+    state = live.FCStatus(1, 1)
+    pack = M.MAVLink_battery_status_message(0, 0, 0, 32767, [65535]*10, 125, -1, -1, 77)
+    state.feed(packed(sys_status(0, -1, -1), pack), 10.)
+    report = state.snapshot(10., None)['battery']
+    assert report['source_message'] == 'SYS_STATUS' and report['voltage_v'] == 0.
+    assert report['current_a'] is report['remaining_pct'] is None
 
 
 def test_battery_provenance_uses_one_actual_message_without_filling_from_older_fields():
@@ -1155,3 +1236,38 @@ raise SystemExit(live.main(['--remote-telemetry', '--nonce', '123']))
         process.communicate()
         for fd in (fc_master, fc_slave, rf_master, rf_slave):
             os.close(fd)
+
+
+def _gps_health(present=True, enabled=True, healthy=True):
+    message = sys_status()
+    bit = M.MAV_SYS_STATUS_SENSOR_GPS
+    message.onboard_control_sensors_present = bit if present else 0
+    message.onboard_control_sensors_enabled = bit if enabled else 0
+    message.onboard_control_sensors_health = bit if healthy else 0
+    return message
+
+
+@pytest.mark.parametrize('flags,reason', [
+    ((False, False, False), 'gps_absent'),
+    ((True, False, False), 'gps_disabled'),
+    ((True, True, False), 'gps_fault'),
+])
+def test_gps_health_revokes_raw_fix_without_overruling_absolute_estimator(flags, reason):
+    state = live.FCStatus(1, 1)
+    state.feed(packed(heartbeat(), gps(), home(), global_position()), 10.)
+    assert state.snapshot(10., None)['home_relative']['valid']
+    state.feed(packed(_gps_health(*flags)), 10.2)
+    p = state.snapshot(10.2, None)
+    assert p['gps']['reason'] == reason and not p['gps']['valid']
+    assert not p['global_position']['valid'] and not p['home_relative']['valid']
+    state.feed(packed(estimator(flags=M.ESTIMATOR_POS_HORIZ_ABS | M.ESTIMATOR_POS_VERT_ABS)), 10.3)
+    p = state.snapshot(10.3, None)
+    assert not p['gps']['valid'] and p['home_relative']['valid']
+
+
+def test_gps_health_expiry_does_not_veto_new_fix():
+    state = live.FCStatus(1, 1)
+    state.feed(packed(_gps_health(False, False, False)), 1.)
+    state.feed(packed(heartbeat(), gps(), home(), global_position()), 6.1)
+    p = state.snapshot(6.1, None)
+    assert p['gps']['valid'] and p['home_relative']['valid']

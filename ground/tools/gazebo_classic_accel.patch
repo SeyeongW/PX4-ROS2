@@ -1,0 +1,68 @@
+--- a/include/gazebo_mavlink_interface.h
++++ b/include/gazebo_mavlink_interface.h
+@@ -259,2 +259,7 @@
+   bool imu_received_once_ {false};
++  Eigen::Vector3d accel_sum_ = Eigen::Vector3d::Zero();
++  Eigen::Vector3d gyro_sum_ = Eigen::Vector3d::Zero();
++  unsigned imu_samples_{0};
++  int64_t last_imu_usec_{0};
++  bool imu_contiguous_{true};
+   int64_t last_imu_message_seq_{0};
+@@ -266,2 +271,4 @@
++  std::mutex groundtruth_mutex_;
++  bool groundtruth_received_{false};
+   double groundtruth_lat_rad_{0.0};
+   double groundtruth_lon_rad_{0.0};
+--- a/src/gazebo_mavlink_interface.cpp
++++ b/src/gazebo_mavlink_interface.cpp
+@@ -599,2 +599,6 @@
+-  // Always send Gyro and Accel data at full rate (= sim update rate)
+   SendSensorMessages();
++  // Both callbacks hold imu_received_mutex_ across the lockstep boundary.
++  accel_sum_.setZero();
++  gyro_sum_.setZero();
++  imu_samples_ = 0;
++  imu_contiguous_ = true;
+@@ -686,2 +690,20 @@
+   imu_data.gyro_b = Eigen::Vector3d(gyro_b.X(), gyro_b.Y(), gyro_b.Z());
++  // Use the same fixed-step SITL time window for specific force and angular rate.
++  // Leave the latest sample untouched for incomplete or discontinuous batches.
++  if (enable_lockstep_ && !hil_mode_ && update_skip_factor_ > 1) {
++    const int64_t delta_us = static_cast<int64_t>(imu_message->time_usec()) - last_imu_usec_;
++    // A 250 Hz lockstep period spans 4000 us. Check the boundary with the previous batch too.
++    const int64_t min_us = 4000 / update_skip_factor_;
++    const int64_t max_us = (4000 + update_skip_factor_ - 1) / update_skip_factor_;
++    if (imu_received_once_ && (diff != 1 || delta_us < min_us || delta_us > max_us)) {
++      imu_contiguous_ = false;
++    }
++    last_imu_usec_ = imu_message->time_usec();
++    accel_sum_ += imu_data.accel_b;
++    gyro_sum_ += imu_data.gyro_b;
++    if (++imu_samples_ == update_skip_factor_ && imu_contiguous_) {
++      imu_data.accel_b = accel_sum_ / imu_samples_;
++      imu_data.gyro_b = gyro_sum_ / imu_samples_;
++    }
++  }
+   mavlink_interface_->UpdateIMU(imu_data);
+@@ -766,3 +788,10 @@
+-  hil_state_quat.lat = groundtruth_lat_rad_ * 180 / M_PI * 1e7;
+-  hil_state_quat.lon = groundtruth_lon_rad_ * 180 / M_PI * 1e7;
+-  hil_state_quat.alt = groundtruth_altitude_ * 1000;
++  {
++    std::lock_guard<std::mutex> lock(groundtruth_mutex_);
++    // PX4 uses the first SITL truth sample as its local projection origin.
++    if (!hil_mode_ && !groundtruth_received_) {
++      return;
++    }
++    hil_state_quat.lat = groundtruth_lat_rad_ * 180 / M_PI * 1e7;
++    hil_state_quat.lon = groundtruth_lon_rad_ * 180 / M_PI * 1e7;
++    hil_state_quat.alt = groundtruth_altitude_ * 1000;
++  }
+@@ -818,5 +847,7 @@
+   // update groundtruth lat_rad, lon_rad and altitude
++  std::lock_guard<std::mutex> lock(groundtruth_mutex_);
+   groundtruth_lat_rad_ = groundtruth_msg->latitude_rad();
+   groundtruth_lon_rad_ = groundtruth_msg->longitude_rad();
+   groundtruth_altitude_ = groundtruth_msg->altitude();
++  groundtruth_received_ = true;
+   // the rest of the data is obtained directly on this interface and sent to

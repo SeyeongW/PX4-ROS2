@@ -9,7 +9,8 @@ import time
 import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-from .station_display_filter import StatusWindow
+from .station_display_filter import StatusWindow, display_source
+from .station_live_status import battery_notice, rf_reply_current
 from .stl_airframe import ASSET_NAMES, _mesh_bounds
 
 
@@ -64,10 +65,7 @@ def component_states(packet, received_at, *, now=None):
         return _number(age) and 0 <= age and age+elapsed <= limit
 
     rf = p.get('transport') == 'telemetry'
-    count = p.get('radio_rx_bytes')
-    proof = (rf and p.get('remote_bridge_state') != 'fail'
-             and p.get('radio_session_confirmed') is True
-             and type(count) is int and 0 < count <= 10**12)
+    proof = rf_reply_current(p, elapsed)
     ssh = p.get('transport') == 'ssh' and p.get('ssh_state') == 'pass'
     if proof:
         set_state('pi', 'ok', '응답', '이번 RF 세션의 Pi 중계 nonce 응답 수신')
@@ -108,6 +106,21 @@ def component_states(packet, received_at, *, now=None):
                     set_state(key, 'fault', '이상', 'FC SYS_STATUS: 활성 부품의 health 비트 이상')
                 elif item.get('healthy') is True:
                     set_state(key, 'ok', '정상', 'FC SYS_STATUS: 감지·활성·health 정상 보고')
+    battery = p.get('battery')
+    notice = battery_notice(p, elapsed)
+    if notice and (notice[0] == 'fault' or states['battery']['state'] != 'fault'):
+        set_state('battery', *notice, '주 배터리 BATTERY_STATUS · '+notice[1])
+    elif states['battery']['state'] == 'ok':
+        if 'battery' not in p:
+            set_state('battery', 'ok', '센서 정상', 'SYS_STATUS 센서 보고만 수신')
+        elif not isinstance(battery, dict) or not fresh(battery.get('age_sec'), 5.):
+            set_state('battery', 'unknown', '미확인', '최신 배터리 수치 미수신')
+        elif not ((_number(battery.get('voltage_v')) and battery['voltage_v'] >= 0)
+                  or _number(battery.get('current_a'))
+                  or (_number(battery.get('remaining_pct')) and 0 <= battery['remaining_pct'] <= 100)):
+            set_state('battery', 'unknown', '미측정', '배터리 전압·전류·잔량 미제공')
+        else:
+            set_state('battery', 'ok', '센서 정상', 'SYS_STATUS 센서 정상 · 배터리 수치 수신')
     imu = [states[key]['state'] for key in ('gyro', 'accel')]
     if 'fault' in imu:
         set_state('imu', 'fault', '이상', 'FC 자이로/가속도 중 health 이상 보고')
@@ -205,10 +218,12 @@ def _render_airframe(directory):
     painter = QtGui.QPainter(image)
     painter.setRenderHint(QtGui.QPainter.Antialiasing)
     painter.setPen(QtCore.Qt.NoPen)
+    # Reuse the 86 possible grey brushes and convert a triangle to native floats in one pass.
+    brushes = {v: QtGui.QBrush(QtGui.QColor(v, v+2, v+4)) for v in range(65, 151)}
+    shades = (65+85*light).astype(int)
     for index in np.argsort(faces.mean(axis=1) @ depth):
-        shade = int(65+85*light[index])
-        painter.setBrush(QtGui.QColor(shade, shade+2, shade+4))
-        painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(*point) for point in xy[index]]))
+        painter.setBrush(brushes[shades[index]])
+        painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(*point) for point in xy[index].tolist()]))
     painter.end()
     anchors = {name: tuple(np.asarray(point) @ projection*scale+offset) for name, point in PODS.items()}
     return image, anchors
@@ -240,13 +255,13 @@ class AirframeStatusWidget(QtWidgets.QWidget):
     def update_status(self, packet, received_at, live=None, *, now=None):
         now = time.monotonic() if now is None else now
         p = packet if isinstance(packet, dict) and live is not False else {}
-        source = tuple(p.get(key) for key in ('transport', 'device', 'telemetry_device'))
+        source = display_source(p)
         if (live is False or not _number(now)
                 or self._last_update is not None and now < self._last_update
-                or any(source) and self._source is not None and source != self._source
+                or source and self._source is not None and source != self._source
                 or _number(received_at) and received_at > now):
             self.clear_history()
-        if any(source):
+        if source:
             self._source = source
         self._last_update = now
         states = component_states(p, received_at, now=now)
@@ -259,11 +274,22 @@ class AirframeStatusWidget(QtWidgets.QWidget):
         # failures revoke old success immediately, without changing raw gates.
         invalidate = {key for key, item in states.items()
                       if explicit_failure and item['state'] == 'unknown'}
+        if fresh_packet and (battery_notice(p, elapsed) or
+                             states['fc']['state'] == 'ok' and 'battery' in p
+                             and states['battery']['state'] == 'unknown'):
+            invalidate.add('battery')
         health = p.get('sensor_health') or {}
         health = health if isinstance(health, dict) else {}
         health_age = health.get('age_sec')
         items = health.get('components') or {}
         items = items if isinstance(items, dict) else {}
+        gps = p.get('gps')
+        relative = p.get('home_relative')
+        gps_rejected = fresh_packet and (
+            isinstance(relative, dict) and relative.get('reason') == 'fc_restart_unconfirmed'
+            or isinstance(gps, dict) and _number(gps.get('age_sec')) and 0 <= gps['age_sec'] <= 2.-elapsed
+            and (gps.get('valid') is False or type(gps.get('fix_type')) is not int
+                 or not 3 <= gps['fix_type'] <= 8))
         gps_health_revoked = False
         for key in states:
             component_keys = ('gyro', 'accel') if key == 'imu' else (key,)
@@ -276,13 +302,9 @@ class AirframeStatusWidget(QtWidgets.QWidget):
                                       and items[k].get('present') is True
                                       and items[k].get('enabled') is True
                                       and items[k].get('healthy') is False for k in component_keys))
-            gps = p.get('gps')
-            no_fix = (key == 'gps' and fresh_packet and isinstance(gps, dict)
-                      and _number(gps.get('age_sec')) and 0 <= gps['age_sec']+elapsed <= 2.
-                      and type(gps.get('fix_type')) is int and gps['fix_type'] < 3)
             if key == 'gps':
-                gps_health_revoked = disabled or (reported_fault and not no_fix)
-            revoked = disabled or reported_fault or no_fix
+                gps_health_revoked = disabled or (reported_fault and not gps_rejected)
+            revoked = disabled or reported_fault or (key == 'gps' and gps_rejected)
             if revoked:
                 invalidate.add(key)
         # Source tokens are equality-only IDs, never clocks shared across hosts.
@@ -298,11 +320,17 @@ class AirframeStatusWidget(QtWidgets.QWidget):
         for key, kind in sources.items():
             if kind in raw_ids:
                 observation_ids[key] = (kind, raw_ids[kind])
+        if 'BATTERY_STATUS' in raw_ids and 'battery' in invalidate:
+            observation_ids['battery'] = ('BATTERY_STATUS', raw_ids['BATTERY_STATUS'])
         if p.get('transport') == 'telemetry' and 'radio_observation_id' in p:
             for key in ('pi', 'radio'):
-                observation_ids[key] = ('PING', p['radio_observation_id'])
+                observation_ids[key] = ('RF', p['radio_observation_id'])
         self.states = self._status_window.update(states, now=now, invalidate=invalidate,
                                                  observation_ids=observation_ids)
+        # The previous window can contain valid samples while the current link is silent.
+        for key, item in self.states.items():
+            if item['state'] == 'ok' and states[key]['state'] == 'unknown':
+                item.update(held=True, text='구간 수신', reason='10초 구간 수신 이력 · 현재 미확인')
         lines = [f'{label}: {self.states[key]["text"]} — {self.states[key]["reason"]}' for key, label in ROWS]
         lines += [f'{key}: {self.states[key]["text"]} — {self.states[key]["reason"]}'
                   for key in ('gyro', 'accel', 'mag', 'baro', 'camera', 'esc')]
@@ -314,9 +342,15 @@ class AirframeStatusWidget(QtWidgets.QWidget):
                   '내부 6개 박스는 투시 배치 개략도이며 실물 위치·크기를 나타내지 않습니다.']
         if self.mesh_error:
             lines.append('도면 없음: '+self.mesh_error)
-        self.setToolTip('\n'.join(lines))
-        self.setAccessibleDescription('\n'.join(lines))
-        self.update()
+        detail = '\n'.join(lines)
+        if detail != self.toolTip():
+            self.setToolTip(detail)
+            self.setAccessibleDescription(detail)
+            self.update()
+
+    def _color(self, key):
+        item = self.states[key]
+        return QtGui.QColor(COLORS['unknown' if item.get('held') else item['state']])
 
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
@@ -352,7 +386,7 @@ class AirframeStatusWidget(QtWidgets.QWidget):
             for index, (key, label) in enumerate(INTERNAL_BOXES):
                 box = QtCore.QRectF(image_rect.left()+side*(.36+.15*(index % 2)),
                                    image_rect.top()+side*(.32+.14*(index//2)), side*.13, side*.105)
-                color = QtGui.QColor(COLORS[self.states[key]['state']])
+                color = self._color(key)
                 painter.setPen(QtGui.QPen(color, max(1., text_size*.07)))
                 painter.setBrush(QtGui.QColor(color.red(), color.green(), color.blue(), 65))
                 painter.drawRect(box)
@@ -360,7 +394,7 @@ class AirframeStatusWidget(QtWidgets.QWidget):
                 painter.drawText(box, QtCore.Qt.AlignCenter, label)
             for key, (x, y) in self.anchors.items():
                 point = QtCore.QPointF(image_rect.left()+x/512.*side, image_rect.top()+y/512.*side)
-                color = QtGui.QColor(COLORS[self.states[key]['state']])
+                color = self._color(key)
                 painter.setPen(QtGui.QPen(color, max(1.5, text_size*.12)))
                 painter.setBrush(QtGui.QColor(SURFACE))
                 radius = max(7., side*.052)
@@ -384,14 +418,14 @@ class AirframeStatusWidget(QtWidgets.QWidget):
             row = QtCore.QRectF(row_x-4., content_top+index*step, self.width()-row_x-2., step)
             painter.fillRect(row, QtGui.QColor('#2c3b48' if index % 2 == 0 else SURFACE))
             y = row.center().y()
-            painter.setBrush(QtGui.QColor(COLORS[item['state']]))
+            painter.setBrush(self._color(key))
             painter.setPen(QtCore.Qt.NoPen)
             radius = max(2.5, text_size*.2)
             painter.drawEllipse(QtCore.QPointF(row_x+3., y), radius, radius)
             painter.setPen(QtGui.QColor(TEXT))
             label_rect = QtCore.QRectF(label_x, row.top(), value_x-label_x-column_gap, step)
             painter.drawText(label_rect, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, label)
-            painter.setPen(QtGui.QColor(COLORS[item['state']]))
+            painter.setPen(self._color(key))
             value_rect = QtCore.QRectF(value_x, row.top(), max(0., self.width()-value_x-8), step)
             value = metrics.elidedText(item['text'], QtCore.Qt.ElideRight, int(value_rect.width()))
             painter.drawText(value_rect, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, value)

@@ -107,3 +107,172 @@ def test_explicit_simulation_topic_does_not_publish_hardware_approval():
     finally:
         node.destroy_node()
         rclpy.shutdown()
+
+
+@pytest.fixture
+def preview(viewer, monkeypatch):
+    import cv2
+    from sensor_msgs.msg import Image
+
+    node, _, clock, _ = viewer
+    pixels = []
+    monkeypatch.setattr(cv2, 'imshow', lambda _, canvas: pixels.append(
+        (canvas[290, 120, 0], canvas[290, 760, 0])))
+    monkeypatch.setattr(cv2, 'waitKey', lambda _: -1)
+
+    def send(channel, stamp_ns, value, *, malformed=False):
+        image = Image(height=2, width=2, step=6, encoding='bgr8',
+                      data=bytes([value]) * (11 if malformed else 12))
+        image.header.frame_id = channel
+        image.header.stamp = Time(nanoseconds=stamp_ns).to_msg()
+        (node._on_ground_image if channel == 'ground' else node._on_image)(image)
+
+    def display(*, refresh=True):
+        if refresh:
+            node._render_dashboard()
+        return pixels[-1]
+
+    return node, clock, send, display
+
+
+def test_preview_titles_do_not_claim_unreported_optics(preview, monkeypatch):
+    import cv2
+    _, _, send, _ = preview
+    labels = []
+    monkeypatch.setattr(cv2, 'putText', lambda img, text, *args: labels.append(text))
+    for channel in ('ground', 'onboard'):
+        send(channel, 10_000_000_000, 100)
+    assert '1. GROUND GIMBAL CAMERA' in labels
+    assert '2. DRONE ONBOARD CAMERA' in labels
+
+
+@pytest.mark.parametrize('channel,index', [('ground', 0), ('onboard', 1)])
+def test_preview_cannot_rewind_or_refresh_from_replay(preview, channel, index):
+    node, clock, send, display = preview
+    stamp = 10_000_000_000
+    send(channel, stamp - 2_000_000_000, 80)
+    send(channel, stamp + 1_000_000_000, 90)
+    assert display()[index] == 0
+    send(channel, stamp - 1, 100)
+    send(channel, stamp, 110, malformed=True)
+    assert display()[index] == 100
+    send(channel, stamp, 120)
+    clock[0] += .6
+    send(channel, stamp - 1, 130)
+    send(channel, stamp, 140)
+    assert display()[index] == 120
+    clock[0] += .5
+    assert display()[index] == 0
+    send(channel, stamp, 150)
+    assert display()[index] == 0
+    assert node.frame_count == (2 if index else 0)
+
+
+def test_preview_timer_expires_both_feeds_while_ros_time_is_paused(preview):
+    node, clock, send, display = preview
+    stamp = node.get_clock().now().nanoseconds
+    send('ground', stamp, 100)
+    send('onboard', stamp, 120)
+    # Exclude a pending tick from the fixture's initial ROS clock jump.
+    next(timer for timer in node.timers if timer.callback == node._render_dashboard).reset()
+    assert display(refresh=False) == (100, 120)
+    clock[0] += node.max_age + .1
+    for _ in range(4):
+        rclpy.spin_once(node, timeout_sec=.1)
+        if display(refresh=False) == (0, 0):
+            break
+    assert node.get_clock().now().nanoseconds == stamp
+    assert display(refresh=False) == (0, 0)
+
+
+def test_preview_clock_jump_expires_both_feeds_and_allows_restart(preview):
+    node, _, send, display = preview
+    send('ground', 9_800_000_000, 100)
+    send('onboard', 9_800_000_000, 120)
+    assert display() == (100, 120)
+    node.get_clock().set_ros_time_override(Time(nanoseconds=9_900_000_000))
+    assert display() == (0, 0)
+    send('onboard', 9_700_000_000, 130)
+    send('ground', 9_700_000_000, 110)
+    assert display() == (110, 130)
+    node.get_clock().set_ros_time_override(Time(seconds=11))
+    assert display() == (0, 0)
+    send('ground', 11_000_000_000, 140)
+    node.get_clock().set_ros_time_override(Time(seconds=1))
+    send('onboard', 1_000_000_000, 160)
+    assert display() == (0, 160)
+
+
+@pytest.mark.parametrize('channel', ['ground', 'onboard'])
+@pytest.mark.parametrize('order', ['image_first', 'detections_first'])
+def test_overlay_only_on_corresponding_camera_exposure(viewer, monkeypatch, channel, order):
+    import cv2
+    import numpy as np
+    from sensor_msgs.msg import Image
+    from vision_msgs.msg import Detection2D, Detection2DArray
+
+    node, sent, clock, _ = viewer
+    shown = []
+    monkeypatch.setattr(cv2, 'imshow', lambda _, canvas: shown.append(canvas.copy()))
+    monkeypatch.setattr(cv2, 'waitKey', lambda _: -1)
+    node.get_clock().set_ros_time_override(Time(seconds=11))
+    image = Image(height=360, width=640, step=1920, encoding='bgr8', data=bytes(360*1920))
+    image.header.frame_id = channel + '_optical'
+    image.header.stamp.sec = 11
+    det = Detection2D()
+    det.bbox.center.position.x, det.bbox.center.position.y = 160., 120.
+    det.bbox.size_x = det.bbox.size_y = 20.
+    batch = Detection2DArray(detections=[det])
+    batch.header.frame_id = image.header.frame_id
+    batch.header.stamp.sec = 11
+    receive_image = node._on_ground_image if channel == 'ground' else node._on_image
+    receive_detection = node._on_ground_detection if channel == 'ground' else node._on_detection
+    offset = 0 if channel == 'ground' else 640
+
+    def marked():
+        node._render_dashboard()
+        return np.any(shown[-1][110:135, offset+146:offset+176, 1])
+
+    if order == 'image_first':
+        receive_image(image)
+        assert not marked()
+        receive_detection(batch)
+    else:
+        receive_detection(batch)
+        receive_image(image)
+    assert marked()
+    assert not any(image.data), 'drawing must not modify the acquired BGR8 buffer'
+
+    # A late result from the previous exposure cannot erase a current mark.
+    old = Detection2DArray(detections=[det])
+    old.header.frame_id = image.header.frame_id
+    old.header.stamp.sec = 10
+    receive_detection(old)
+    assert marked()
+
+    # An explicit empty result for the displayed image clears a painted box.
+    empty = Detection2DArray(header=image.header)
+    receive_detection(empty)
+    assert not marked()
+    for stamp, nsec, camera in [(1, 0, image.header.frame_id), (11, 1, image.header.frame_id),
+                                 (11, 0, 'other_camera'), (11, 0, '')]:
+        mismatch = Detection2DArray(detections=[det])
+        mismatch.header.stamp.sec = stamp
+        mismatch.header.stamp.nanosec = nsec
+        mismatch.header.frame_id = camera
+        receive_detection(mismatch)
+        assert not marked()
+    receive_detection(batch)
+    assert marked()
+    newer = Image(height=360, width=640, step=1920, encoding='bgr8', data=bytes(360*1920))
+    newer.header.frame_id = image.header.frame_id
+    newer.header.stamp.sec = 11
+    newer.header.stamp.nanosec = 1
+    receive_image(newer)
+    assert not marked()
+    receive_detection(batch)
+    assert not marked(), 'a late detection cannot rewind the displayed image'
+    clock[0] += node.max_age + .1
+    receive_image(image)
+    assert not marked(), 'a repeated timestamp must not revive an expired detection'
+    assert not sent

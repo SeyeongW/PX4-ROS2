@@ -4,6 +4,7 @@ The same source is sent to the trusted SSH host's Python stdin; no remote
 installation, persistent responder, or results directory is created.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
 import math
@@ -19,6 +20,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 DEFAULT_DEVICE = '/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0'
@@ -28,6 +30,26 @@ PROBES = 5
 # preflight clock screen: transport/processing still consume that age budget.
 CLOCK_OFFSET_LIMIT_S = .5
 CLOCK_STEP_TOLERANCE_S = .02
+SUPPORTED_MULTICOPTERS = frozenset((
+    'MAV_TYPE_QUADROTOR', 'MAV_TYPE_HEXAROTOR', 'MAV_TYPE_OCTOROTOR',
+    'MAV_TYPE_TRICOPTER', 'MAV_TYPE_DODECAROTOR', 'MAV_TYPE_DECAROTOR',
+))
+
+
+def airframe_issue(status):
+    """Report compatibility with field_fc_link separately from RF reception."""
+    kind, firmware = status.get('mavtype'), status.get('firmware')
+    if not all(isinstance(value, str) and value for value in (kind, firmware)):
+        return '기체 형식 미확인'
+    if firmware != 'MAV_AUTOPILOT_PX4':
+        return 'FC 펌웨어 미지원'
+    if kind in SUPPORTED_MULTICOPTERS:
+        return ''
+    if kind.startswith('MAV_TYPE_VTOL_'):
+        # Different dialect revisions use both VTOL_ and VTOL_TAILSITTER_.
+        rotors = {'DUOROTOR': '2로터 ', 'QUADROTOR': '4로터 '}.get(kind.rsplit('_', 1)[-1], '')
+        return rotors + 'VTOL · 실행기 미지원'
+    return '실행기 기체 형식 미지원'
 
 
 def emit(check, state, detail, **metrics):
@@ -62,6 +84,18 @@ def command(argv, *, timeout=3, input=None):
         stop_process(proc)
 
 
+def video_age_issue(status, elapsed=0.):
+    """Age the original status values, including time spent waiting in the UI."""
+    source = status.get('source_age_sec')
+    result = status.get('result_age_sec')
+    if 'source_age_sec' in status and not (
+            type(source) in (int, float) and 0 <= source <= .5 and 0 <= elapsed <= .5 - source):
+        return '영상 원본 수신 지연 또는 시각 무효'
+    if not (type(result) in (int, float) and 0 <= result <= 1. and 0 <= elapsed <= 1. - result):
+        return '영상 원본 수신 · 처리 결과 대기' if source is not None else '영상 처리 결과 갱신 필요'
+    return ''
+
+
 class VideoWindow:
     """Require current stream frames to advance throughout one observation window."""
     def __init__(self):
@@ -71,17 +105,24 @@ class VideoWindow:
         self.last = None
         self.samples = 0
         self.dimensions = (None, None)
+        self.issue = ''
 
     def accept(self, status, now):
         session, seq = status.get('usb_session_id'), status.get('source_sequence')
-        age = status.get('result_age_sec')
+        reader = status.get('capture_session', 0)
         valid = (status.get('video') == 'live' and status.get('capture') == 'streaming'
                  and isinstance(session, str) and bool(session)
-                 and type(seq) is int and seq >= 0
-                 and type(age) in (int, float) and math.isfinite(age) and 0 <= age <= 1.)
+                 and type(reader) is int and reader >= 0 and type(seq) is int and seq >= 0)
         if not valid:
             self.__init__()
             return
+        issue = video_age_issue(status)
+        if issue:
+            self.__init__()
+            self.issue = issue
+            return
+        self.issue = ''
+        session = (session, reader)
         if (session != self.session or self.seq is None or seq <= self.seq
                 or self.last is None or now - self.last > 1.):
             self.start, self.samples = now, 0
@@ -97,6 +138,13 @@ class VideoWindow:
 
 class ImageWindow(VideoWindow):
     """Ethernet input: validate the image payload and advancing source stamps."""
+    def __init__(self):
+        super().__init__()
+        self.fresh_until = 0.
+
+    def ready(self, now):
+        return super().ready(now) and now <= self.fresh_until
+
     def accept_image(self, message, now, ros_now_ns):
         channels = {'bgr8': 3, 'rgb8': 3, 'bgra8': 4, 'rgba8': 4, 'mono8': 1,
                     'mono16': 2, '8UC1': 1, '8UC3': 3}.get(message.encoding)
@@ -107,15 +155,17 @@ class ImageWindow(VideoWindow):
                 or message.step < message.width * channels
                 or len(message.data) != message.step * message.height
                 or stamp.sec < 0 or not 0 <= stamp.nanosec < 1000000000
-                or source_ns <= 0 or not -.05 <= source_age <= 1.):
+                or source_ns <= 0 or not -.05 <= source_age <= .5):
             self.accept({}, now)
             return
+        # Receipt cannot restart the preview's half-second source lifetime.
+        self.fresh_until = now + (.5 - max(0., source_age))
         self.accept(dict(video='live', capture='streaming', usb_session_id='image',
                          source_sequence=source_ns, result_age_sec=max(0., source_age),
                          width=message.width, height=message.height), now)
 
 
-def check_video(topic, image_topic=None):
+def check_video(topic, image_topic=None, cancelled=None):
     import rclpy
     from std_msgs.msg import String
     context = rclpy.context.Context()
@@ -145,12 +195,15 @@ def check_video(topic, image_topic=None):
         node.create_subscription(String, topic, receive, 1)
     try:
         deadline = time.monotonic() + 3.
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not (cancelled and cancelled.is_set()):
             executor.spin_once(timeout_sec=.1)
         ok = window.ready(time.monotonic())
-        return ('pass' if ok else 'fail', '연속 영상 수신' if ok else '영상 프레임 갱신 확인 필요',
-                dict(width=window.dimensions[0], height=window.dimensions[1],
-                     advancing_samples=window.samples))
+        metrics = dict(width=window.dimensions[0], height=window.dimensions[1],
+                       advancing_samples=window.samples)
+        if ok and not image_topic:
+            metrics.update(usb_session_id=window.session[0], capture_session=window.session[1])
+        return ('pass' if ok else 'fail', '연속 영상 수신' if ok else window.issue or '영상 프레임 갱신 확인 필요',
+                metrics)
     finally:
         executor.shutdown()
         node.destroy_node()
@@ -366,10 +419,7 @@ def probe_fc(port, system_id, component_id):
                        mavtype=name('MAV_TYPE', heartbeat.type),
                        armed=bool(heartbeat.base_mode & M.MAV_MODE_FLAG_SAFETY_ARMED),
                        system_status=name('MAV_STATE', heartbeat.system_status))
-        # Keep the standalone receiver aligned with field_fc_link's supported types.
-        supported = {M.MAV_TYPE_QUADROTOR, M.MAV_TYPE_HEXAROTOR, M.MAV_TYPE_OCTOROTOR,
-                     M.MAV_TYPE_TRICOPTER, M.MAV_TYPE_DODECAROTOR, M.MAV_TYPE_DECAROTOR}
-        if heartbeat.autopilot != M.MAV_AUTOPILOT_PX4 or heartbeat.type not in supported:
+        if airframe_issue(metrics):
             reasons.append('multicopter')
         if metrics['armed']:
             reasons.append('armed')
@@ -544,11 +594,12 @@ def probe_radio(port, nonce, *, observe=None):
         matched = False
         while time.monotonic() - start < 1.2 and not matched:
             payload = port.read(512)
+            received = time.monotonic()
             if observe is not None:
-                observe(payload, time.monotonic())
+                observe(payload, received)
             for message in parser.parse_buffer(payload) or ():
                 if ping_matches(message, nonce, seq):
-                    delays.append((time.monotonic() - start) * 1000.)
+                    delays.append((received - start) * 1000.)
                     matched = True
                     break
     return dict(sent=PROBES, received=len(delays), loss_percent=100.*(PROBES-len(delays))/PROBES,
@@ -591,23 +642,34 @@ def check_relay(args, settings):
         return (state, detail, metrics), ('skip', 'RF 포트 연결 후 확인', {})
     nonce = secrets.randbits(63) or 1
     receiver = TelemetryReceiver(settings, nonce, sequences=range(PROBES))
+
+    def sample(now):
+        status = receiver.snapshot(now, settings['device'])
+        return dict(connected=status['connected'], fc_ready=False, flight_ready=False,
+                    tx_bytes=0, fc_status=status, sample_monotonic=now)
+
+    def observe(payload, now):
+        nonlocal next_report
+        receiver.feed(payload, now)
+        if now >= next_report:
+            emit('fc', 'running', 'RF 점검 중 · FC 수신 상태', **sample(now))
+            next_report = now + .5
+
     with open_radio(args.telemetry_device, args.telemetry_baud) as port:
         port.reset_input_buffer()
         started = time.monotonic()
-        metrics = probe_radio(port, nonce, observe=receiver.feed)
+        next_report = started + .5
+        metrics = probe_radio(port, nonce, observe=observe)
         while time.monotonic()-started < 3.:
-            receiver.feed(port.read(4096), time.monotonic())
-    status = receiver.status.snapshot(time.monotonic(), settings['device'])
-    status.update(transport='telemetry', ssh_state='disabled',
-        radio_session_confirmed=receiver.session_confirmed, radio_rx_bytes=receiver.rx_bytes,
-        radio_fc_messages=receiver.fc_messages)
+            observe(port.read(4096), time.monotonic())
+    final = sample(time.monotonic())
+    status = final['fc_status']
     ok = metrics['received'] == PROBES
     radio_result = ('pass' if ok else 'fail',
         f'RF 왕복 {metrics["received"]}/{PROBES}', metrics)
     fc_result = ('pass' if status['connected'] else 'fail',
-        'FC heartbeat 수신 · 비행 승인 아님' if status['connected'] else 'RF에서 FC heartbeat 미수신',
-        dict(connected=status['connected'], fc_ready=False, flight_ready=False,
-            tx_bytes=0, fc_status=status))
+        'FC heartbeat 수신 · ' + (airframe_issue(status) or '비행 준비 미검증')
+        if status['connected'] else 'RF에서 FC heartbeat 미수신', final)
     return radio_result, fc_result
 
 
@@ -630,27 +692,35 @@ def run(args):
             return 1
     states = {}
     emit('video', 'running', '점검 중')
-    try:
-        state, detail, metrics = check_video(args.status_topic, getattr(args, 'image_topic', None))
-    except (OSError, RuntimeError, ValueError, ImportError) as error:
-        state, detail, metrics = 'fail', '영상 점검 실패 · '+type(error).__name__, {}
-    states['video'] = state
-    emit('video', state, detail, **metrics)
     for check, detail in (('wifi', 'RF 통신 사용 · Wi-Fi 불필요'),
                           ('ssh', '사용 안 함 · Pi 상시 중계'),
                           ('clock', 'RF 수신시각 사용 · 기기간 시계 동기화 미검증')):
         emit(check, 'skip', detail, required=False)
     emit('telemetry', 'running', 'Pi 상시 RF 중계 확인 중')
     emit('fc', 'running', '같은 RF 포트에서 FC 상태 수신 중')
-    try:
-        radio_result, fc_result = check_relay(args, settings)
-    except (OSError, RuntimeError, ValueError, ImportError) as error:
-        radio_result = 'fail', 'RF 점검 실패 · '+type(error).__name__, {}
-        fc_result = 'skip', 'RF 연결 후 FC 확인', {}
-    for check, result in (('telemetry', radio_result), ('fc', fc_result)):
-        state, detail, metrics = result
-        states[check] = state
-        emit(check, state, detail, **metrics)
+    # The main thread stays the sole serial owner and JSONL writer. The camera
+    # uses its own ROS context and can release it promptly on a UI cancellation.
+    cancelled = threading.Event()
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix='video_check') as worker:
+        video = worker.submit(check_video, args.status_topic, getattr(args, 'image_topic', None), cancelled)
+        try:
+            try:
+                radio_result, fc_result = check_relay(args, settings)
+            except (OSError, RuntimeError, ValueError, ImportError) as error:
+                radio_result = 'fail', 'RF 점검 실패 · '+type(error).__name__, {}
+                fc_result = 'skip', 'RF 연결 후 FC 확인', {}
+            for check, result in (('telemetry', radio_result), ('fc', fc_result)):
+                state, detail, metrics = result
+                states[check] = state
+                emit(check, state, detail, **metrics)
+            try:
+                state, detail, metrics = video.result()
+            except (OSError, RuntimeError, ValueError, ImportError) as error:
+                state, detail, metrics = 'fail', '영상 점검 실패 · '+type(error).__name__, {}
+            states['video'] = state
+            emit('video', state, detail, **metrics)
+        finally:
+            cancelled.set()
     ready = all(value == 'pass' for value in states.values())
     print(json.dumps(dict(event='complete', connection_ready=ready, flight_ready=False,
         config_sha256=config_sha256)), flush=True)

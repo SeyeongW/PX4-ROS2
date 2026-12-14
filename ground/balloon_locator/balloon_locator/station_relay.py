@@ -1,6 +1,7 @@
 """Persistent Pi FC/RF serial owner. No SSH, video transport, or auto ARM.
 
-Only explicitly addressed RTL is forwarded to the FC. Missing GPS/HOME display
+Only explicitly addressed RTL and idle, disarmed board-level calibration are
+forwarded to the FC. Missing GPS/HOME display
 observations may be requested individually, with bounded attempts and no rate or
 parameter changes. Path receipts and synthetic rehearsals stay in memory.
 Flight execution additionally requires a local validated
@@ -62,6 +63,8 @@ class Relay:
         self.ping_nonce = None
         self.rtl = None
         self.rtl_nonce = None
+        self.level = None
+        self.level_nonces = []
         self.owner = self.receiver = None
         self.owner_at = -math.inf
         self.recent_sessions = []
@@ -83,6 +86,8 @@ class Relay:
         kind = message.get_type()
         epoch = self.status.epoch
         accepted = self.status.feed(bytes(message.get_msgbuf()), now)
+        if self.level is not None and (self.status.epoch != epoch or self.status.restart_pending):
+            self.level.invalidate('FC_restart_unconfirmed')
         if self.status.epoch != epoch:
             self.latest.clear()
             self.fc_latest.clear()
@@ -99,6 +104,10 @@ class Relay:
             self.fc_latest[kind] = (message, now)
         if self.rtl is not None:
             self.rtl.receive(message, now)
+        if self.level is not None and self.level.receive(message, now):
+            # Only this selected FC transaction's new ACK/start/progress/result;
+            # never add generic COMMAND_ACK or STATUSTEXT forwarding.
+            self.output.write(bytes(message.get_msgbuf()))
         self._display_ack(message, now)
         if (kind == 'COMMAND_ACK' and message.command == self.M.MAV_CMD_NAV_RETURN_TO_LAUNCH
                 and getattr(message, 'target_system', 0) in (0, preflight.LOCAL_ID)
@@ -142,6 +151,7 @@ class Relay:
         if (self.display_disabled or self.radio_failed or self.status.restart_pending
                 or self.session is not None or self.owner is not None
                 or (self.rtl is not None and self.rtl.active)
+                or self._level_busy(now)
                 or getattr(self.connection, 'portdead', False)
                 or not self._heartbeat(now) or self.ping_nonce is None
                 or not 0. <= now-self.last_ping <= 4.
@@ -213,6 +223,56 @@ class Relay:
             self.link._pending = self.link._origin_query = None
             self.link.native_rtl = transaction
         self.rtl, self.rtl_nonce = transaction, self.ping_nonce
+        if self.level is not None:
+            self.level.invalidate('RTL_requested')  # Explicit RTL keeps its existing priority.
+        transaction.request(now)
+
+    def _level_busy(self, now):
+        if self.level is None or not self.level.active:
+            return False
+        from .station_rtl import LEVEL_TIMEOUT_SEC
+        result = self.level.status(now)
+        if result['state'] in ('confirmed', 'failed') or (
+                result['state'] == 'rejected' and not result['accepted']):
+            return False
+        # Losing the observer/nonce does not cancel an FC calibration. Keep its
+        # original bounded reservation; never issue another command as recovery.
+        return now-self.level.started <= LEVEL_TIMEOUT_SEC
+
+    def _native_level(self, message, now):
+        if (message.command != self.M.MAV_CMD_PREFLIGHT_CALIBRATION
+                or (message.target_system, message.target_component) != self.status.source
+                or message.confirmation != 0
+                or any(getattr(message, 'param'+str(i)) != (2. if i == 5 else 0.)
+                       for i in range(1, 8))
+                or self.ping_nonce is None or self.ping_nonce in self.level_nonces
+                or not 0. <= now-self.last_ping <= 4.
+                or not self._heartbeat(now, disarmed=True)
+                or self.status.restart_pending or self.radio_failed
+                or self.owner is not None or self.session is not None or self.link is not None
+                or (self.rtl is not None and self.rtl.active)
+                or self._level_busy(now)):
+            return
+        from .station_rtl import NativeLevelCalibration
+        wire = bytes(message.get_msgbuf())
+
+        def send(*_args):
+            count = self.connection.write(wire)
+            if count != len(wire):
+                raise OSError('partial_FC_write')
+            self.fc_tx += count
+
+        owner = SimpleNamespace(system_id=self.settings['system_id'],
+            component_id=self.settings['component_id'], sender=(preflight.LOCAL_ID, preflight.COMPONENT),
+            mav=self.connection, _address=lambda: None,
+            _encoder=SimpleNamespace(command_long_send=send))
+        transaction = NativeLevelCalibration(owner)
+        heartbeat, received = self.fc_latest['HEARTBEAT']
+        transaction.receive(heartbeat, received)
+        if not transaction.ready(now):
+            return
+        self.level = transaction
+        self.level_nonces = (self.level_nonces+[self.ping_nonce])[-16:]
         transaction.request(now)
 
     def _release(self):
@@ -225,8 +285,12 @@ class Relay:
     def _expired(self, now):
         if self.session is not None:
             return  # ExecutionSession alone decides safe exit / link-loss action.
-        if self.receiver is not None and hasattr(self.receiver, 'expire'):
+        if isinstance(self.receiver, prepare.Receiver):
             self.receiver.expire()
+            # The tick can precede packet acceptance. The receiver owns its
+            # lease and must clear the held bytes before we drop the reference.
+            if self.receiver.release_reason is None:
+                return
         if self.owner is not None and now-self.owner_at > 4.:
             self._release()
 
@@ -270,7 +334,7 @@ class Relay:
         key = (payload_type, nonce)
         reply = dict(n=nonce, q=seq, ok=False)
         self._expired(now)
-        if self.owner is not None and self.owner != key:
+        if self._level_busy(now) or (self.owner is not None and self.owner != key):
             reply['e'] = 'busy'
         elif self.owner is None and key in self.recent_sessions:
             reply['e'] = 'session_expired'
@@ -322,6 +386,8 @@ class Relay:
             if (kind == 'PING' and message.target_system == preflight.REMOTE_ID
                     and message.target_component == preflight.COMPONENT
                     and 0 < message.time_usec < 2**63):
+                if self.level is not None and message.time_usec != self.ping_nonce:
+                    self.level.invalidate('radio_session_changed')
                 self.last_ping, self.ping_nonce = now, message.time_usec
                 self.parser.ping_send(message.time_usec, message.seq, preflight.LOCAL_ID, preflight.COMPONENT)
                 # HOME is normally emitted once; a new laptop query still needs
@@ -330,7 +396,10 @@ class Relay:
                         and 'HOME_POSITION' in self.status.last):
                     self.latest['HOME_POSITION'] = (self.status.last['HOME_POSITION'], now)
             elif kind == 'COMMAND_LONG':
-                self._native_rtl(message, now)
+                if message.command == self.M.MAV_CMD_PREFLIGHT_CALIBRATION:
+                    self._native_level(message, now)
+                else:
+                    self._native_rtl(message, now)
             elif kind == 'TUNNEL':
                 self._tunnel(message, now)
 

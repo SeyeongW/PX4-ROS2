@@ -39,6 +39,21 @@ def validate_controller_envelope(plan, controller):
                 raise ValueError('path_outside_controller_envelope')
 
 
+def vtol_braking_reserve(speed, acceleration, jerk, back_duration, body_radius):
+    """Distance for the back transition and a symmetric jerk-limited stop."""
+    speed = _positive(speed, 'braking speed', allow_zero=True)
+    acceleration = _positive(acceleration, 'braking acceleration')
+    jerk = _positive(jerk, 'braking jerk')
+    # At low speed the triangular acceleration profile never reaches its limit.
+    stop_time = (2*math.sqrt(speed/jerk) if speed <= acceleration**2/jerk
+                 else speed/acceleration+acceleration/jerk)
+    transition = speed*_positive(back_duration, 'back transition duration')
+    distance = speed*stop_time/2.
+    return dict(speed_m_s=speed, braking_time_s=stop_time,
+                jerk_limited_stopping_distance_m=distance, transition_distance_m=transition,
+                required_distance_m=transition+distance+_positive(body_radius, 'body radius', allow_zero=True))
+
+
 def validate_tailsitter_plan_dynamics(plan, profile, *, strict=True):
     """Reject impossible nominal inputs; this is not a VTOL transition proof.
 
@@ -80,12 +95,19 @@ def validate_tailsitter_plan_dynamics(plan, profile, *, strict=True):
                   mc_nominal_tilt=tilt <= tilt_limit,
                   mc_nominal_thrust_axis_rate=rate <= rate_limit)
     rate_factor = 1.25 if params.get('VT_TS_SMOOTH',0) else 1.
+    shape = 'integrated_quintic_rate_ramps_each_20percent' if params.get('VT_TS_SMOOTH',0) else 'native_constant_angle_rate'
     transition_rates = {}
     for phase,parameter in (('front','VT_F_TRANS_DUR'),('back','VT_B_TRANS_DUR')):
         duration = _positive(flight[phase+'_transition_duration_s'],phase+' transition duration')
         native_duration = _positive(params.get(parameter,duration),parameter)
         checks[phase+'_transition_duration_matches_firmware'] = math.isclose(duration,native_duration,abs_tol=1e-6)
         transition_rates[phase+'_reference_peak_rad_s'] = math.pi*.5*rate_factor/max(native_duration,.1)
+        if phase == 'back' and 'back_transition_rate_limit_deg_s' in flight:
+            # The SITL feedback schedule is not a constant-rate rotation.
+            shape = 'native_front_height_feedback_back'
+            slew = math.radians(_positive(flight['back_transition_rate_limit_deg_s'],'back slew limit'))
+            checks['back_transition_slew_covers_rotation'] = slew >= transition_rates['back_reference_peak_rad_s']
+            transition_rates['back_reference_peak_rad_s'] = slew
         checks[phase+'_transition_reference_rate'] = transition_rates[phase+'_reference_peak_rad_s'] <= rate_limit
     aero = profile['aerodynamics']
     stall = math.sqrt(2*mass*g/(_positive(profile['air_density_kg_m3'],'air density')
@@ -97,22 +119,15 @@ def validate_tailsitter_plan_dynamics(plan, profile, *, strict=True):
                   fw_cruise_within_airspeed_limits=airspeed_min <= cruise <= airspeed_max)
     gate = plan.get('gate'); reserve = None
     if gate:
-        # Symmetric jerk-limited braking: triangular acceleration at low v,
-        # otherwise trapezoidal. Native back-transition consumes distance too.
         # Use the allowed speed, not the slower nominal curve or pitot reading.
         speed = max(_positive(plan['limits']['speed_m_s'],'reserve speed'),cruise)
-        limit_a = _positive(plan['limits']['acceleration_m_s2'],'braking acceleration')
-        limit_j = _positive(plan['limits']['jerk_m_s3'],'braking jerk')
-        stop_time = (2*math.sqrt(speed/limit_j) if speed <= limit_a**2/limit_j
-                     else speed/limit_a+limit_a/limit_j)
-        transition_distance = speed*_positive(flight['back_transition_duration_s'],'back transition duration')
-        required = speed*stop_time/2+transition_distance+_positive(gate['body_radius_m'],'body radius')
+        reserve = vtol_braking_reserve(speed, plan['limits']['acceleration_m_s2'],
+            plan['limits']['jerk_m_s3'], flight['back_transition_duration_s'],
+            _positive(gate['body_radius_m'],'body radius'))
         available = _positive(gate['exit_distance_m'],'gate exit distance')
-        checks['post_gate_transition_and_jerk_limited_stop_distance'] = available >= required
-        reserve = dict(speed_m_s=speed,braking_time_s=stop_time,
-            jerk_limited_stopping_distance_m=speed*stop_time/2,
-            transition_distance_m=transition_distance,required_distance_m=required,
-            available_distance_m=available,assumptions='No wind; actual speed must stay within the reserve speed. Transition wing-lift transient is not bounded here.')
+        checks['post_gate_transition_and_jerk_limited_stop_distance'] = available >= reserve['required_distance_m']
+        reserve.update(available_distance_m=available,
+            assumptions='No wind; actual speed must stay within the reserve speed. Transition wing-lift transient is not bounded here.')
     result = dict(passed=all(checks.values()),checks={key:bool(value) for key,value in checks.items()},
         data_status=profile.get('data_status','not_declared'),
         nominal_mc=dict(required_thrust_bounds_N=[required_min,required_max],
@@ -124,8 +139,7 @@ def validate_tailsitter_plan_dynamics(plan, profile, *, strict=True):
             trim_airspeed_m_s=cruise,stall_margin_1_3_satisfied=cruise >= 1.3*stall,
             planned_gate_speed_is_not_actual_airspeed=True),
         post_gate_reserve=reserve,full_vtol_feasibility_certified=False,
-        transition_reference=dict(transition_rates,shape=('integrated_quintic_rate_ramps_each_20percent'
-            if params.get('VT_TS_SMOOTH',0) else 'native_constant_angle_rate'),
+        transition_reference=dict(transition_rates,shape=shape,
             roll_pitch_rate_limit_rad_s=rate_limit),
         limitations=['Wing lift, aerodynamic pitch torque, propwash and attitude transitions require actual SITL validation.',
                      'Passing nominal input checks does not certify actual acceleration, jerk or tracking error.'],
@@ -290,7 +304,7 @@ def build_static_plan(home, target, *, path_kind='spline', takeoff_height=3., st
     if target_is_virtual_waypoint:standoff=0.
     speed = _positive(max_speed,'max speed'); accel = _positive(max_acceleration,'max acceleration')
     jerk = _positive(max_jerk,'max jerk'); period = _positive(sample_period,'sample period')
-    if controller_profile not in ('legacy', 'tailsitter20cm_reference', 'aggressive_multicopter'):
+    if controller_profile not in ('legacy', 'tailsitter20cm_reference', 'aggressive_multicopter', 'stl_native_tailsitter'):
         raise ValueError('unknown_static_controller_profile')
     if controller_profile == 'legacy' and (speed>1.8 or accel>.7 or jerk>1.4):
         raise ValueError('limits_exceed_validated_Gazebo_controller_range_1.8mps_0.7mps2_1.4mps3')
@@ -298,6 +312,8 @@ def build_static_plan(home, target, *, path_kind='spline', takeoff_height=3., st
         raise ValueError('limits_exceed_tailsitter_research_envelope_12mps_6mps2_20mps3')
     if controller_profile == 'aggressive_multicopter' and (speed>25 or accel>25 or jerk>50):
         raise ValueError('limits_exceed_aggressive_multicopter_envelope_25mps_25mps2_50mps3')
+    if controller_profile == 'stl_native_tailsitter' and (speed>20 or accel>5 or jerk>12):
+        raise ValueError('limits_exceed_stl_native_tailsitter_research_envelope_20mps_5mps2_12mps3')
     clearance = _positive(clearance,'clearance',allow_zero=True)
     minimum = _positive(min_duration,'minimum duration',allow_zero=True)
     if not isinstance(continuous_takeoff,bool):raise ValueError('continuous_takeoff_must_be_boolean')
@@ -468,6 +484,8 @@ def build_static_plan(home, target, *, path_kind='spline', takeoff_height=3., st
                 controller_profile=controller_profile,
                 controller_limit_scope=('Research hypotheses; actual VTOL motion must be recorded and evaluated.'
                     if controller_profile == 'tailsitter20cm_reference'
+                    else 'Unmeasured 2kg STL tailsitter assumptions; actual VTOL motion remains unverified by this plan.'
+                    if controller_profile == 'stl_native_tailsitter'
                     else 'Aggressive multicopter envelope (TWR>3.5)' if controller_profile == 'aggressive_multicopter'
                     else 'Legacy controller experiment limits'),
                 arrival_policy=('pass_through_sensor_gate_then_hold_behind' if gate else
@@ -503,13 +521,15 @@ def build_static_plan(home, target, *, path_kind='spline', takeoff_height=3., st
     return plan
 
 
-def checkpoint_crossing(gate, previous_position, current_position, max_segment_length=2.):
+def checkpoint_crossing(gate, previous_position, current_position, max_segment_length=2., *, plane_sample=None):
     """Test one fresh EKF segment against the locked virtual rectangle.
 
     Only a forward front-to-back intersection can pass. A nearby sample,
     initial position behind the gate, backward travel, or a large pose jump
     does not count. The caller must additionally reject stale timestamps.
     The whole body radius must fit inside the rectangle at the intersection.
+    A single on-plane measurement (time fraction, position) replaces the
+    interpolated point only after both sides establish the crossing direction.
     """
     center = _xyz(gate['center_world'],'gate center')
     normal = _xyz(gate['normal_world'],'gate normal')
@@ -529,9 +549,17 @@ def checkpoint_crossing(gate, previous_position, current_position, max_segment_l
                   measured_segment_length_m=length)
     if length > maximum:
         return dict(result,valid=False,reason='measured_position_jump')
-    if not d0 < 0. < d1:
+    if plane_sample is not None:
+        fraction, measured = plane_sample
+        point = _xyz(measured,'measured plane position')
+        if not 0. < fraction < 1. or abs(float((point-center)@normal)) >= 1e-10:
+            return dict(result,valid=False,reason='invalid_plane_sample')
+        if max(np.linalg.norm(point-before),np.linalg.norm(after-point)) > maximum:
+            return dict(result,valid=False,reason='measured_position_jump')
+    if d0 > -1e-10 or d1 < 1e-10:
         return dict(result,valid=True,reason='no_forward_plane_crossing')
-    fraction = -d0/(d1-d0); point = before+fraction*(after-before)
+    if plane_sample is None:
+        fraction = -d0/(d1-d0); point = before+fraction*(after-before)
     lateral,vertical = float((point-center)@right),float((point-center)@up)
     passed = abs(lateral)+radius <= width/2.+1e-10 and abs(vertical)+radius <= height/2.+1e-10
     return dict(result,valid=True,crossed=True,passed=bool(passed),missed=not bool(passed),

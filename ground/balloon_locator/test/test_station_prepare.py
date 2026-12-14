@@ -72,6 +72,43 @@ def test_default_quintic_timing_reconstructs_the_existing_stop_at_join_plan(prop
         assert actual['velocity'] == pytest.approx(row['velocity'], abs=1e-10)
 
 
+def test_normalized_plan_keeps_its_own_target_provenance(proposal):
+    envelope = prepare.normalize(proposal)
+    assert envelope['plan']['target_world'] == proposal['plan']['target_world']
+    assert prepare.normalize(envelope) == envelope
+
+
+def test_changed_envelope_target_cannot_relabel_an_unchanged_curve(proposal):
+    envelope = prepare.normalize(proposal)
+    original_plan = deepcopy(envelope['plan'])
+    envelope['target_world'][1] += 20.
+    assert envelope['plan'] == original_plan
+    with pytest.raises(ValueError, match='target_mismatch'):
+        prepare.normalize(envelope)
+
+
+@pytest.mark.parametrize('normalized', [False, True])
+def test_missing_plan_target_is_rejected_without_inventing_provenance(proposal, normalized):
+    envelope = prepare.normalize(proposal) if normalized else proposal
+    envelope['plan'].pop('target_world', None)
+    with pytest.raises(ValueError, match='invalid_plan_target_world'):
+        prepare.normalize(envelope)
+
+
+def test_receiver_rejects_rehashed_target_change_for_an_unchanged_curve(proposal):
+    envelope = prepare.normalize(proposal)
+    envelope['target_world'][1] += 20.
+    data = prepare.compact(envelope).encode()
+    receiver = prepare.Receiver(NONCE)
+    assert receiver.handle(packet(0, 'begin', b=len(data), h=prepare.digest(envelope)))['ok']
+    chunks = [data[i:i+prepare.CHUNK_BYTES] for i in range(0, len(data), prepare.CHUNK_BYTES)]
+    for index, chunk in enumerate(chunks, 1):
+        assert receiver.handle(packet(index, 'part', d=base64.b64encode(chunk).decode()))['ok']
+    reply = receiver.handle(packet(len(chunks)+1, 'commit'))
+    assert reply['ok'] is False and reply['e'] == 'target_mismatch'
+    assert receiver.envelope is None and receiver.finished is False
+
+
 @pytest.mark.parametrize('field,value', [
     ('action', 'start'), ('home_source', 'fc'), ('frame_id', 'local_ned'), ('frame_id', 'camera_local_z_up'),
     ('local_geometry_ready', False), ('command_ready', 1), ('field_profile_revision', ''),

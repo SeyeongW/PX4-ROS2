@@ -76,7 +76,7 @@ class StationVideoRecorder:
             self._thread = threading.Thread(target=self._run, name='gimbal-video-recorder', daemon=True)
             self._thread.start()
             if wait and not self._ready.wait(3.):
-                self.error = '영상 녹화 준비 시간 초과'
+                self.error = self.error or '영상 녹화 준비 시간 초과'
                 self.close()
             return self.active and (self._ready.is_set() or not wait)
         except (OSError, ValueError, AttributeError) as error:
@@ -164,18 +164,20 @@ class StationVideoRecorder:
                         self._ready.set()
                     if repeat:
                         break
-                process.stdin.close()
-                if process.wait(timeout=3.) != 0:
-                    raise OSError('영상 저장 실패 · gimbal_encoder.log 확인')
-        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-            self.error = str(error)
+        except (OSError, ValueError) as error:
+            self.error = self.error or str(error)
         finally:
             if process is not None:
-                if process.poll() is None:
-                    process.kill()
-                process.wait()
-                if process.stdin is not None:
+                # Give FFmpeg EOF even on CSV errors so it can finish the MKV trailer.
+                try:
                     process.stdin.close()
+                    if process.wait(timeout=3.) != 0:
+                        self.error = self.error or '영상 저장 실패 · gimbal_encoder.log 확인'
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    self.error = self.error or str(error)
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait()
             self._process = None
             self._ready.set()
 

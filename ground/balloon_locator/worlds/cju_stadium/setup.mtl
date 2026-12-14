@@ -1,0 +1,39 @@
+newmtl ink
+Ka .044 .07 .102
+Kd .044 .07 .102
+illum 1
+
+newmtl blue
+Ka .047 .225 .326
+Kd .047 .225 .326
+illum 1
+
+newmtl water
+Ka .152 .684 .768
+Kd .152 .684 .768
+illum 1
+
+newmtl yellow
+Ka .948 .553 .106
+Kd .948 .553 .106
+illum 1
+
+newmtl silver
+Ka .46 .537 .575
+Kd .46 .537 .575
+illum 1
+
+newmtl paper
+Ka .89 .905 .84
+Kd .89 .905 .84
+illum 1
+
+newmtl steel
+Ka .145 .174 .18
+Kd .145 .174 .18
+illum 1
+
+newmtl slate
+Ka .236 .34 .378
+Kd .236 .34 .378
+illum 1

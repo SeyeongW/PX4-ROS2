@@ -53,6 +53,28 @@ def test_video_rejects_stale_invalid_samples(field, value):
     assert not window.ready(2.)
 
 
+def test_camera_reopen_breaks_continuity_even_if_the_app_and_counter_survive():
+    window = check.VideoWindow()
+    for n in range(5):
+        window.accept(frame(n, capture_session=1 if n < 3 else 2, source_age_sec=.01), n*.5)
+    assert not window.ready(2.) and window.samples == 2
+    for n in range(5, 8):
+        window.accept(frame(n, capture_session=2, source_age_sec=.01), n*.5)
+    assert window.ready(3.5)
+
+
+@pytest.mark.parametrize('source_age,result_age,message', [
+    (.65, .01, '원본'), (-1., .05, '원본'), (.04, None, '처리'), (.02, 1.5, '처리')])
+def test_capture_delay_is_distinct_from_processing_delay(source_age, result_age, message):
+    window = check.VideoWindow()
+    for n in range(5):
+        sample = frame(n, capture_session=1, source_age_sec=source_age)
+        sample['result_age_sec'] = result_age
+        window.accept(sample, n*.5)
+    assert not window.ready(2.)
+    assert message in window.issue
+
+
 def test_ethernet_images_need_valid_payload_advancing_stamp_and_fresh_receipt():
     window = check.ImageWindow()
     image = SimpleNamespace(encoding='bgr8', width=4, height=2, step=12, data=bytes(24),
@@ -70,7 +92,7 @@ def test_ethernet_images_need_valid_payload_advancing_stamp_and_fresh_receipt():
     assert window.samples == 0
 
 
-@pytest.mark.parametrize('age_ns', [2000000000, 365*86400*1000000000, -100000000])
+@pytest.mark.parametrize('age_ns', [500000001, 2000000000, 365*86400*1000000000, -100000000])
 def test_ethernet_rejects_old_replayed_or_future_source_stamps(age_ns):
     window = check.ImageWindow()
     image = SimpleNamespace(encoding='bgr8', width=4, height=2, step=12, data=bytes(24),
@@ -79,6 +101,17 @@ def test_ethernet_rejects_old_replayed_or_future_source_stamps(age_ns):
         image.header.stamp.sec = n+1
         window.accept_image(image, n*.5, (n+1)*1000000000 + age_ns)
     assert not window.ready(2.) and window.samples == 0
+
+
+def test_image_check_expires_when_transport_and_wait_together_exceed_preview_limit():
+    window = check.ImageWindow()
+    image = SimpleNamespace(encoding='bgr8', width=4, height=2, step=12, data=bytes(24),
+                            header=SimpleNamespace(stamp=SimpleNamespace(sec=1, nanosec=0)))
+    for n in range(5):
+        image.header.stamp.sec = n + 1
+        window.accept_image(image, n*.5, (n+1)*1000000000 + 250000000)
+    assert window.ready(2.25)
+    assert not window.ready(2.26)
 
 
 def test_video_observer_uses_its_own_ros_context_and_cleans_up(monkeypatch):

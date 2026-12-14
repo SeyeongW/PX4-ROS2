@@ -29,7 +29,7 @@ from sensor_msgs.msg import CameraInfo, CompressedImage, Image
 from std_msgs.msg import Float32, String
 from vision_msgs.msg import Detection2D, Detection2DArray, ObjectHypothesisWithPose
 
-from .balloon_detector import parse_hsv_ranges
+from .balloon_detector import RED_HSV_RANGES, parse_hsv_ranges
 from .detector_backend import DetectionPipeline
 from .camera_calibration import CameraCalibration
 from .camera_coordinates import CAMERA_OPTICAL_FRAME, CameraPosition, estimate_camera_position
@@ -255,7 +255,7 @@ class FrameFreshness:
 def target_ranges(mode):
     if mode == 'black-round':
         return parse_hsv_ranges([0,0,0,180,255,85])
-    return parse_hsv_ranges([0,120,70,10,255,255,170,120,70,180,255,255])
+    return parse_hsv_ranges(RED_HSV_RANGES)
 
 
 def detection_message(target, stamp_ns, class_id='balloon', *, measured=False, frame_id=CAMERA_OPTICAL_FRAME):
@@ -470,8 +470,11 @@ class UsbBalloonTracker(Node):
         self.photo_range = None
         self.status_pub = self.create_publisher(String, '/balloon/usb_status', 1)
         self.last_seq = -1
+        self._capture_session = None
+        self._source_received = None
         self.frames = 0
         self.last_status_time = 0.
+        self._reported_metric_valid = False
         self.last_blank = 0.
         self.latest_preview = None
         self.preview_received_ns = None
@@ -945,9 +948,15 @@ class UsbBalloonTracker(Node):
         now = time.monotonic()
         profile = getattr(self.args, 'loaded_field_profile', None)
         self.validate_prepared_mission()
-        if not self.args.photo_test and now - self.last_status_time < .5:
+        # A 500 ms heartbeat outlives the UI's 500 ms exposure limit once
+        # processing time is included. Keep the original exposure age intact.
+        interval = .2 if self.position.valid else .5
+        lost = self._reported_metric_valid and not self.position.valid
+        # Compare at clock precision so a 5 Hz source cannot lose alternate updates.
+        if not self.args.photo_test and not lost and round(now - self.last_status_time, 9) < interval:
             return
         self.last_status_time = now
+        self._reported_metric_valid = self.position.valid
         if (self.mission['state'] in ('prepared', 'preview_only')
                 and self.control.details().get('phase') != 'locked'):
             self.mission = self._empty_mission()
@@ -972,7 +981,10 @@ class UsbBalloonTracker(Node):
                         profile.locator_parameters.get('calibration_valid') is True),
                     locator_enabled=profile is not None,
                     timestamp_basis='host_receive', source_sequence=self.last_seq,
+                    capture_session=self._capture_session,
+                    source_age_sec=now-self._source_received if self._source_received is not None else None,
                     result_source_sequence=self._result_frame.sequence if self._result_frame is not None else None,
+                    result_received_ns=getattr(self._result_frame, 'received_ns', None),
                     result_age_sec=now-self._result_frame.received_monotonic if self._result_frame is not None else None,
                     processing_state=self.processing_state, yolo_device=self.args.yolo_device,
                     yolo_imgsz=self.args.yolo_imgsz,
@@ -1099,6 +1111,7 @@ class UsbBalloonTracker(Node):
         frame = self.capture.latest()
         now = time.monotonic()
         if frame is None or not 0 <= now-frame.received_monotonic <= .5:
+            self._source_received = None
             self.control.set_video_receipt(None)
             self.preview_received_ns = None
             self.continuity.reset()
@@ -1115,6 +1128,8 @@ class UsbBalloonTracker(Node):
             self.report('waiting')
             return
         new_frame = frame.sequence != self.last_seq
+        self._capture_session = getattr(frame, 'capture_session', 0)
+        self._source_received = frame.received_monotonic
         if new_frame:
             self.last_seq = frame.sequence
             self.preview_received_ns = frame.received_ns
@@ -1593,7 +1608,13 @@ def main(argv=None):
                 if args.viewer=='opencv':
                     local_view=LocalPreview(args.width,args.height)
                 else:
-                    viewer = subprocess.Popen(viewer_command(args),start_new_session=True)
+                    # Hash the resolved input files in the dashboard process, outside the capture loop.
+                    env = None
+                    if args.viewer == 'dashboard':
+                        env = dict(os.environ,
+                            BALLOON_RECORD_MODEL=args.yolo_model_path if args.detector_backend == 'yolo_opencv' else '',
+                            BALLOON_RECORD_CALIBRATION=args.calibration_file or '')
+                    viewer = subprocess.Popen(viewer_command(args), start_new_session=True, env=env)
             print(f'실제 카메라: {args.device}\n대상: {args.target} / 짐벌: {node.control.status}\n'
                   '종료: 표시창 닫기 또는 터미널 Ctrl+C. 영상 저장 없음.',flush=True)
             started = time.monotonic()

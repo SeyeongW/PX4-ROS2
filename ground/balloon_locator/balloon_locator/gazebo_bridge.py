@@ -3,18 +3,15 @@
 This node never derives a target range, reads Gazebo truth or commands flight.
 PX4-local NED conversion remains in the existing flight mission, using its EKF origin.
 """
-from array import array
 from collections import deque
 import json
 import math
 import time
 import cv2
 import numpy as np
-import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, Image, JointState
-from geometry_msgs.msg import Vector3
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from vision_msgs.msg import Detection2DArray
@@ -22,11 +19,13 @@ from visualization_msgs.msg import Marker,MarkerArray
 from rclpy.duration import Duration
 from tf2_ros import TransformBroadcaster
 from geometry_msgs.msg import TransformStamped
+from .ros_utils import bgr_to_image, image_to_bgr, spin_node
 from .geometry import calibrated_intrinsics
+from .gazebo_scene import GIMBAL_ORIGIN_WORLD
 
 NED_TO_WORLD=np.array([[0.,1.,0.],[1.,0.,0.],[0.,0.,-1.]])
-GIMBAL_ORIGIN_WORLD=(0.25,-0.145,0.760)
 AIMING_MAX_AGE_SEC=.5
+ANNOTATED_MAX_AGE_SEC=.25
 
 
 def observed_aiming_box(message,width,height):
@@ -67,6 +66,9 @@ def mission_estimate(status,now,started_at,status_age=0.,max_age=.8,max_var=.25,
             or not math.isfinite(max_var) or max_var<=0):raise ValueError('invalid_coordinate_variance_limit')
     quality='coarse_simulation_only' if coarse_range_experiment else 'standard_simulation'
     if status.get('valid') is not True:raise ValueError(status.get('reason','balloon_coordinate_invalid'))
+    # 관측 노드의 출처를 확인한 뒤에만 단안 카메라 임무 자료로 전달한다.
+    if status.get('ground_truth_used') is not False or status.get('lidar_used',False) is not False:
+        raise ValueError('camera_only_source_unverified')
     stamp=float(status['measurement_stamp'])
     if not started_at<=stamp<=now or now-stamp>max_age:raise ValueError('balloon_measurement_stale')
     wall_age=float(status['measurement_wall_age'])
@@ -84,7 +86,10 @@ def mission_estimate(status,now,started_at,status_age=0.,max_age=.8,max_var=.25,
     point=np.asarray(status['ned'],float);cov=np.asarray(status['covariance'],float)
     if point.shape!=(3,) or cov.shape!=(3,3) or not np.isfinite(point).all() or not np.isfinite(cov).all():
         raise ValueError('invalid_balloon_coordinate')
-    if not np.allclose(cov,cov.T) or np.linalg.eigvalsh(cov).min()<0 or np.linalg.eigvalsh(cov).max()>max_var:
+    if not np.allclose(cov,cov.T):
+        raise ValueError('balloon_coordinate_uncertainty')
+    variances=np.linalg.eigvalsh(cov)
+    if variances.min()<0 or variances.max()>max_var:
         raise ValueError('balloon_coordinate_uncertainty')
     # These fields also reach UI drawing and allow_nan=False JSON publication.
     for name,size in (('bbox',4),('image_size',2),('camera_origin_world',3)):
@@ -103,14 +108,14 @@ def mission_estimate(status,now,started_at,status_age=0.,max_age=.8,max_var=.25,
         source='camera_monocular_size',position_semantics='known_sphere_center',bbox=status['bbox'],
         coarse_range_experiment=coarse_range_experiment,coordinate_quality=quality,
         calibration_revision=status['calibration_revision'],calibration_source='gazebo_balloon_locator_camera_info_tf',
-        maximum_position_std_m=float(np.sqrt(np.linalg.eigvalsh(cov).max())),
+        maximum_position_std_m=float(np.sqrt(variances.max())),
         observed_diameter_px=status.get('observed_diameter_px'),
         evidence=dict(estimator='balloon_locator',image_size=status['image_size'],
             coarse_range_experiment=coarse_range_experiment,coordinate_quality=quality,
             gimbal_centered=status['camera_centered'],gimbal_tracking=True,
             camera_alignment_error_deg=status['alignment_error_deg'],camera_tf_stamp=tf_stamp,
             image_source_stamp=stamp,exposure_stamp=stamp,target_is_static=target_is_static,
-            lidar_used=False,ground_truth_used=False,camera_origin_world=status.get('camera_origin_world')))
+            lidar_used=False,ground_truth_used=status['ground_truth_used'],camera_origin_world=status.get('camera_origin_world')))
 
 
 class GazeboBridge(Node):
@@ -131,9 +136,10 @@ class GazeboBridge(Node):
         raster_search(0.,self.search_vertical_fov_deg)
         self.started=False;self.start_stamp=None;self.restoring=False;self.initial=None
         self.joints=None;self.joint_stamp=None;self.status={};self.status_wall=0.
-        self.last_visual=None;self.rate=None;self.rate_wall=0.;self.last_tick=None
+        self.last_visual=None
         self.reset_generation=0;self.pending_reset=None;self.last_clock=None;self.stage='waiting_start';self.reason='waiting_for_acquisition_start'
         self.images=deque(maxlen=12);self.last_detection_stamp=None;self.camera_info=deque(maxlen=12)
+        self.image_receipts=deque(maxlen=12);self.last_annotation=None;self.display_after_stamp=0.
         self.last_aiming_stamp=None
         self.search_yaw=-0.36;self.search_pitch=-0.14;self.search_yaw_speed=0.3
         self.track_yaw=None;self.track_pitch=None;self.last_servo_stamp=None
@@ -147,7 +153,6 @@ class GazeboBridge(Node):
         self.reset_client=self.create_client(Trigger,'/balloon/reset')
         self.create_subscription(String,'/balloon/status',self.receive_status,10)
         self.create_subscription(JointState,'/jol/gimbal/joint_states',self.receive_joints,10)
-        self.create_subscription(Vector3,'/gimbal/cmd_rate',self.receive_rate,10)
         self.create_subscription(Image,'/jol/camera/image_raw',self.receive_image,qos_profile_sensor_data)
         self.create_subscription(CameraInfo,'/jol/camera/camera_info',self.receive_camera_info,qos_profile_sensor_data)
         self.create_subscription(Detection2DArray,'/balloon/detections',self.receive_detection,10)
@@ -184,12 +189,20 @@ class GazeboBridge(Node):
             self.joint_stamp=msg.header.stamp.sec+msg.header.stamp.nanosec*1e-9
             if self.initial is None:self.initial=self.joints.copy()
             self._broadcast_gimbal_tf(self.joints[0],self.joints[1],msg.header.stamp)
-    def receive_rate(self,msg):
-        if np.isfinite([msg.x,msg.y]).all():self.rate=[msg.x,msg.y];self.rate_wall=time.monotonic()
     def receive_image(self,msg):
         if (msg.encoding not in ('rgb8','bgr8') or min(msg.width,msg.height)<=0
                 or msg.step<msg.width*3 or len(msg.data)!=msg.height*msg.step):return
-        self.images.append(msg);self.annotated_pub.publish(msg)
+        wall=time.monotonic()
+        self.images.append(msg);self.image_receipts.append((msg,wall))
+        stamp=msg.header.stamp.sec+msg.header.stamp.nanosec*1e-9
+        previous=self.last_annotation
+        # Keep a recent processed exposure on screen between detector callbacks.
+        # A paused/failed detector must give way to live, unannotated video.
+        if (previous is not None and msg.header.frame_id==previous[2]
+                and 0<=stamp-previous[0]<=ANNOTATED_MAX_AGE_SEC
+                and 0<=wall-previous[1]<=ANNOTATED_MAX_AGE_SEC):return
+        self.last_annotation=None
+        self.annotated_pub.publish(msg)
     def receive_camera_info(self,msg):
         try:
             stamp=msg.header.stamp.sec+msg.header.stamp.nanosec*1e-9
@@ -253,13 +266,29 @@ class GazeboBridge(Node):
             if abs(stamp-(image.header.stamp.sec+image.header.stamp.nanosec*1e-9))<=1e-6
             and image.header.frame_id==msg.header.frame_id),None)
         if original is not None:
-            if original.encoding not in ('rgb8','bgr8'):return
-            pixels=np.frombuffer(original.data,np.uint8).reshape(original.height,original.step)[:,:original.width*3].reshape(original.height,original.width,3).copy()
-            if original.encoding=='rgb8':pixels=cv2.cvtColor(pixels,cv2.COLOR_RGB2BGR)
+            received=next((wall for image,wall in reversed(self.image_receipts) if image is original),None)
+            latest=self.images[-1].header
+            latest_stamp=latest.stamp.sec+latest.stamp.nanosec*1e-9
+            # Display freshness is separate from metric/servo validity above.
+            # Never paint an old box onto a newer image or rewind raw fallback.
+            if (self.restoring or stamp<self.display_after_stamp or received is None
+                    or latest.frame_id!=msg.header.frame_id
+                    or not 0<=latest_stamp-stamp<=ANNOTATED_MAX_AGE_SEC
+                    or not -.1<=now-stamp<=ANNOTATED_MAX_AGE_SEC
+                    or not 0<=time.monotonic()-received<=ANNOTATED_MAX_AGE_SEC):return
+            if not rows:
+                # Raw frames already flow from receive_image unless a box was held.
+                if self.last_annotation is not None:
+                    self.last_annotation=None
+                    self.annotated_pub.publish(self.images[-1])
+                return
+            pixels=image_to_bgr(original)
+            if original.encoding=='bgr8':
+                pixels=pixels.copy()  # BGR is a view into the cached ROS message.
             for row in rows:
                 x,y,w,h=map(round,row['bbox']);cv2.rectangle(pixels,(x,y),(x+w,y+h),(60,235,80),2)
-            image=Image(header=original.header,height=original.height,width=original.width,encoding='bgr8',step=original.width*3)
-            image.data=array('B',pixels.tobytes());self.annotated_pub.publish(image)
+            self.annotated_pub.publish(bgr_to_image(pixels,original.header.stamp,original.header.frame_id))
+            self.last_annotation=(stamp,received,msg.header.frame_id)
     def start(self,request,response):
         if self.started:response.success=True;response.message='acquisition_already_started';return response
         if self.restoring or self.pending_reset is not None or not self.reset_client.service_is_ready():
@@ -273,9 +302,11 @@ class GazeboBridge(Node):
         self.pending_reset=None
         if future.exception() or not future.result().success:self.stage='waiting_start';return
         self.started=True;self.start_stamp=self.now();self.stage='camera_search';self._clear_aiming()
+        self.last_annotation=None;self.display_after_stamp=self.start_stamp
     def reset(self,request,response):
         self.reset_generation+=1;self.pending_reset=None
         self.started=False;self.start_stamp=None;self.restoring=True;self.status={};self.stage='resetting'
+        self.last_annotation=None;self.display_after_stamp=self.now()
         self._clear_aiming()
         if self.reset_client.service_is_ready():self.reset_client.call_async(Trigger.Request())
         response.success=True;response.message='camera_acquisition_reset';return response
@@ -284,13 +315,14 @@ class GazeboBridge(Node):
         message.name=['gimbal_yaw_joint','gimbal_pitch_joint'];message.position=list(position)
         self.command_pub.publish(message)
     def tick(self):
-        now=self.now();wall=time.monotonic();dt=min(.05,max(0.,now-(self.last_tick or now)));self.last_tick=now
+        now=self.now();wall=time.monotonic()
         coarse=getattr(self,'coarse_range_experiment',False)
         quality='coarse_simulation_only' if coarse else 'standard_simulation'
         if self.last_clock is not None and now<self.last_clock:
             self.reset_generation+=1;self.pending_reset=None;self.started=False;self.stage='waiting_start';self.status={}
-            self.last_detection_stamp=self.last_visual=self.start_stamp=self.rate=None
+            self.last_detection_stamp=self.last_visual=self.start_stamp=None
             self._clear_aiming();self.images.clear();self.camera_info.clear()
+            self.image_receipts.clear();self.last_annotation=None;self.display_after_stamp=now
         self.last_clock=now
         if (self.auto_start and not self.started and not self.restoring
                 and self.pending_reset is None and self.stage=='waiting_start'
@@ -358,9 +390,5 @@ class GazeboBridge(Node):
 
 
 def main(args=None):
-    cv2.setNumThreads(1);rclpy.init(args=args);node=GazeboBridge()
-    try:rclpy.spin(node)
-    except KeyboardInterrupt:pass
-    finally:
-        node.destroy_node()
-        if rclpy.ok():rclpy.shutdown()
+    cv2.setNumThreads(1)
+    spin_node(GazeboBridge, args)

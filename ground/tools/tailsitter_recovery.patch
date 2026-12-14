@@ -1,0 +1,96 @@
+--- a/src/modules/vtol_att_control/tailsitter.cpp
++++ b/src/modules/vtol_att_control/tailsitter.cpp
+@@ -42,7 +42,13 @@
+ #include "tailsitter.h"
+ #include "vtol_att_control_main.h"
+ 
++#ifndef CONFIG_ARCH_BOARD_PX4_SITL
++#error "Only for the 2 kg Gazebo tailsitter comparison"
++#endif
++
+ using namespace matrix;
++
++static constexpr float SITL_FW_TRIM = 0.06f; // matches the pinned model's FW_THR_TRIM
+ 
+ Tailsitter::Tailsitter(VtolAttitudeControl *attc) :
+ 	VtolType(attc)
+@@ -115,6 +121,8 @@
+ 		case vtol_mode::TRANSITION_FRONT_P1: {
+ 
+ 				if (isFrontTransitionCompleted()) {
++					// Do not carry hover thrust into the first FW outputs and subsequent TECS blend.
++					_last_thr_in_mc = math::max(_last_thr_in_mc, -SITL_FW_TRIM);
+ 					_vtol_mode = vtol_mode::FW_MODE;
+ 					_trans_finished_ts = hrt_absolute_time();
+ 				}
+@@ -224,9 +232,30 @@
+ 		// calculate pitching rate - and constrain to at least 0.1s transition time
+ 		const float trans_pitch_rate = M_PI_2_F / math::max(_param_vt_b_trans_dur.get(), 0.1f);
+ 
++		const float initial = acosf(math::constrain(_q_trans_start.dcm_z()(2), -1.f, 1.f));
++		const float rate = math::radians(55.f);
++		// No wind: 2mg/(rho S CL_alpha) ~ 34 m^2/s^2, -0.14 rad incidence + 0.04 rad trim.
++		float back_angle = _time_since_trans_start * trans_pitch_rate;
++
++		if (_local_pos->v_z_valid && _local_pos->z_valid && _local_pos->v_xy_valid &&
++		    PX4_ISFINITE(_local_position_z_start_of_transition)) {
++			const float rise = _local_position_z_start_of_transition - _local_pos->z; // NED
++			const float v2 = _local_pos->vx * _local_pos->vx + _local_pos->vy * _local_pos->vy;
++			const float pitch = 34.f / math::max(v2, 64.f) - 0.10f;
++			const float remaining = _param_vt_b_trans_dur.get() - _time_since_trans_start;
++			const float lift_angle = initial - M_PI_2_F + pitch + 0.12f * _local_pos->vz - 0.15f * rise;
++			const float finish = initial - rate * math::max(remaining - 0.30f, 0.f);
++			back_angle = math::constrain(lift_angle, math::max(finish, -0.15f), initial);
++		}
++
++		const float previous = initial - tilt;
++		// Limit change in the tilt reference, not the measured body rate.
++		const float step = rate * _transition_dt;
++		back_angle = math::constrain(back_angle, previous - step, previous + step);
++
+ 		if (tilt > 0.01f) {
+ 			_q_trans_sp = Quatf(AxisAnglef(_trans_rot_axis,
+-						       _time_since_trans_start * trans_pitch_rate)) * _q_trans_start;
++						       back_angle)) * _q_trans_start;
+ 		}
+ 	}
+ 
+@@ -362,4 +391,10 @@
+ void Tailsitter::blendThrottleBeginningBackTransition(float scale)
+ {
+ 	_v_att_sp->thrust_body[2] = scale * _v_att_sp->thrust_body[2] + (1.f - scale) * (-_last_thr_in_fw_mode);
+-}
++
++	// Limit forward thrust only in the fast portion, releasing the cap during descent.
++	if (_local_pos->v_xy_valid && _local_pos->v_z_valid && _local_pos->vz < 1.5f
++	    && hypotf(_local_pos->vx, _local_pos->vy) > 8.5f) {
++		_v_att_sp->thrust_body[2] = math::max(_v_att_sp->thrust_body[2], -SITL_FW_TRIM);
++	}
++}
+--- a/src/modules/logger/logged_topics.cpp
++++ b/src/modules/logger/logged_topics.cpp
+@@ -131 +131 @@
+-	add_topic("trajectory_setpoint", 200);
++	add_topic("trajectory_setpoint");
+@@ -148,7 +148,7 @@
+ 	add_topic("vehicle_rates_setpoint", 20);
+ 	add_topic("vehicle_roi", 1000);
+ 	add_topic("vehicle_status");
+-	add_optional_topic("vtol_vehicle_status", 200);
++	add_optional_topic("vtol_vehicle_status");
+ 	add_topic("wind", 1000);
+ 	add_topic("fixed_wing_lateral_setpoint");
+ 	add_topic("fixed_wing_longitudinal_setpoint");
+@@ -161,7 +161,8 @@
+ 	// multi topics
+ 	add_optional_topic_multi("actuator_outputs", 100, 3);
+ 	add_optional_topic_multi("airspeed_wind", 1000, 4);
+-	add_optional_topic_multi("control_allocator_status", 200, 2);
++	// Capture the short transient at the reported back-transition boundary in this SITL build.
++	add_optional_topic_multi("control_allocator_status", 0, 2);
+ 	add_optional_topic_multi("rate_ctrl_status", 200, 2);
+ 	add_optional_topic_multi("sensor_hygrometer", 500, 4);
+ 	add_optional_topic_multi("rpm", 200);
+@@ -214 +215 @@
+-	add_topic("actuator_motors", 100);
++	add_topic("actuator_motors");

@@ -8,6 +8,11 @@ reporting state='predicted' so the UI can mark the value as an estimate.
 import math
 import time
 
+# 화면 표시용 (가속도 표준편차, 측정 표준편차, 변화율 상한).
+# 5~30 Hz 고정 주기에서 검산한 표시용 가정값. 센서 실측치와 FC 설정은 별도다.
+POSITION_FILTER = (4.8, .3, 40.)     # m/s², m, m/s
+VELOCITY_FILTER = (7., .3, 40.)      # m/s³, m/s, m/s²
+
 
 def _finite(value):
     return type(value) in (int, float) and math.isfinite(value)
@@ -15,6 +20,14 @@ def _finite(value):
 
 def _wrap(angle):
     return (angle + 180.) % 360. - 180.
+
+
+def display_source(packet):
+    """Distinguish a receiver restart or handoff from a temporary reporting gap."""
+    if not packet.get('transport'):
+        return None
+    return (packet['transport'], packet.get('device'), packet.get('telemetry_device'),
+            packet.get('_display_reader_session'), 'fc_messages' in packet)
 
 
 class StatusWindow:
@@ -151,7 +164,7 @@ class KalmanDisplayValue:
 
     States reported by sample(): 'unavailable', 'tracking' (fresh source sample),
     'predicted' (gap <= PREDICTION_HORIZON_SEC, value extrapolated) and 'held'
-    (gap longer than the horizon: last filtered value, no further extrapolation).
+    (gap longer than the horizon: prediction endpoint, no further extrapolation).
     """
 
     def __init__(self, *, angular=False, accel_sigma=50., meas_sigma=.5, max_rate=360.):
@@ -162,7 +175,7 @@ class KalmanDisplayValue:
         self.reset()
 
     def reset(self):
-        self._stamp = self._last_now = None
+        self._stamp = self._accepted_at = self._last_now = None
         self._x = self._v = None
         self._p = None
 
@@ -175,16 +188,17 @@ class KalmanDisplayValue:
         self._last_now = now
         return True
 
+    def _value_at(self, dt):
+        x = self._x + self._v*dt
+        return _wrap(x) if self.angular else x
+
     def _predict(self, dt):
         """Return (x, v, P) propagated by dt seconds without changing the filter."""
-        x = self._x + self._v*dt
-        if self.angular:
-            x = _wrap(x)
         (p00, p01), (p10, p11) = self._p
         q = self.q
         p00, p01, p10, p11 = (p00 + dt*(p10+p01) + dt*dt*p11 + q*dt**4/4., p01 + dt*p11 + q*dt**3/2.,
                               p10 + dt*p11 + q*dt**3/2., p11 + q*dt*dt)
-        return x, self._v, ((p00, p01), (p10, p11))
+        return self._value_at(dt), self._v, ((p00, p01), (p10, p11))
 
     def observe(self, value, observed_at, *, now=None):
         """Accept one new source sample; duplicates and replayed timestamps do nothing."""
@@ -198,7 +212,10 @@ class KalmanDisplayValue:
         if self._stamp is not None and observed_at <= self._stamp:
             return False
         z = _wrap(value) if self.angular else float(value)
-        if self._stamp is None or observed_at-self._stamp > RESET_GAP_SEC:
+        # Late delivery can hide a long gap in the source timestamps. Repaints
+        # and rejected samples must not renew the last accepted delivery.
+        if (self._stamp is None or observed_at-self._stamp > RESET_GAP_SEC
+                or now-self._accepted_at > RESET_GAP_SEC):
             self._x, self._v = z, 0.
             self._p = ((self.r, 0.), (0., (self.max_rate/2.)**2))
         else:
@@ -210,7 +227,7 @@ class KalmanDisplayValue:
             self._x = _wrap(x) if self.angular else x
             self._v = max(-self.max_rate, min(self.max_rate, v))
             self._p = ((p00 - k0*p00, p01 - k0*p01), (p10 - k1*p00, p11 - k1*p01))
-        self._stamp = float(observed_at)
+        self._stamp, self._accepted_at = float(observed_at), now
         return True
 
     def sample(self, now=None):
@@ -219,7 +236,7 @@ class KalmanDisplayValue:
         if not self._clock_ok(now) or self._stamp is None:
             return dict(value=None, age_sec=None, state='unavailable')
         age = now-self._stamp
+        value = self._value_at(min(age, PREDICTION_HORIZON_SEC))
         if age > PREDICTION_HORIZON_SEC:
-            return dict(value=self._x, age_sec=age, state='held')
-        value = self._predict(age)[0]
+            return dict(value=value, age_sec=age, state='held')
         return dict(value=value, age_sec=age, state='tracking' if age <= TRACKING_AGE_SEC else 'predicted')

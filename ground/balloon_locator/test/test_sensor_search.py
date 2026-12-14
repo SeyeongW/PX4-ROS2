@@ -58,6 +58,7 @@ def test_centered_observations_keep_tracking_only_with_matching_image_and_info(a
         status={},status_wall=time.monotonic(),last_visual=9.1,last_servo_stamp=9.1,
         track_yaw=held[0],track_pitch=held[1],last_aiming_stamp=None,
         images=deque(maxlen=12),camera_info=deque(maxlen=12),
+        image_receipts=deque(maxlen=12),last_annotation=None,display_after_stamp=0.,
         search_yaw=-.36,search_pitch=-.14,search_yaw_speed=.3,
         stage='tracking',reason='searching',command=commands.append,
         estimate_pub=publisher,status_pub=publisher,detection_pub=publisher,annotated_pub=publisher)

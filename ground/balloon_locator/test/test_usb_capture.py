@@ -28,6 +28,26 @@ def test_unsupported_capture_format_is_rejected():
         usb_capture.UsbCapture(DEVICE, input_format='unknown')
 
 
+@pytest.mark.parametrize('native', [False, True])
+@pytest.mark.parametrize('rate,count', [(30, 60), (20, 40), (10, 20)])
+def test_capture_does_not_fill_a_one_second_input_gap_with_repeated_images(native, rate, count):
+    camera = usb_capture.UsbCapture(DEVICE, width=32, height=16, input_fps=30,
+                                    process_fps=rate, require_native_size=native)
+    command = camera._command()
+    output = command[command.index('-i') + 2:]
+    filters = output.index('-vf') + 1
+    output[filters] = "setpts='PTS+gte(N,30)/TB'," + output[filters]
+    source = np.empty((60, 16, 32, 3), np.uint8)
+    source[:] = np.arange(60).reshape(-1, 1, 1, 1)
+    result = subprocess.run(['ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 'rawvideo',
+        '-pixel_format', 'bgr24', '-video_size', '32x16', '-framerate', '30', '-i', 'pipe:0'] + output,
+        input=source.tobytes(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5., check=True)
+    indices = np.frombuffer(result.stdout, np.uint8).reshape(-1, 16, 32, 3)[:, 0, 0, 0]
+    assert len(indices) == count
+    assert np.all(indices[1:] > indices[:-1])
+    assert sum(indices < 30) == count // 2
+
+
 class FakeProcess:
     def __init__(self, command, **kwargs):
         self.command, self.options = command, kwargs
@@ -99,6 +119,7 @@ def capture(monkeypatch):
         assert allow_integrated_camera is camera.allow_integrated_camera
         if not connected[0]:
             raise OSError('USB capture disconnected')
+        return ('abcd', '1234', 'first-camera')
 
     def launch(*args, **kwargs):
         process = FakeProcess(*args, **kwargs)
@@ -136,20 +157,74 @@ def test_partial_reads_form_one_frame_and_latest_slot_replaces_old(capture):
     first.write(bytes(range(6)))
     second = wait_for(lambda: camera.latest() if camera.latest().sequence == 2 else None)
     assert camera.latest() is second
+    np.testing.assert_array_equal(frame.image, [[[1, 2, 3], [4, 5, 6]]])
     assert second.received_monotonic >= frame.received_monotonic
     assert camera.status == 'streaming'
     command = first.command
     assert command[command.index('-i') + 1] == DEVICE
     assert command[command.index('-input_format') + 1] == 'mjpeg'
-    assert command[command.index('-vf') + 1].startswith('fps=10,')
+    assert command[command.index('-vsync') + 1] == '0'
+    assert command[command.index('-vf') + 1].startswith('select=')
     assert command[-3:] == ['-f', 'rawvideo', 'pipe:1']
-    assert first.options['stderr'] == subprocess.DEVNULL
+    assert first.options['stderr'] == subprocess.PIPE
+
+
+@pytest.mark.parametrize('strict', [False, True])
+@pytest.mark.parametrize('read_size', [13, 4096])
+@pytest.mark.parametrize('reason', ['Device or resource busy', 'Permission denied', 'Input/output error'])
+def test_early_ffmpeg_exit_reports_device_error(monkeypatch, strict, read_size, reason):
+    camera = usb_capture.UsbCapture(DEVICE, width=2, height=1, require_native_size=strict)
+    monkeypatch.setattr(Path, 'exists', lambda path: True)
+    process = FakeProcess(['ffmpeg'], stderr=subprocess.PIPE)
+    process.log(b'/dev/video2: ' + reason.encode() + b'\n')
+    process.returncode = 1
+    process.eof()
+    read_fd, stderr_fd = os.read, process.stderr.fileno()
+
+    def short_read(fd, count):
+        return read_fd(fd, min(count, read_size) if fd == stderr_fd else count)
+
+    monkeypatch.setattr(usb_capture.os, 'read', short_read)
+    try:
+        with pytest.raises(OSError, match=reason):
+            camera._read(process)
+    finally:
+        camera._reap(process)
+
+
+def test_permission_change_clears_frame_without_raising_in_ui(capture, monkeypatch):
+    camera, processes, _ = capture
+    processes[0].write(bytes(6))
+    wait_for(camera.latest)
+    exists = Path.exists
+
+    def denied(path):
+        if str(path) == DEVICE and threading.current_thread() is threading.main_thread():
+            raise PermissionError('Permission denied')
+        return exists(path)
+
+    monkeypatch.setattr(Path, 'exists', denied)
+    assert camera.latest() is None
+    assert 'Permission denied' in camera.status
+
+
+def test_nonfatal_ffmpeg_diagnostic_does_not_block_or_taint_next_frame(capture):
+    camera, processes, _ = capture
+    camera.RETRY_SECONDS = 1.
+    process = processes[0]
+    process.log(b'Input/output error\n' + b'x' * 12000)
+    process.write(bytes(6))
+    assert wait_for(camera.latest).native_size is None
+    process.eof()
+    wait_for(lambda: process.stdout.closed)
+    assert 'EOF' in camera.status and 'Input/output error' not in camera.status
 
 
 def test_partial_eof_discards_frame_and_reconnect_preserves_sequence(capture):
     camera, processes, _ = capture
     processes[0].write(bytes(6))
-    assert wait_for(camera.latest).sequence == 1
+    original = wait_for(camera.latest)
+    assert original.sequence == 1
     processes[0].write(b'\x09\x09')
     processes[0].eof()
     wait_for(lambda: len(processes) == 2)
@@ -158,6 +233,7 @@ def test_partial_eof_discards_frame_and_reconnect_preserves_sequence(capture):
     processes[1].write(bytes([7] * 6))
     frame = wait_for(camera.latest)
     assert frame.sequence == 2 and np.all(frame.image == 7)
+    assert frame.capture_session > original.capture_session
     assert all(process.command[process.command.index('-i') + 1] == DEVICE for process in processes)
 
 
@@ -183,6 +259,58 @@ def test_usb_removal_clears_latest_and_retries_only_selected_path(capture):
     connected[0] = True
     wait_for(lambda: len(processes) == 2)
     assert processes[1].command[processes[1].command.index('-i') + 1] == DEVICE
+
+
+def test_reused_by_id_link_cannot_open_another_camera(capture, monkeypatch):
+    camera, processes, _ = capture
+    processes[0].write(b'abcdef')
+    assert wait_for(camera.latest).sequence == 1
+    check = usb_capture._check_connected_device
+    monkeypatch.setattr(usb_capture, '_check_connected_device', lambda *_args, **_kw: ('abcd', '1234', 'other'))
+    processes[0].eof()
+    wait_for(lambda: 'identity changed' in camera.status or len(processes) > 1)
+    assert camera.latest() is None and len(processes) == 1
+    monkeypatch.setattr(usb_capture, '_check_connected_device', check)
+    wait_for(lambda: len(processes) == 2)
+    processes[1].write(b'123456')
+    assert wait_for(camera.latest).sequence == 2
+
+
+def test_source_identity_uses_device_serial_or_usb_location_not_video_number(tmp_path, monkeypatch):
+    sys_class = tmp_path / 'sys_class'
+    sys_class.mkdir()
+    monkeypatch.setattr(usb_capture, 'Path', lambda x:sys_class if str(x) == '/sys/class/video4linux' else Path(x))
+    monkeypatch.setattr(Path, 'is_char_device', lambda _: True)
+    def identity(index, port, serial=None):
+        parent = tmp_path / port
+        entry = parent / ('video'+str(index))
+        entry.mkdir(parents=True)
+        (entry/'name').write_text('Capture')
+        (parent/'idVendor').write_text('1234')
+        (parent/'idProduct').write_text('abcd')
+        if serial:
+            (parent/'serial').write_text(serial)
+        (sys_class/entry.name).symlink_to(entry)
+        return usb_capture._check_connected_device(tmp_path / entry.name)
+    assert identity(0, '1-1') == identity(1, '1-1')
+    assert identity(2, '1-1') != identity(3, '1-2')
+    assert identity(4, '2-1', 'S01') == identity(5, '2-2', 'S01')
+    assert identity(6, '2-1', 'S01') != identity(7, '2-1', 'S02')
+
+
+def test_partial_frame_paused_beyond_freshness_is_dropped_without_losing_alignment(capture):
+    camera, processes, _ = capture
+    camera.FRESHNESS_SECONDS = .08
+    first = processes[0]
+    first.write(b'12')
+    time.sleep(.18)
+    first.write(b'3456')
+    wait_for(lambda: 'stale' in camera.status or camera._sequence)
+    assert camera._sequence == 0
+    first.write(b'abcdef')
+    frame = wait_for(camera.latest)
+    assert frame.sequence == 1 and frame.image.tobytes() == b'abcdef'
+    assert len(processes) == 1
 
 
 def test_stall_reaps_child_and_reconnects(capture):
@@ -248,6 +376,25 @@ def test_opt_in_is_forwarded_to_reconnect_validation_without_changing_selected_d
     camera.start()
     wait_for(lambda:len(processes)==2)
     assert processes[-1].command[processes[-1].command.index('-i')+1]==DEVICE
+
+
+def test_interface_path_requires_laptop_opt_in_and_known_builtin_on_reconnect(monkeypatch, tmp_path):
+    path = Path('/dev/v4l/by-path/pci-test-usb-0:1:1.0-video-index0')
+    with pytest.raises(ValueError):
+        usb_capture.UsbCapture(path)
+    camera = usb_capture.UsbCapture(path, allow_integrated_camera=True)
+    assert camera._command()[camera._command().index('-i') + 1] == str(path)
+
+    entry = tmp_path / path.name
+    entry.mkdir()
+    monkeypatch.setattr(Path, 'is_char_device', lambda _: True)
+    monkeypatch.setattr(usb_capture, 'Path', lambda value:
+                        tmp_path if str(value) == '/sys/class/video4linux' else Path(value))
+    (entry / 'name').write_text('HP True Vision FHD Camera')
+    usb_capture._check_connected_device(path, allow_integrated_camera=True)
+    (entry / 'name').write_text('External USB capture')
+    with pytest.raises(ValueError, match='built-in'):
+        usb_capture._check_connected_device(path, allow_integrated_camera=True)
 
 
 def test_reap_kills_child_that_ignores_terminate():
@@ -330,9 +477,35 @@ def test_native_size_is_verified_from_input_metadata_before_a_frame_is_released(
     process.write(bytes(6))
     frame=wait_for(camera.latest)
     assert frame.native_size==(2,1)
-    assert process.command[process.command.index('-vf')+1]=='fps=10'
+    filters = process.command[process.command.index('-vf')+1]
+    assert filters.startswith('select=') and 'scale=' not in filters and 'pad=' not in filters
     camera.close()
     assert process.stderr.closed
+
+
+def test_split_input_metadata_already_buffered_when_first_frame_arrives(capture, monkeypatch):
+    camera, _, _ = capture
+    read_frames = camera._read
+    read_fd = os.read
+
+    def buffered_input(process):
+        process.log(b'Input #0, video4linux2,v4l2:\n'
+                    b'  Stream #0:0: Video: mjpeg, yuvj422p, 2x1, 30 fps\n')
+        process.write(bytes(6))
+        stderr_fd = process.stderr.fileno()
+
+        def short_diagnostic_read(fd, count):
+            return read_fd(fd, min(count, 16) if fd == stderr_fd else count)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(usb_capture.os, 'read', short_diagnostic_read)
+            read_frames(process)
+
+    monkeypatch.setattr(camera, '_read', buffered_input)
+    camera, process = start_strict(capture)
+    wait_for(lambda: camera.latest() or process.stdout.closed)
+    frame = camera.latest()
+    assert frame is not None and frame.native_size == (2, 1)
 
 
 @pytest.mark.parametrize('metadata',[

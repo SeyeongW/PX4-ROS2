@@ -89,6 +89,7 @@ class ExecutionClient(prepare.Client):
         self._staged = False
         self._fc_status = FCStatus(*fc_source)
         self._fc_session_confirmed = False
+        self._last_display_reply = None
         self._radio_rx_bytes = self._fc_messages = 0
 
     def read_messages(self):
@@ -107,15 +108,22 @@ class ExecutionClient(prepare.Client):
             response = super()._exchange(packet, **kwargs)
         except prepare.RemoteRejection:
             self._fc_session_confirmed = True
+            self._last_display_reply = time.monotonic()
             raise
         self._fc_session_confirmed = True
+        self._last_display_reply = time.monotonic()
         return response
 
     def fc_status(self):
-        packet = self._fc_status.snapshot(time.monotonic(), None,
+        from .station_live_status import RF_REPLY_MAX_AGE_SEC
+        now = time.monotonic()
+        age = None if self._last_display_reply is None else now-self._last_display_reply
+        packet = self._fc_status.snapshot(now, None,
             detail='실행 RF 소유자의 FC 수신 · 비행 승인 아님')
         packet.update(transport='telemetry', ssh_state='disabled',
-            radio_session_confirmed=self._fc_session_confirmed,
+            fc_port_state='pass' if packet['connected'] else 'unknown',
+            radio_session_confirmed=age is not None and 0. <= age <= RF_REPLY_MAX_AGE_SEC,
+            radio_session_age_sec=age, radio_observation_id=self._last_display_reply,
             radio_rx_bytes=self._radio_rx_bytes, fc_messages=self._fc_messages)
         return packet
 

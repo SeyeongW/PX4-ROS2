@@ -148,6 +148,63 @@ def test_reference_tailsitter_plan_keeps_vertical_c2_join_and_records_research_l
     assert 7.5 < max(np.linalg.norm(row['velocity']) for row in plan['samples']) <= 9.
 
 
+@pytest.mark.parametrize('speed,stop_time,distance', [
+    (0., 0., 0.), (1., 1., .5), (4., 2., 4.), (8., 3., 12.),
+])
+def test_vtol_braking_reserve_covers_both_jerk_regimes(speed, stop_time, distance):
+    from jol_perception.static_flight_core import vtol_braking_reserve
+    reserve = vtol_braking_reserve(speed, 4., 4., 5., .3)
+    assert reserve['braking_time_s'] == pytest.approx(stop_time)
+    assert reserve['jerk_limited_stopping_distance_m'] == pytest.approx(distance)
+    assert reserve['required_distance_m'] == pytest.approx(speed*5. + distance + .3)
+
+
+def test_stl_native_tailsitter_plan_retains_unverified_scope_and_braking_guard():
+    from jol_perception.static_flight_core import validate_tailsitter_plan_dynamics
+
+    # Pin the 2kg simulation assumptions independently of runtime tuning.
+    profile = dict(data_status='stl_native_tailsitter_unmeasured_aerodynamics',mass_kg=2.,
+        rotor_axes_body=[[0.,0.,1.]]*4,air_density_kg_m3=1.2041,
+        motor=dict(max_rpm=33011.,rpm_thrust_torque_samples=[[33011.,17.260684665,.17260684665]]),
+        aerodynamics=dict(wing_area_m2=.20,CL_max=2.16),
+        flight_parameters=dict(front_transition_duration_s=1.5,back_transition_duration_s=5.,
+                               fw_min_airspeed_m_s=14.),
+        px4_parameters=dict(MPC_THR_MIN=.05,MPC_THR_MAX=1.,MPC_TILTMAX_AIR=89.,
+                            MC_ROLLRATE_MAX=220.,MC_PITCHRATE_MAX=220.,
+                            VT_F_TRANS_DUR=1.5,VT_B_TRANS_DUR=5.,FW_AIRSPD_TRIM=18.,FW_AIRSPD_MAX=22.))
+    options = dict(controller_profile='stl_native_tailsitter',max_speed=20.,max_acceleration=5.,max_jerk=12.,
+        continuous_takeoff=True,takeoff_join_speed=.8,takeoff_min_duration=3.,body_radius=.3,
+        target_is_virtual_waypoint=True,target_is_pass_through_gate=True,gate_exit_distance=160.)
+    plan = build_static_plan([-2.,0.,.2045],[0.,-28.773778458048,10.],**options)
+    result = validate_tailsitter_plan_dynamics(plan,profile)
+    assert plan['controller_profile'] == 'stl_native_tailsitter'
+    assert 'actual VTOL motion' in plan['controller_limit_scope']
+    assert 'Unmeasured' in plan['controller_limit_scope']
+    assert result['passed'] and not result['full_vtol_feasibility_certified']
+    assert result['post_gate_reserve']['required_distance_m'] == pytest.approx(144.46666666666667)
+    assert result['post_gate_reserve']['available_distance_m'] == 160.
+    np.testing.assert_allclose(plan['target_world'],[0.,-28.773778458048,10.])
+    short = build_static_plan([-2.,0.,.2045],[0.,-28.773778458048,10.],**dict(options,gate_exit_distance=5.))
+    with pytest.raises(ValueError,match='post_gate_transition_and_jerk_limited_stop_distance'):
+        validate_tailsitter_plan_dynamics(short,profile)
+    assert not short['dynamics_validation']['passed']
+
+    profile['flight_parameters']['back_transition_rate_limit_deg_s'] = 55.
+    review = validate_tailsitter_plan_dynamics(plan,profile)['transition_reference']
+    assert review['shape'] == 'native_front_height_feedback_back'
+    assert review['back_reference_peak_rad_s'] == pytest.approx(np.deg2rad(55.))
+    profile['flight_parameters']['back_transition_rate_limit_deg_s'] = 230.
+    with pytest.raises(ValueError, match='back_transition_reference_rate'):
+        validate_tailsitter_plan_dynamics(plan,profile)
+
+
+@pytest.mark.parametrize('changed',[dict(max_speed=20.01),dict(max_acceleration=5.01),dict(max_jerk=12.01)])
+def test_stl_native_tailsitter_rejects_commands_above_explicit_research_limits(changed):
+    options = dict(controller_profile='stl_native_tailsitter',max_speed=20.,max_acceleration=5.,max_jerk=12.)
+    with pytest.raises(ValueError,match='limits_exceed_stl_native_tailsitter_research_envelope'):
+        build_static_plan([-2.,0.,.2045],[0.,-28.773778458048,10.],**dict(options,**changed))
+
+
 def test_continuous_takeoff_has_exact_three_metre_vertical_and_nonzero_c2_join():
     import json
     from jol_perception.observation_path import _evaluate
@@ -339,6 +396,24 @@ def test_gate_rejects_physical_target_too_small_rectangle_and_keeps_fixed_obstac
     with pytest.raises(ValueError,match='intersects an obstacle'):
         build_static_plan([-2.,0.,.1],[36.99,13.52,8.],**options,
             obstacles=[dict(min=(hold-.2).tolist(),max=(hold+.2).tolist())])
+
+
+@pytest.mark.parametrize('fraction,point,valid,passed', [
+    (.4,[4.,5.2,8.],True,True), (.4,[4.,5.5,8.],True,False),
+    (1.,[4.,5.,8.],False,False), (0.,[4.,5.,8.],False,False),
+    (.5,[4.1,5.,8.],False,False), (.5,[4.,7.,8.],False,False),
+])
+def test_checkpoint_observed_point_requires_both_sides_and_valid_legs(fraction,point,valid,passed):
+    from jol_perception.static_flight_core import checkpoint_crossing
+    gate = dict(center_world=[4.,5.,8.],normal_world=[1.,0.,0.],
+                right_world=[0.,1.,0.],up_world=[0.,0.,1.],
+                width_m=1.2,height_m=1.2,body_radius_m=.16)
+    result=checkpoint_crossing(gate,[3.5,5.,8.],[4.5,5.,8.],plane_sample=(fraction,point))
+    assert result['valid'] is valid and result['passed'] is passed
+    if valid:
+        assert result['intersection_world']==point and result['fraction']==fraction
+    near=checkpoint_crossing(gate,[3.5,5.,8.],[4.+1e-12,5.,8.])
+    assert not near['crossed']
 
 
 def test_checkpoint_requires_actual_forward_intersection_inside_body_margin():

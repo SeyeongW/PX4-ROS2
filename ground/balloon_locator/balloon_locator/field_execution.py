@@ -3,7 +3,8 @@
 The caller supplies monotonic receipt times and sends returned command events.
 After each successful setpoint send it calls observe_setpoint_sent. Feedback
 includes actual mode/arm channel readiness, pending_control_command for all
-unresolved sends, last_control_ack from actual command replies, and
+unresolved sends, last_control_ack from actual final command replies (not
+IN_PROGRESS), and
 last_control_finished when a send completes or fails (including timeout). These
 transport observations must not be synthesized from returned command events.
 No FC connection, ARM, or mode change occurs merely by importing this module.

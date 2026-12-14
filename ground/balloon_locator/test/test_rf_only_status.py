@@ -1,5 +1,6 @@
 """Default status/preflight use the persistent RF relay, without SSH or FC writes."""
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -183,9 +184,79 @@ def test_default_preflight_shares_ping_and_fc_status_on_one_port(monkeypatch, ca
     assert checks['telemetry']['metrics']['loss_percent'] == 0.
     assert checks['fc']['metrics']['fc_status']['home_relative']['altitude_m'] == 10.
     assert checks['fc']['metrics']['tx_bytes'] == 0 and not checks['fc']['metrics']['fc_ready']
+    assert 'VTOL' in checks['fc']['detail'] and '미지원' in checks['fc']['detail']
     for key in ('wifi', 'ssh', 'clock'):
         assert checks[key]['state'] == 'skip' and checks[key]['metrics']['required'] is False
     assert packets[-1]['connection_ready'] and packets[-1]['flight_ready'] is False
+
+
+def test_video_and_rf_checks_overlap_and_do_not_hide_each_others_failure(monkeypatch, capsys):
+    video_started = threading.Event()
+    radio_started = threading.Event()
+
+    def video(*args):
+        video_started.set()
+        assert radio_started.wait(1.)
+        raise RuntimeError('camera unavailable')
+
+    def radio(*args):
+        radio_started.set()
+        assert video_started.wait(1.)
+        return ('pass', 'PING', {}), ('fail', 'no FC', {})
+
+    monkeypatch.setattr(preflight, 'check_video', video)
+    monkeypatch.setattr(preflight, 'check_relay', radio)
+    assert preflight.run(args()) == 1
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    results = {r['check']: r['state'] for r in rows if 'check' in r}
+    assert (results['video'], results['telemetry'], results['fc']) == ('fail', 'pass', 'fail')
+    assert not rows[-1]['connection_ready'] and not rows[-1]['flight_ready']
+
+
+def test_relay_check_reports_live_samples_without_extra_traffic_or_renewing_ping(monkeypatch, capsys):
+    _, radio, opened = install_radio(monkeypatch)
+    monkeypatch.setattr(preflight, 'check_video', lambda *a: ('pass', 'video', {}))
+    assert preflight.run(args()) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    reports = [p['metrics'] for p in rows if p.get('check') == 'fc' and 'fc_status' in p['metrics']]
+    assert len(opened) == 1 and len(radio.writes) == 5 and radio.closed
+    samples = [r['sample_monotonic'] for r in reports]
+    assert samples[0] <= .6 and samples[-1] >= 3.
+    assert max(b-a for a,b in zip(samples, samples[1:])) <= .56
+    assert all(r['fc_status']['tx_bytes'] == 0 and r['fc_status']['connected'] for r in reports)
+    assert all(not r['fc_ready'] and not r['flight_ready'] for r in reports)
+    last = reports[-1]['fc_status']
+    assert last['radio_session_age_sec'] > 2.
+    assert last['radio_observation_id'] == reports[-2]['fc_status']['radio_observation_id']
+
+
+def test_preflight_interruption_closes_camera_observer(monkeypatch, capsys):
+    finished = threading.Event()
+
+    def video(topic, image_topic, cancelled):
+        assert cancelled.wait(1.)
+        finished.set()
+
+    def radio(*args):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(preflight, 'check_video', video)
+    monkeypatch.setattr(preflight, 'check_relay', radio)
+    with pytest.raises(KeyboardInterrupt):
+        preflight.run(args())
+    assert finished.is_set()
+    assert '"event": "complete"' not in capsys.readouterr().out
+
+
+def test_airframe_reporting_agrees_with_the_installed_executor_types():
+    from balloon_locator.field_fc_link import _MULTICOPTERS
+    for value, entry in M.enums['MAV_TYPE'].items():
+        status = dict(firmware='MAV_AUTOPILOT_PX4', mavtype=entry.name)
+        assert bool(preflight.airframe_issue(status)) == (value not in _MULTICOPTERS)
+    assert '미확인' in preflight.airframe_issue({})
+    assert '미확인' in preflight.airframe_issue(dict(mavtype=[]))
+    assert '미지원' in preflight.airframe_issue(dict(firmware='MAV_AUTOPILOT_ARDUPILOTMEGA',
+                                                   mavtype='MAV_TYPE_QUADROTOR'))
 
 
 def test_rf_first_ping_loss_does_not_hide_fc_status_or_pass_loss_check(monkeypatch, capsys):

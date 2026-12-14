@@ -8,19 +8,98 @@ its sensor-loss watchdog. This local source snapshot changes that watchdog and
 adds honest terminal-coordinate metadata; shared planning/control helpers remain
 imports. Do not interpret the terminal policy as tracking a moving target.
 """
+from bisect import bisect_right
 from collections import deque
 import json
 import math
 from pathlib import Path
-import shutil
 import tempfile
 import numpy as np
 from scipy.spatial.transform import Rotation
 from jol_perception.observation_path import sample_plan
 from jol_perception.static_braking import build_braking_landing, sample_braking_landing
-from jol_perception.static_flight_core import build_static_plan, valid_estimate, flight_frame, to_ned, stationary_sample, validate_controller_envelope, validate_tailsitter_plan_dynamics, target_surface_safety, path_progress, checkpoint_crossing
+from jol_perception.static_flight import archive_records
+from jol_perception.static_flight_core import (build_static_plan, valid_estimate, flight_frame, to_ned,
+    stationary_sample, validate_controller_envelope, validate_tailsitter_plan_dynamics,
+    vtol_braking_reserve, target_surface_safety, path_progress, checkpoint_crossing)
 from jol_perception.observer_flight import causal_odometry
 from jol_perception.mavros_adapter import aircraft_profile
+
+
+def _fresh_fcu_state(state, now):
+    stamp=state.get('fcu_state_stamp')
+    return (type(stamp) in (int,float) and math.isfinite(stamp)
+            and 0<=round(now*1e9)-round(stamp*1e9)<=2_000_000_000)
+
+
+class SpeedObservation:
+    """Review fresh simulation odometry independently of command publication."""
+    WINDOW_NS=200_000_000
+
+    def __init__(self, start):
+        self.start_ns=self.last_ns=round(start*1e9)
+        self.peak=self.peak_stamp=None
+        self.gap=False
+
+    def sample(self, stamp, velocity, now_ns):
+        """수신 즉시 최고값을 남긴다. 공백 판정은 이력이 모인 뒤에만 한다."""
+        if not math.isfinite(stamp):
+            self.gap=True
+            return None
+        ns=round(stamp*1e9)
+        if ns<=self.start_ns or not 0<=now_ns-ns<=self.WINDOW_NS:return None
+        speed=math.hypot(*velocity[:2]) if velocity is not None else math.nan
+        if not math.isfinite(speed):
+            self.gap=True
+            return None
+        if self.peak is None or speed>self.peak or (speed==self.peak and stamp<self.peak_stamp):
+            self.peak,self.peak_stamp=speed,stamp
+        return ns
+
+    def observe(self, history, now):
+        # 수신 당시 모의 시계보다 앞서 있던 표본도 해당 시각에 다시 확인한다.
+        now_ns=round(now*1e9)
+        first,latest=now_ns,self.last_ns
+        for row in history:
+            ns=self.sample(row['stamp'],row['velocity'],now_ns)
+            if ns is not None and ns>self.last_ns:
+                first=min(first,ns)
+                latest=max(latest,ns)
+        # 모든 새 표본이 같은 200ms 창 안에 있어 직전 창과의 경계만 비교하면 된다.
+        if first-self.last_ns>self.WINDOW_NS:self.gap=True
+        self.last_ns=latest
+
+    def summary(self, assumed):
+        exceeded=None if self.peak is None else self.peak>assumed
+        if self.gap and not exceeded:exceeded=None
+        return dict(assumed_m_s=assumed,peak_horizontal_m_s=self.peak,
+                    peak_own_stamp=self.peak_stamp,coverage_gap=self.gap,exceeded=exceeded)
+
+
+def _fc_telemetry(state,backend):
+    return dict(controller_stamp=state.get('stamp'),fcu_state_stamp=state.get('fcu_state_stamp'),
+        own_pose_source=state.get('own_pose_source',None if backend=='mavros' else 'ideal_gazebo_self_odometry'),
+        pending_control_command=state.get('pending_control_command'),
+        armed=state.get('armed',None if backend=='mavros' else False),autopilot_mode=state.get('mode',''),
+        autopilot_connected=state.get('connected',False),landed_state=state.get('landed_state'),
+        vtol_requested_state=state.get('vtol_requested_state'))
+
+
+def _watchdog_feedback(history, selected, now):
+    """판정 때 실제 선택한 측정과 만료·미수신·미래 표본을 구분한다."""
+    if selected is not None:
+        return dict(state='current', age_s=now-selected['stamp'])
+    last=causal_odometry(history,now,max_age=math.inf)
+    if last is not None:
+        return dict(state='stale',age_s=now-last['stamp'])
+    return dict(state='future_only' if history else 'missing',age_s=None)
+
+
+def _aircraft_observations(state):
+    """비행과 자동 귀환에서 같은 제어기 관측값을 보존한다."""
+    return dict(vtol_state=state.get('vtol_state'),
+        attitude_quaternion_world=state.get('attitude_quaternion_world'),
+        nose_axis_world=state.get('nose_axis_world'),airspeed_m_s=state.get('airspeed_m_s'))
 
 
 def coordinate_quality_metadata(coarse=False):
@@ -151,21 +230,24 @@ def terminal_static_hold_allowed(*, now, phase, aircraft_type, options, locked,
         return False
 
 
-def archive_records(output):
-    """Preserve each flight before reusing the flat latest-flight output."""
-    files = [output/name for name in ('plan.json', 'alternate_plan.json', 'source_snapshot.json',
-             'landing_plan.json', 'return_plan.json', 'events.json', 'telemetry.jsonl', 'report.json') if (output/name).is_file()]
-    if not files:return None
-    (output/'flights').mkdir(exist_ok=True)
-    archive = Path(tempfile.mkdtemp(prefix='flight_', dir=output/'flights'))
-    for path in files:shutil.copy2(path, archive/path.name)
-    # Delete only after every copy succeeds. Unrelated user files stay put.
-    for path in files:path.unlink()
-    return archive
+def _write_snapshot(path, payload):
+    """Readers polling a live run must see one whole JSON document."""
+    text = json.dumps(payload, indent=2)
+    stream = tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False)
+    pending = Path(stream.name)
+    try:
+        with stream:
+            stream.write(text)
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def main(args=None):
-    import rclpy
+    if __package__:
+        from .ros_utils import spin_node
+    else:
+        from ros_utils import spin_node
     from rclpy.node import Node
     from std_msgs.msg import String
     from std_srvs.srv import Trigger
@@ -228,7 +310,8 @@ def main(args=None):
             self.record_plan=None
             self.phase='detecting';self.reason='waiting_for_sensor_coordinate';self.last_now=None
             self.start=None;self.dwell=None;self.events=[];self.samples=[];self.flown=deque(maxlen=2000);self.last_save=-1.;self.saved_samples=0
-            self.flight_launched=False
+            self.flight_launched=False;self.report_finalized=False;self.return_plan_saved=False
+            self.speed_observation=None
             self.arm_future=None;self.arm_requested=None;self.autopilot_land_start=None
             self.arm_retry_count=0;self.arm_retry_at=None
             self.transfer_start=None;self.takeoff_settle_dwell=None
@@ -237,7 +320,7 @@ def main(args=None):
             self.checkpoint=dict(outcome='pending');self.gate_feedback=None;self.return_future=None
             self.lock_revision_changed=False;self.sensor_unavailable_since=None
             self.terminal_loss_position=None;self.terminal_loss_eligible=None;self.coordinate_mode='unavailable'
-            self.emergency_local_landing=False
+            self.emergency_local_landing=False;self.return_requested=False
             self.vision_loss_since=None;self.vision_last_target=None
             self.reference_future=None;self.reference_requested=None;self.reference_requested_revision=None;self.reference_retry_at=None
             self.start_client=self.create_client(Trigger,'/jol/mavros/start') if self.backend=='mavros' else None
@@ -246,7 +329,6 @@ def main(args=None):
             self.return_client=self.create_client(Trigger,'/jol/mavros/return_home') if self.backend=='mavros' else None
             self.fw_client=self.create_client(Trigger,'/jol/mavros/transition_fw') if self.reference_flight else None
             self.mc_client=self.create_client(Trigger,'/jol/mavros/transition_mc') if self.reference_flight else None
-            self.balloon_reset_client=self.create_client(Trigger,'/balloon/reset')
             self.command_pub=self.create_publisher(MultiDOFJointTrajectory,'/jol/sim_observer/setpoint',1)
             self.status_pub=self.create_publisher(String,'/jol/static_flight/status',10)
             self.plan_pub=self.create_publisher(String,'/jol/static_flight/plan',10)
@@ -280,18 +362,21 @@ def main(args=None):
             if msg.header.frame_id!='world' or msg.child_frame_id!='jol/observer_body':return
             p,q,v=msg.pose.pose.position,msg.pose.pose.orientation,msg.twist.twist.linear
             values=np.array([p.x,p.y,p.z,q.x,q.y,q.z,q.w,v.x,v.y,v.z])
-            if not np.isfinite(values).all() or np.linalg.norm(values[3:7])<1e-6:return
-            velocity=Rotation.from_quat(values[3:7]).apply(values[7:])
-            self.own_history.append(dict(stamp=msg.header.stamp.sec+msg.header.stamp.nanosec*1e-9,
-                position=values[:3].tolist(),velocity=velocity.tolist()))
+            stamp=msg.header.stamp.sec+msg.header.stamp.nanosec*1e-9
+            velocity=None
+            if np.isfinite(values).all() and np.linalg.norm(values[3:7])>=1e-6:
+                velocity=Rotation.from_quat(values[3:7]).apply(values[7:]).tolist()
+            if self.speed_observation and not self.report_finalized:
+                self.speed_observation.sample(stamp,velocity,round(self.now()*1e9))
+            if velocity is not None:
+                self.own_history.append(dict(stamp=stamp,position=values[:3].tolist(),velocity=velocity))
         def estimate(self,now):
             latest=next((p for p in reversed(self.estimates) if 0<=now-p.get('stamp',-1)<=2.0),{})
             return latest if valid_estimate(latest,now,
                 max_variance=25. if getattr(self,'coarse_range_experiment',False) else .25) and latest.get('source')==self.target_source else None
         def ready(self,now):
-            self.controller=next((p for p in reversed(self.controller_history) if 0<=now-p['stamp']<=.3),None)
-            return bool(self.controller and 0<=now-self.controller['stamp']<=.3
-                        and self.controller.get('controller_ready') is True
+            self.controller=causal_odometry(self.controller_history,now,max_age=.3)
+            return bool(self.controller and self.controller.get('controller_ready') is True
                         and causal_odometry(self.own_history,now) is not None)
         def active(self):return self.phase in ('arming','takeoff','spline_tracking','vision_tracking','arrived','abort_braking','abort_landing','autopilot_landing')
         def grounded(self,now):
@@ -300,13 +385,11 @@ def main(args=None):
             if self.backend!='mavros':return bool(own['position'][2]<=.25)
             # EKF world altitude can retain an offset after landing. Require
             # actual fresh FC landing feedback instead of an absolute Z plane.
-            state=next((packet for packet in reversed(self.controller_history)
-                        if 0<=now-packet['stamp']<=.3),None)
+            state=causal_odometry(self.controller_history,now,max_age=.3)
             return bool(state and state.get('controller_ready') is True
                         and state.get('connected') is True and state.get('armed') is False
                         and state.get('landed_state')==1 and state.get('landed') is True
-                        and type(state.get('fcu_state_stamp')) in (int,float)
-                        and 0<=now-state['fcu_state_stamp']<=2.)
+                        and _fresh_fcu_state(state,now))
         def lock_estimate(self,now):
             latest=self.estimate(now)
             if latest is None:raise ValueError('no_valid_sensor_coordinate')
@@ -360,7 +443,6 @@ def main(args=None):
         def can_launch(self,now):
             return not self.launch_block_reason(now)
         def launch_block_reason(self,now):
-            own=causal_odometry(self.own_history,now)
             if getattr(self,'lock_revision_changed',False) or self.calibration_changed(now):
                 return 'calibration_changed_unlock_and_relock_required'
             if self.phase!='preview_ready' or not self.plan:return self.reason or 'valid_preview_required'
@@ -369,6 +451,7 @@ def main(args=None):
             if not self.coordinate_matches(now):return 'fresh_coordinate_for_locked_target_required'
             if self.estimate(now).get('evidence',{}).get('gimbal_centered') is not True:
                 return 'camera_gimbal_alignment_required'
+            own=causal_odometry(self.own_history,now)
             if not own or np.linalg.norm(np.array(own['position'])-self.plan['home'])>=.25:
                 return 'vehicle_moved_regenerate_preview'
             if self.backend=='mavros' and (not self.start_client.service_is_ready() or self.controller.get('armed')):
@@ -382,7 +465,13 @@ def main(args=None):
         def transition(self,phase,reason=''):
             self.phase=phase;self.reason=reason;self.dwell=None
             self.events.append(dict(stamp=self.now(),phase=phase,reason=reason))
-            self.get_logger().info('Static flight '+phase+': '+reason)
+            message='Static flight '+phase+': '+reason
+            if phase=='aborted' and self.controller and self.controller.get('return_stage'):
+                # 중단을 유발한 사유와 귀환 시도 결과를 모두 남긴다.
+                feedback=self.backend_metadata()
+                message+=' · '+' · '.join(f'{key}={feedback[key]}' for key in
+                    ('return_stage','return_landed_at_home','controller_error'))
+            self.get_logger().info(message)
             self.save()
         def prepare_plan(self,now):
             if getattr(self,'lock_revision_changed',False) or self.calibration_changed(now):
@@ -399,6 +488,9 @@ def main(args=None):
             if self.reference_flight:
                 validate_tailsitter_plan_dynamics(plan,self.physics_profile)
                 validate_tailsitter_plan_dynamics(alternate,self.physics_profile,strict=False)
+                if plan.get('gate'):
+                    # 모의 출구에서만 정지 확인 시간만큼의 이동 여유를 둔다.
+                    plan['exit_motion_reserve_s']=1.
             origin,rotation=flight_frame(self.controller)
             for candidate in (plan,alternate):validate_controller_envelope(candidate,self.controller)
             plan.update(stamp=now,source=self.locked['source'],target_id=self.locked.get('target_id',1),
@@ -478,6 +570,8 @@ def main(args=None):
             self.save();archive_records(self.output)
             self.events=[];self.samples=[];self.flown=deque(maxlen=2000);self.saved_samples=0
             self.start=None;self.landing=None;self.flight_launched=False
+            self.report_finalized=False;self.return_plan_saved=False
+            self.speed_observation=None
             self.record_plan=None
             self.checkpoint=dict(outcome='pending');self.gate_feedback=None;self.return_future=None
             self.publish_path(self.flown_pub,[])
@@ -511,12 +605,13 @@ def main(args=None):
                     if getattr(self,'patrol_auto_launch',False):self.patrol_auto_state='launched'
                     self.flight_launched=True;self.samples=[];self.flown=deque(maxlen=2000);self.saved_samples=0
                     self.record_plan=self.plan
+                    self.speed_observation=SpeedObservation(now)
                     self.transfer_start=None;self.takeoff_settle_dwell=None
                     self.progress_time=0.;self.reference_history=deque(maxlen=4000)
                     self.vtol_stage='multicopter';self.vtol_future=None;self.vtol_stage_start=None;self.fw_observed=False
                     self.checkpoint=dict(outcome='pending');self.gate_feedback=None;self.return_future=None
                     self.sensor_unavailable_since=None
-                    self.emergency_local_landing=False
+                    self.emergency_local_landing=False;self.return_requested=False
                     (self.output/'telemetry.jsonl').write_text('')
                     if self.backend=='mavros':
                         self.arm_retry_count=0;self.arm_retry_at=None
@@ -566,6 +661,7 @@ def main(args=None):
             self.plan=None;self.plan_pub.publish(String(data=json.dumps(dict(stamp=self.now(),valid=False))))
             self.publish_path(self.path_pub,[])
         def publish_path(self,publisher,positions):
+            if not publisher.get_subscription_count():return
             msg=RosPath();msg.header.frame_id='world';msg.header.stamp=self.get_clock().now().to_msg()
             for position in positions:
                 pose=PoseStamped();pose.header=msg.header;pose.pose.orientation.w=1.
@@ -573,8 +669,9 @@ def main(args=None):
             publisher.publish(msg)
         def publish_plan(self):
             if not self.plan:return
-            self.plan_pub.publish(String(data=json.dumps(dict(self.plan,stamp=self.now()))))
-            self.publish_path(self.path_pub,[p['position'] for p in self.plan['samples']])
+            if self.plan_pub.get_subscription_count():
+                self.plan_pub.publish(String(data=json.dumps(dict(self.plan,stamp=self.now()))))
+            self.publish_path(self.path_pub,(p['position'] for p in self.plan['samples']))
         def command(self,sample):
             msg=MultiDOFJointTrajectory();msg.header.frame_id='jol/flight_ned';msg.header.stamp=self.get_clock().now().to_msg()
             msg.joint_names=['observer_body'];point=MultiDOFJointTrajectoryPoint();transform=Transform();transform.rotation.w=1.
@@ -589,7 +686,14 @@ def main(args=None):
             first=self.plan['segments'][0]['duration_s']
             history=getattr(self,'reference_history',())
             if self.plan.get('reference_clock_policy')=='measured_EKF_path_progress' and history:
-                return float(np.interp(stamp,[r[0] for r in history],[r[1] for r in history]))
+                # The clock-reset guard keeps stamps ordered. Avoid copying up to
+                # 4000 pairs for each query while retaining np.interp at a hold.
+                if stamp>=history[-1][0]:return float(history[-1][1])
+                if stamp<history[0][0]:return float(history[0][1])
+                right=bisect_right(history,stamp,key=lambda row:row[0])
+                t0,u0=history[right-1]
+                t1,u1=history[right]
+                return float(np.interp(stamp,(t0,t1),(u0,u1)))
             if self.plan.get('continuous_takeoff'):return elapsed
             if self.backend=='mavros':
                 if self.transfer_start is not None and stamp>=self.transfer_start:
@@ -601,6 +705,7 @@ def main(args=None):
             if not client or not client.service_is_ready():
                 self.begin_landing('VTOL_transition_service_unavailable');return
             self.vtol_future=client.call_async(Trigger.Request());self.vtol_stage_start=now
+            if state==4:self.front_observed=False
             self.vtol_stage='transition_to_fw' if state==4 else 'transition_to_mc'
             self.events.append(dict(stamp=now,vtol_stage=self.vtol_stage,vtol_requested_state=state))
         def update_vtol(self,position,velocity,now,planned_velocity=None):
@@ -612,6 +717,11 @@ def main(args=None):
                 self.begin_landing('VTOL_observed_state_or_command_invalid');return
             speed=float(np.linalg.norm(velocity[:2]))
             remaining=float(np.linalg.norm((np.array(self.plan['goal'])-position)[:2]))
+            if self.vtol_stage in ('accelerating_for_fw','transition_to_fw','fixed_wing'):
+                # Same braking model as plan validation, evaluated at measured speed.
+                reserve=vtol_braking_reserve(speed,self.options['max_acceleration'],self.options['max_jerk'],
+                    self.reference_flight['back_transition_duration_s'],
+                    self.options.get('body_radius',0.) if self.plan.get('gate') else 0.)['required_distance_m']
             if self.vtol_stage=='accelerating_for_fw':
                 planned_speed=float(np.linalg.norm(np.asarray(planned_velocity)[:2])) if planned_velocity is not None else 0.
                 minimum=self.reference_flight['fw_min_airspeed_m_s']
@@ -621,40 +731,44 @@ def main(args=None):
                 entry=self.reference_flight.get('front_entry_ground_speed_m_s',.8*minimum)
                 planned_entry=self.reference_flight.get('front_entry_planned_speed_m_s',.7*minimum)
                 if speed>=entry and planned_speed>=planned_entry:
-                    reserve=(speed*(self.reference_flight['back_transition_duration_s']+
-                        self.reference_flight['front_transition_duration_s'])+
-                        speed*speed/(2*self.options['max_acceleration'])+.3*minimum)
-                    if remaining>reserve:self.request_vtol_stage(4,now)
+                    front_reserve=reserve+speed*self.reference_flight['front_transition_duration_s']+.3*minimum
+                    if remaining>front_reserve:self.request_vtol_stage(4,now)
                     else:
                         self.vtol_stage='skipped_no_transition_space';self.reason=self.vtol_stage
                         self.events.append(dict(stamp=now,vtol_stage=self.vtol_stage,
-                            remaining_m=remaining,required_transition_reserve_m=reserve))
+                            remaining_m=remaining,required_transition_reserve_m=front_reserve))
             if self.vtol_stage=='transition_to_fw':
+                # MC is expected before the request takes effect. After an
+                # observed front transition, MC means PX4 left it without FW.
+                if state==1:self.front_observed=True
+                if state==3 and self.front_observed:
+                    self.begin_landing('VTOL_front_transition_reverted_to_MC');return
                 if state==4:
                     self.vtol_stage='fixed_wing';self.fw_observed=True
                     self.events.append(dict(stamp=now,vtol_stage='fixed_wing',vtol_state=4))
                 elif now-self.vtol_stage_start>self.reference_flight['front_transition_duration_s']+8.:
                     self.begin_landing('VTOL_front_transition_timeout');return
             if self.vtol_stage in ('fixed_wing','transition_to_fw'):
-                stopping=speed*self.reference_flight['back_transition_duration_s']+speed*speed/(2*self.options['max_acceleration'])+2.
+                # 가속 중인 마지막 관측으로 계획의 제동 거리를 줄이지 않는다.
+                # 진입 속도 제한과 불가능 판정은 계속 현재 측정값으로 검사한다.
+                planned=self.plan.get('dynamics_validation',{}).get('post_gate_reserve')
+                required=max(reserve,planned['required_distance_m']) if self.plan.get('gate') and planned else reserve
+                stopping=required+2.
                 early_back=(self.vtol_stage=='fixed_wing'
                     and self.reference_flight.get('back_transition_after_gate_when_slow',False)
                     and self.plan.get('gate') and self.checkpoint['outcome']=='passed'
                     and speed<=self.reference_flight.get('back_entry_ground_speed_m_s',0.))
                 # Transition dynamics can outrun even a speed-controlled plan;
                 # retain the measured overspeed and remaining-distance guards.
-                if self.plan.get('gate') and self.vtol_stage=='fixed_wing' and speed>=self.reference_flight['max_speed']:
+                abort_on_overspeed=self.reference_flight.get('abort_on_fw_overspeed',True)
+                if (abort_on_overspeed and self.plan.get('gate')
+                        and self.vtol_stage=='fixed_wing' and speed>=self.reference_flight['max_speed']):
                     self.begin_landing('measured_speed_limit_exceeded');return
                 if early_back or (remaining<=stopping and (not self.plan.get('gate') or self.checkpoint['outcome']=='passed')) or (
-                        not self.plan.get('gate') and self.vtol_stage=='fixed_wing'
+                        abort_on_overspeed and not self.plan.get('gate') and self.vtol_stage=='fixed_wing'
                         and speed>=self.reference_flight['max_speed']):
                     entry_limit=self.reference_flight.get('back_entry_ground_speed_m_s')
                     if self.plan.get('gate') and entry_limit is not None:
-                        acceleration=self.options['max_acceleration'];jerk=self.options['max_jerk']
-                        braking_time=(2*math.sqrt(speed/jerk) if speed<=acceleration**2/jerk
-                                      else speed/acceleration+acceleration/jerk)
-                        reserve=(speed*self.reference_flight['back_transition_duration_s']
-                                 +speed*braking_time/2.+self.options.get('body_radius',0.))
                         if remaining<=reserve:
                             self.events.append(dict(stamp=now,back_transition_guard='infeasible',speed_m_s=speed,
                                 entry_speed_limit_m_s=entry_limit,remaining_m=remaining,required_braking_reserve_m=reserve))
@@ -666,9 +780,10 @@ def main(args=None):
                             return
                     self.events.append(dict(stamp=now,back_transition_trigger=(
                         'passed_gate_and_entry_speed_ready' if early_back else
-                        'measured_speed_limit' if speed>=self.reference_flight['max_speed']
+                        'measured_speed_limit' if abort_on_overspeed and speed>=self.reference_flight['max_speed']
+                        else 'planned_stopping_distance' if required>reserve
                         else 'measured_stopping_distance'),speed_m_s=speed,remaining_m=remaining,
-                        entry_speed_limit_m_s=entry_limit))
+                        required_braking_reserve_m=required,entry_speed_limit_m_s=entry_limit))
                     self.request_vtol_stage(3,now)
             elif self.vtol_stage=='transition_to_mc':
                 if (state==3 and not self.controller.get('pending_control_command',True)
@@ -682,8 +797,9 @@ def main(args=None):
                 returning=bool(self.plan and self.plan.get('gate') and self.start is not None
                     and self.controller and self.controller.get('armed') is True
                     and self.controller.get('connected',True) and self.own
-                    and 0<=self.now()-self.own['stamp']<=.3
+                    and causal_odometry((self.own,),self.now(),max_age=.3) is not None
                     and self.return_client and self.return_client.service_is_ready())
+                self.return_requested=returning
                 if returning:
                     self.return_future=self.return_client.call_async(Trigger.Request())
                     self.events.append(dict(stamp=self.now(),action='return_to_takeoff',reason=reason,
@@ -719,15 +835,24 @@ def main(args=None):
                 self.autopilot_stop();self.transition('aborted',reason);return
             if getattr(self,'emergency_local_landing',False):return
             pending=self.return_future
-            if pending is not None and not pending.done():pending.cancel()
+            waiting=pending is not None and not pending.done()
+            if waiting:pending.cancel()
             self.return_future=None;self.emergency_local_landing=True
             self.autopilot_stop()
             # Feedback loss cannot establish a home route. Keep any earlier
             # landing deadline and cause; wait for actual PX4 completion.
             cause=self.reason if self.phase=='autopilot_landing' and self.reason else reason
             if self.phase!='autopilot_landing' or self.autopilot_land_start is None:self.autopilot_land_start=self.now()
-            self.events.append(dict(stamp=self.now(),action='emergency_local_landing',reason=reason,
-                                    home_return_requested=False))
+            event=dict(stamp=self.now(),action='emergency_local_landing',reason=reason,
+                       home_return_requested=any(e.get('action')=='return_to_takeoff' for e in self.events),
+                       return_response_pending=waiting)
+            if reason=='own_or_controller_lost_watchdog_descent':
+                event['feedback']=dict(
+                    checked_at=self.last_now,
+                    own=_watchdog_feedback(self.own_history,self.own,self.last_now),
+                    controller=_watchdog_feedback(self.controller_history,self.controller,self.last_now),
+                    controller_ready=(self.controller or {}).get('controller_ready'))
+            self.events.append(event)
             self.transition('autopilot_landing',cause)
         def retry_transient_start(self,now,message):
             """Retry only an explicit pre-ARM readiness refusal for this launch.
@@ -754,30 +879,54 @@ def main(args=None):
                     retry=self.arm_retry_count,reason=message))
             return True
         def autopilot_landing_complete(self,now):
-            state=next((packet for packet in reversed(self.controller_history) if 0<=now-packet['stamp']<=.3),None)
-            return bool(state and state.get('connected') is True
-                and type(state.get('fcu_state_stamp')) in (int,float) and 0<=now-state['fcu_state_stamp']<=2.
+            state=causal_odometry(self.controller_history,now,max_age=.3)
+            complete=bool(state and state.get('connected') is True
+                and _fresh_fcu_state(state,now)
                 and state.get('landed_state')==1 and state.get('landed') is True and state.get('armed') is False
                 and state.get('adapter_phase')=='standby' and self.return_future is None
                 and state.get('pending_control_command',True) is False)
+            # transition() saves immediately, before ready() refreshes the UI.
+            # Persist the same feedback that proved landing, not an older armed snapshot.
+            if complete:
+                self.controller=state
+                # Without a causal pose keep the FC evidence in the report only.
+                if self.own is not None:self.record_landing_sample(now)
+            return complete
         def check_gate(self,now):
             gate=self.plan.get('gate') if self.plan else None
             if not gate or self.checkpoint['outcome']!='pending' or not self.own:return
             current=self.own
             previous=self.gate_feedback
-            if previous and current['stamp']<=previous['stamp']:return
+            plane=previous.get('plane_sample') if previous else None
+            if previous and current['stamp']<=(plane or previous)['stamp']:return
             on_plane=abs(float((np.asarray(current['position'])-gate['center_world'])@np.asarray(gate['normal_world'])))<1e-10
-            if not on_plane or previous is None:
-                self.gate_feedback=dict(stamp=current['stamp'],position=list(current['position']))
+            sample=dict(stamp=current['stamp'],position=list(current['position']),velocity=list(current['velocity']))
+            if not on_plane or previous is None:self.gate_feedback=sample
             if previous is None:return
-            if not 0<current['stamp']-previous['stamp']<=.3:
+            if (not math.isfinite(current['stamp']) or not math.isfinite(previous['stamp'])
+                    or not 0<round(current['stamp']*1e9)-round(previous['stamp']*1e9)<=300_000_000):
                 self.begin_landing('checkpoint_feedback_gap');return
-            crossing=checkpoint_crossing(gate,previous['position'],current['position'])
+            observed=None
+            if plane:
+                fraction=(plane['stamp']-previous['stamp'])/(current['stamp']-previous['stamp'])
+                observed=(fraction,plane['position'])
+            crossing=checkpoint_crossing(gate,previous['position'],current['position'],plane_sample=observed)
             if not crossing['valid']:
                 self.begin_landing('checkpoint_'+crossing['reason']);return
+            if on_plane:
+                if plane is None:
+                    previous['plane_sample']=sample
+                else:
+                    self.checkpoint=dict(outcome='unobserved',stamp=current['stamp'])
+                    self.begin_landing('checkpoint_crossing_unobserved_return_to_takeoff')
+                return
             if crossing['crossed']:
-                stamp=previous['stamp']+crossing['fraction']*(current['stamp']-previous['stamp'])
+                fraction=crossing['fraction']
+                stamp=plane['stamp'] if plane else previous['stamp']+fraction*(current['stamp']-previous['stamp'])
+                velocity=(plane['velocity'] if plane else
+                          (1.-fraction)*np.asarray(previous['velocity'])+fraction*np.asarray(current['velocity']))
                 self.checkpoint=dict(crossing,outcome='passed' if crossing['passed'] else 'missed',stamp=stamp,
+                    elapsed_since_takeoff_s=stamp-self.start,speed_m_s=float(np.linalg.norm(velocity)),
                     source='mavros_px4_ekf_segment_plane_intersection')
                 self.events.append(dict(stamp=now,checkpoint=self.checkpoint))
                 if crossing['missed']:self.begin_landing('checkpoint_missed_return_to_takeoff')
@@ -787,10 +936,8 @@ def main(args=None):
         def backend_metadata(self):
             state=self.controller or {}
             return dict(flight_backend='mavros_px4' if self.backend=='mavros' else 'native',
-                own_pose_source=state.get('own_pose_source','mavros_px4_ekf' if self.backend=='mavros' else 'ideal_gazebo_self_odometry'),
                 feedback_controller=state.get('feedback_controller','MAVROS_PX4_Gazebo_motor_dynamics' if self.backend=='mavros' else 'Gazebo_force_torque_NED_position_attitude_loop'),
-                armed=state.get('armed',False),autopilot_mode=state.get('mode',''),
-                autopilot_connected=state.get('connected',False),landed_state=state.get('landed_state'),
+                **_fc_telemetry(state,self.backend),
                 controller_error=state.get('error',state.get('reason','')),
                 return_stage=state.get('return_stage'),launch_home_world=state.get('launch_home_world'),
                 return_home_error_m=state.get('return_home_error_m'),return_home_reached=state.get('return_home_reached',False),
@@ -798,15 +945,22 @@ def main(args=None):
         def aircraft_metadata(self):
             state=self.controller or {}
             return dict(aircraft_type=self.aircraft_type,
+                native_vtol=self.physics_profile.get('native_vtol') is True,
+                simulation_mass_kg=self.physics_profile.get('mass_kg'),
                 physics_data_status=self.physics_profile.get('data_status','Iris_proxy'),
-                vtol_stage=self.vtol_stage,vtol_state=state.get('vtol_state'),fixed_wing_observed=self.fw_observed,
-                attitude_quaternion_world=state.get('attitude_quaternion_world'),nose_axis_world=state.get('nose_axis_world'),
-                airspeed_m_s=state.get('airspeed_m_s'))
-        def publish_status(self,now,sample=None):
+                vtol_stage=self.vtol_stage,fixed_wing_observed=self.fw_observed,
+                **_aircraft_observations(state))
+        def publish_status(self,now,row=None):
+            if not self.status_pub.get_subscription_count():
+                # 화면이 없어도 뒤따르는 save()는 최신 제어기 상태를 사용한다.
+                self.ready(now)
+                return
             estimate=self.estimate(now);target=self.locked or estimate
             lock_reason=self.lock_block_reason(now)
+            launch_reason=self.launch_block_reason(now)
             matching=estimate if estimate and self.locked and estimate.get('target_id',1)==self.locked.get('target_id',1) and self.coordinate_matches(now) else None
             packet=dict(stamp=now,phase=self.phase,reason=self.reason,coordinate_valid=bool(estimate),
+                emergency_local_landing=getattr(self,'emergency_local_landing',False),
                 **coordinate_quality_metadata(getattr(self,'coarse_range_experiment',False)),
                 coordinate_consistency=coordinate_consistency(self.locked,estimate,
                     getattr(self,'coarse_range_experiment',False)),
@@ -814,8 +968,9 @@ def main(args=None):
                 patrol_auto_state=getattr(self,'patrol_auto_state','disabled'),
                 coordinate_mode=self.coordinate_mode,
                 locked=bool(self.locked),plan_ready=bool(self.plan),controller_ready=self.ready(now),
+                can_reset=not self.active() and self.grounded(now),
                 can_lock=not self.locked and not lock_reason,lock_block_reason=lock_reason,
-                can_launch=self.can_launch(now),launch_block_reason=self.launch_block_reason(now),
+                can_launch=not launch_reason,launch_block_reason=launch_reason,
                 camera_centered=bool(estimate and estimate.get('evidence',{}).get('gimbal_centered') is True),
                 camera_alignment_error_deg=estimate.get('evidence',{}).get('camera_alignment_error_deg') if estimate else None,
                 gimbal_tracking=bool(estimate and estimate.get('evidence',{}).get('gimbal_tracking') is True),
@@ -823,54 +978,88 @@ def main(args=None):
                 lock_bbox=matching.get('bbox') if matching else None,
                 lock_bbox_stamp=matching['stamp'] if matching else None,
                 detection_image_size=matching.get('evidence',{}).get('image_size') if matching else None,
+                target_stamp=target.get('stamp') if target else None,
                 target_world=target['position'] if target else None,
                 target_ned=to_ned(target['position'],self.controller).tolist() if target and self.controller else None,
                 goal_world=self.plan['goal'] if self.plan else None,
                 standoff_m=self.plan['standoff_m'] if self.plan else self.options['standoff'],
                 target_is_virtual_waypoint=self.options.get('target_is_virtual_waypoint',False),
-                takeoff_height=3.,target_source=self.target_source,simulation_only=True,
+                takeoff_height=self.options['takeoff_height'],target_source=self.target_source,simulation_only=True,
                 checkpoint=self.checkpoint if self.plan and self.plan.get('gate') else None,
                 **self.backend_metadata(),**self.aircraft_metadata())
             if self.own:
-                p=np.array(self.own['position']);packet.update(position_world=p.tolist(),velocity_world=self.own['velocity'],
+                p=self.own['position']
+                packet.update(position_world=list(map(float,p)),velocity_world=self.own['velocity'],
                     own_stamp=self.own['stamp'],odometry_age_s=now-self.own['stamp'],
                     takeoff_height_m=float(p[2]-self.plan['home'][2]) if self.plan else None)
-                if sample and self.phase not in ('arming','autopilot_landing'):
-                    if self.phase=='vision_tracking':
-                        vt=getattr(self,'vision_last_target',None)
-                        packet['tracking_error_m']=float(np.linalg.norm(p-vt)) if vt is not None else None
-                    elif self.phase in ('takeoff','spline_tracking','arrived'):
-                        reference=sample_plan(self.plan,self.plan_time(self.own['stamp']))
-                        packet['tracking_error_m']=float(np.linalg.norm(p-reference['position']))
-                    else:
-                        reference=sample_braking_landing(self.landing,max(0.,self.own['stamp']-self.landing_start))
-                        packet['tracking_error_m']=float(np.linalg.norm(p-reference['position']))
-                if self.plan:packet['arrival_error_m']=float(np.linalg.norm(p-self.plan['goal']))
-                if target:packet['target_surface_distance_m']=float(np.linalg.norm(p-target['position']))
+                # Use the recorded feedback reference and projection from this tick.
+                # A look-ahead point can be metres away even on the planned path.
+                if row is not None:
+                    for field in ('tracking_error_m','path_cross_track_error_m'):
+                        value=row.get(field)
+                        if type(value) in (int,float) and 0<=value<math.inf:packet[field]=value
+                if self.plan:packet['arrival_error_m']=math.dist(p,self.plan['goal'])
+                if target:packet['target_surface_distance_m']=math.dist(p,target['position'])
             self.status_pub.publish(String(data=json.dumps(packet)))
+        def record_landing_sample(self,now):
+            # The first abort observation precedes the return service reply.
+            # A missing return setpoint must not hide the measured velocity.
+            row=dict(stamp=now,own_stamp=self.own['stamp'],phase=self.phase,
+                position=self.own['position'],velocity=self.own['velocity'],
+                **_aircraft_observations(self.controller),
+                **self.backend_metadata())
+            # Odometry와 상태 메시지가 서로 다른 때의 위치일 수 있다.
+            if (row.get('launch_home_world') is not None
+                    and abs(row['controller_stamp']-row['own_stamp']) > 1e-6):
+                row['controller_position_world']=self.controller.get('position')
+            if self.controller.get('return_stage'):
+                for field in ('position','velocity','acceleration'):
+                    desired=self.controller.get('return_desired_'+field+'_world')
+                    if desired is not None:row['desired_'+field]=desired
+                row['return_setpoint_stamp']=self.controller.get('return_setpoint_stamp')
+                row['return_setpoint_type_mask']=self.controller.get('return_setpoint_type_mask')
+            self.record_sample(row)
         def record_sample(self,row):
             self.samples.append(row)
             # RViz needs only a bounded recent path, not repeated hover points.
             # The complete, undecimated telemetry is still flushed to disk.
             if not self.flown or (self.saved_samples+len(self.samples))%4==0:
                 position=row['position']
-                if not self.flown or np.linalg.norm(np.array(position)-self.flown[-1])>=.05:
+                if not self.flown or math.dist(position,self.flown[-1])>=.05:
                     self.flown.append(position)
                     self.publish_path(self.flown_pub,self.flown)
         def save(self):
+            # Freeze the report and its event list together until archival.
+            if getattr(self,'report_finalized',False):return
             record_plan=self.plan or getattr(self,'record_plan',None)
-            (self.output/'events.json').write_text(json.dumps(self.events,indent=2))
+            # Serialize the entire pending batch before appending. A bad row
+            # must not leave its predecessors on disk and in the retry queue.
+            batch=''.join(json.dumps(row)+'\n' for row in self.samples)
             with (self.output/'telemetry.jsonl').open('a') as stream:
-                for row in self.samples:stream.write(json.dumps(row)+'\n')
+                stream.write(batch)
             self.saved_samples+=len(self.samples)
             self.samples.clear()
-            (self.output/'report.json').write_text(json.dumps(dict(phase=self.phase,reason=self.reason,arrived=any(e.get('phase')=='arrived' for e in self.events),
+            _write_snapshot(self.output/'events.json', self.events)
+            reserve=(record_plan or {}).get('dynamics_validation',{}).get('post_gate_reserve')
+            observation=getattr(self,'speed_observation',None)
+            speed_check=None
+            if reserve:
+                assumed=reserve['speed_m_s']
+                speed_check=(observation or SpeedObservation(0.)).summary(assumed)
+            _write_snapshot(self.output/'report.json',dict(phase=self.phase,reason=self.reason,arrived=any(e.get('phase')=='arrived' for e in self.events),
+                emergency_local_landing=getattr(self,'emergency_local_landing',False),
+                braking_speed_check=speed_check,
                 **coordinate_quality_metadata(getattr(self,'coarse_range_experiment',False)),
                 checkpoint=self.checkpoint if record_plan and record_plan.get('gate') else None,
                 success_behavior='hold_behind_target' if record_plan and record_plan.get('gate') else 'hold_at_goal',
                 failure_behavior='return_to_takeoff_then_land' if record_plan and record_plan.get('gate') else 'land',
                 simulation_only=True,target_source=self.target_source,**self.backend_metadata(),**self.aircraft_metadata(),
-                native_setpoint_frame='jol/flight_ned',samples=self.saved_samples),indent=2))
+                native_setpoint_frame='jol/flight_ned',samples=self.saved_samples))
+            if self.phase=='aborted' and self.flight_launched:
+                self.report_finalized=True
+                if speed_check and speed_check['exceeded']:
+                    self.get_logger().warning(
+                        f'관측 최고 수평속도 {observation.peak:.2f} m/s · 감속 거리 계산의 가정 속도 {assumed:.2f} m/s 초과')
         def tick(self):
             now=self.now()
             if now<=0:return
@@ -878,9 +1067,11 @@ def main(args=None):
                 self.estimates.clear();self.own_history.clear();self.controller_history.clear();self.controller=None;self.locked=None;self.invalidate_plan()
                 self.transition('aborted','simulation_clock_reset')
             self.last_now=now;self.own=causal_odometry(self.own_history,now)
+            if getattr(self,'speed_observation',None) and not getattr(self,'report_finalized',False):
+                self.speed_observation.observe(self.own_history,now)
             self.advance_preview_reference(now)
             self.retry_ground_reference_preview(now)
-            sample=None
+            sample=None;path_tracking_error=None;row=None
             self.coordinate_mode='live' if self.estimate(now) else 'unavailable'
             if (self.locked and self.phase in ('locked','preview_ready')
                     and not getattr(self,'lock_revision_changed',False) and self.calibration_changed(now)):
@@ -918,6 +1109,24 @@ def main(args=None):
                 self.phase='coordinate_ready' if self.estimate(now) else 'detecting'
                 self.reason='' if self.phase=='coordinate_ready' else 'waiting_for_sensor_coordinate'
             if self.active():
+                # 해제 보고와 같은 주기에 도착한 귀환 응답을 먼저 반영한다.
+                return_rejected=False
+                if self.backend=='mavros' and self.phase=='autopilot_landing':
+                    pending=self.return_future
+                    if pending is not None and pending.done():
+                        self.return_future=None
+                        # 관제가 응답을 확인한 주기다. 실제 귀환 이동은 위치 기록으로 대조한다.
+                        error=pending.exception()
+                        return_rejected=bool(error) or not pending.result().success
+                        reply='error' if error else ('rejected' if return_rejected else 'accepted')
+                        self.events.append(dict(stamp=now,action='return_response',result=reply))
+                        if return_rejected:
+                            self.return_requested=False
+                            self.reason+='; return_rejected_emergency_local_landing'
+                            self.begin_emergency_landing('return_rejected_emergency_local_landing')
+                # Readiness may briefly drop at disarm. Do not replace a
+                # requested return's original deadline with a local landing's.
+                landing_timeout=150. if getattr(self,'return_requested',False) else 90.
                 # Post-disarm FC health can stop satisfying flight readiness.
                 # Finish a confirmed landing before issuing another stop, while
                 # keeping the watchdog for airborne or unconfirmed states.
@@ -927,7 +1136,7 @@ def main(args=None):
                     self.begin_emergency_landing('own_or_controller_lost_watchdog_descent')
                     if self.backend=='mavros':
                         if self.autopilot_landing_complete(now):self.transition('aborted',self.reason)
-                        elif now-self.autopilot_land_start>90.:self.transition('aborted','PX4_landing_timeout_unverified')
+                        elif now-self.autopilot_land_start>landing_timeout:self.transition('aborted','PX4_landing_timeout_unverified')
                 elif self.phase!='autopilot_landing' and (self.controller['origin_world']!=self.lock_frame['origin_world'] or abs(self.controller['north_yaw_world_rad']-self.lock_frame['north_yaw_world_rad'])>1e-6):
                     self.begin_emergency_landing('NED_reference_changed_watchdog_descent')
                 elif (self.backend=='mavros' and self.phase in ('takeoff','spline_tracking','vision_tracking','arrived')
@@ -950,41 +1159,39 @@ def main(args=None):
                             sample=sample_plan(self.plan,0.)
                         elif now-self.arm_requested>15.:self.begin_landing('PX4_arming_timeout')
                     elif self.phase=='autopilot_landing':
-                        if self.controller.get('return_stage'):
-                            row=dict(stamp=now,own_stamp=self.own['stamp'],phase=self.phase,position=p.tolist(),velocity=v.tolist(),
-                                **self.backend_metadata())
-                            for field in ('position','velocity','acceleration'):
-                                desired=self.controller.get('return_desired_'+field+'_world')
-                                if desired is not None:row['desired_'+field]=desired
-                            row['return_setpoint_stamp']=self.controller.get('return_setpoint_stamp')
-                            self.record_sample(row)
-                            if self.controller.get('return_plan') and not (self.output/'return_plan.json').exists():
-                                (self.output/'return_plan.json').write_text(json.dumps(self.controller['return_plan'],indent=2))
-                        if self.return_future and self.return_future.done():
-                            if self.return_future.exception() or not self.return_future.result().success:
-                                self.autopilot_stop();self.reason+='; return_rejected_emergency_local_landing'
-                            self.return_future=None
-                        if self.autopilot_landing_complete(now):
-                            self.transition('aborted',self.reason)
-                        elif now-self.autopilot_land_start>(150. if self.controller.get('return_stage') else 90.):
-                            self.autopilot_stop();self.transition('aborted','PX4_landing_timeout')
+                        if (self.controller.get('return_stage') and self.controller.get('return_plan')
+                                and not self.return_plan_saved):
+                            path=self.output/'return_plan.json'
+                            if not path.exists():_write_snapshot(path,self.controller['return_plan'])
+                            self.return_plan_saved=True
+                        if now-self.autopilot_land_start>landing_timeout:
+                            if not return_rejected:self.autopilot_stop()
+                            self.transition('aborted','PX4_landing_timeout')
                     elif self.phase in ('takeoff','spline_tracking'):
                         if self.plan.get('gate'):self.check_gate(now)
                         if self.phase=='autopilot_landing':
+                            self.record_landing_sample(now)
                             self.publish_status(now);self.save();return
                         elapsed=self.plan_time(now);first=self.plan['segments'][0]
                         if self.plan.get('continuous_takeoff'):
                             if self.phase=='takeoff':elapsed=min(now-self.start,first['duration_s'])
                             elif self.reference_flight.get('progress_control'):
-                                step=max(.01,now-self.reference_history[-1][0]) if self.reference_history else .05
+                                dt=now-self.reference_history[-1][0] if self.reference_history else .05
+                                step=max(.01,dt)
                                 # Introduce the guidance lead over one second;
                                 # applying it at once jumps the position command
                                 # despite the underlying curve's C2 join.
                                 join_age=max(0.,now-self.transfer_start) if self.transfer_start is not None else 1.
                                 ramp=min(1.,join_age)
                                 lead_fraction=ramp**3*(10.-15.*ramp+6.*ramp**2)
+                                # 회전익 복귀 후 감속 구간에서는 경로 시각이 모의 시각보다
+                                # 빨리 흐르면 계획 속도와 가속도가 맞지 않는다.
+                                exit_mc=(self.checkpoint['outcome']=='passed' and self.controller.get('vtol_state')==3
+                                         and self.fw_observed and self.vtol_stage in ('transition_to_mc','multicopter'))
+                                advance=step if join_age<=1. else 5*step
                                 progress=path_progress(self.plan,p,previous_time=self.progress_time,
-                                    max_advance=step if join_age<=1. else 5*step)
+                                    max_advance=max(0.,dt) if exit_mc else advance)
+                                path_tracking_error=progress['cross_track_distance_m']
                                 self.progress_time=progress['trajectory_time_s']
                                 elapsed=min(self.plan['duration_s'],self.progress_time+
                                     self.reference_flight.get('path_lookahead_s',.2)*lead_fraction)
@@ -997,16 +1204,16 @@ def main(args=None):
                                 lift=np.array(first['control_points'][-1])
                                 if p[2]>=lift[2]:
                                     self.transfer_start=now;self.progress_time=first['duration_s']
-                                    self.transition('spline_tracking','3m_continuous_vertical_handoff')
+                                    self.transition('spline_tracking','continuous_vertical_handoff')
                                     self.events[-1].update(plan_time_s=first['duration_s'],
                                         measured_join_velocity_world=v.tolist(),stopped_at_join=False)
                                     if self.reference_flight:self.vtol_stage='accelerating_for_fw'
                                     self.save()
                                 elif now-self.start>first['duration_s']+10.:
-                                    self.begin_landing('continuous_3m_takeoff_timeout')
+                                    self.begin_landing('continuous_takeoff_timeout')
                             elif self.backend=='mavros':
                                 # PX4's motor/takeoff ramp can lag a time-only
-                                # plan. Hold the 3m endpoint until measured
+                                # plan. Hold the takeoff endpoint until measured
                                 # position AND speed settle, then start the
                                 # zero-v/a cubic transfer clock.
                                 lift=np.array(first['control_points'][-1])
@@ -1014,31 +1221,46 @@ def main(args=None):
                                 if np.linalg.norm(p-lift)<.05 and np.linalg.norm(v)<.12:
                                     if self.takeoff_settle_dwell is None:self.takeoff_settle_dwell=now
                                     if now-self.takeoff_settle_dwell>=.4:
-                                        self.transfer_start=now;self.transition('spline_tracking','3m_feedback_settled')
+                                        self.transfer_start=now;self.transition('spline_tracking','takeoff_feedback_settled')
                                         self.events[-1].update(plan_time_s=first['duration_s'],
                                             takeoff_settle_extra_s=now-self.start-first['duration_s'])
                                         if self.reference_flight:self.vtol_stage='accelerating_for_fw'
                                         self.save()
                                 else:self.takeoff_settle_dwell=None
-                                if now-self.start>first['duration_s']+20.:self.begin_landing('3m_takeoff_settle_timeout')
+                                if now-self.start>first['duration_s']+20.:self.begin_landing('takeoff_settle_timeout')
                             else:self.transition('spline_tracking')
                         if self.reference_flight and self.phase=='spline_tracking':self.update_vtol(p,v,now,sample['velocity'])
                         if elapsed>=self.plan['duration_s'] and self.phase in ('takeoff','spline_tracking'):
+                            speed=math.hypot(*v)
+                            distance=math.dist(p,self.plan['goal'])
                             if self.reference_flight and not self.fw_observed:
                                 self.begin_landing('FW_transition_not_observed_'+self.vtol_stage)
                             elif (not self.plan.get('gate') or self.checkpoint['outcome']=='passed') and (
-                                    np.linalg.norm(p-self.plan['goal'])<.25 and np.linalg.norm(v)<.2
+                                    speed<.2 and distance+speed*self.plan.get('exit_motion_reserve_s',0.)<.25
                                     and (not self.reference_flight or self.controller.get('vtol_state')==3
                                         and self.vtol_stage=='multicopter'
-                                        and not self.controller.get('pending_control_command',True))):
-                                if self.dwell is None:self.dwell=now
-                                if now-self.dwell>1.:self.transition('arrived')
+                                        and self.controller.get('pending_control_command') is False)):
+                                # 타이머만 흐르거나 위치 측정이 끊긴 구간을 정지 시간에 넣지 않는다.
+                                stamp_ns=round(self.own['stamp']*1e9)
+                                now_ns=round(now*1e9)
+                                if (self.dwell is None or not 0<=stamp_ns-self.exit_last_stamp_ns<=300_000_000
+                                        or not 0<=now_ns-self.exit_last_tick_ns<=300_000_000):
+                                    self.dwell=now
+                                    self.exit_first_stamp_ns=stamp_ns
+                                self.exit_last_stamp_ns=stamp_ns
+                                self.exit_last_tick_ns=now_ns
+                                if now_ns-round(self.dwell*1e9)>1_000_000_000 and stamp_ns-self.exit_first_stamp_ns>=1_000_000_000:
+                                    self.transition('arrived')
                             else:self.dwell=None
                             if elapsed>self.plan['duration_s']+15 or now-self.start>self.plan['duration_s']+60:
                                 self.begin_landing('arrival_timeout')
                         # Fresh ground-camera estimates validate the locked
                         # waypoint; they do not replace its approved spline.
-                        if self.phase in ('takeoff','spline_tracking') and np.linalg.norm(p-sample['position'])>(5. if self.options.get('max_speed',1.5)>5. else 2.):self.begin_landing('tracking_error_exceeded')
+                        # Progress guidance deliberately aims ahead. Its lead is
+                        # not a departure from the bounded, monotone path window.
+                        tracking_error=(path_tracking_error if path_tracking_error is not None
+                                        else float(np.linalg.norm(p-sample['position'])))
+                        if self.phase in ('takeoff','spline_tracking') and tracking_error>(5. if self.options.get('max_speed',1.5)>5. else 2.):self.begin_landing('tracking_error_exceeded')
                         if self.plan.get('continuous_takeoff') and self.phase in ('takeoff','spline_tracking') and now-self.start>self.plan['duration_s']+60:
                             self.begin_landing('continuous_path_progress_timeout')
                         if self.phase in ('abort_braking','abort_landing'):sample=sample_braking_landing(self.landing,0.)
@@ -1075,38 +1297,53 @@ def main(args=None):
                             if now-self.dwell>=1:self.transition('aborted',self.reason)
                         elif elapsed>self.landing['duration_s']+15:self.transition('aborted','landing_timeout')
                     if not self.active() or self.phase=='autopilot_landing':sample=None
+                    if self.phase=='autopilot_landing':self.record_landing_sample(now)
                     if sample:
                         self.command(sample)
+                        reference_time=trajectory_time=None
                         if self.phase=='vision_tracking':
                             vt=getattr(self,'vision_last_target',p)
                             ref_pos=vt.tolist() if hasattr(vt,'tolist') else list(vt)
                             trk_err=float(np.linalg.norm(p-vt))
                         elif self.phase in ('takeoff','spline_tracking','arrived'):
-                            reference=sample_plan(self.plan,self.plan_time(self.own['stamp']))
+                            # Reference clock at command stamp vs. trajectory clock at acquisition.
+                            reference_time=sample.get('time_s')
+                            if reference_time is None:reference_time=self.plan_time(now)
+                            own_stamp=self.own['stamp']
+                            if self.phase=='takeoff' and self.reference_history and own_stamp<self.reference_history[0][0]:
+                                # The time-zero launch command precedes the first history entry.
+                                trajectory_time=max(0.,own_stamp-self.start)
+                            else:trajectory_time=self.plan_time(own_stamp)
+                            reference=sample_plan(self.plan,trajectory_time)
                             ref_pos=reference['position'];trk_err=float(np.linalg.norm(p-reference['position']))
                         else:
                             reference=sample_braking_landing(self.landing,max(0.,self.own['stamp']-self.landing_start))
                             ref_pos=reference['position'];trk_err=float(np.linalg.norm(p-reference['position']))
                         row=dict(stamp=now,own_stamp=self.own['stamp'],phase=self.phase,position=p.tolist(),velocity=v.tolist(),
-                            trajectory_time_s=self.plan_time(now) if self.phase in ('takeoff','spline_tracking','arrived') else None,
-                            reference_time_s=self.plan_time(now) if self.phase in ('takeoff','spline_tracking','arrived') else None,
+                            trajectory_time_s=trajectory_time,reference_time_s=reference_time,
                             desired_position=sample['position'],desired_velocity=sample['velocity'],desired_acceleration=sample['acceleration'],
                             desired_position_at_feedback_stamp=ref_pos,
                             command_ned=to_ned(sample['position'],self.controller).tolist(),
                             tracking_error_m=trk_err,
+                            path_cross_track_error_m=path_tracking_error,
                             coordinate_fresh=bool(self.estimate(now)),takeoff_height_m=float(p[2]-self.plan['home'][2]),
                             coordinate_mode=self.coordinate_mode,
                             **self.aircraft_metadata())
+                        if self.backend=='mavros':row.update(_fc_telemetry(self.controller,self.backend))
                         self.record_sample(row)
             if getattr(self,'patrol_auto_launch',False):self.advance_patrol_auto_launch(now)
-            self.publish_status(now,sample)
+            self.publish_status(now,row)
             if now-self.last_save>2:
-                self.save();self.publish_plan();self.last_save=now
-    rclpy.init(args=args);node=Mission()
-    try:rclpy.spin(node)
-    except KeyboardInterrupt:pass
-    finally:
-        node.save();node.destroy_node()
-        if rclpy.ok():rclpy.shutdown()
+                if not getattr(self,'report_finalized',False):self.save()
+                self.publish_plan();self.last_save=now
+
+        def destroy_node(self):
+            # 종료 신호가 들어온 콜백까지 처리한 뒤 마지막 표본을 저장한다.
+            try:
+                self.save()
+            finally:
+                super().destroy_node()
+
+    spin_node(Mission, args)
 
 if __name__=='__main__':main()

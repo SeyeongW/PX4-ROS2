@@ -1,0 +1,224 @@
+newmtl surface_0
+Ka 0.287 0.28 0.262
+Kd 0.287 0.28 0.262
+illum 1
+
+newmtl surface_1
+Ka 0.732 0.645 0.518
+Kd 0.732 0.645 0.518
+illum 1
+
+newmtl surface_2
+Ka 0.94 0.94 0.88
+Kd 0.94 0.94 0.88
+illum 1
+
+newmtl surface_3
+Ka 0.49 0.47 0.43
+Kd 0.49 0.47 0.43
+illum 1
+
+newmtl surface_4
+Ka 0.57 0.535 0.475
+Kd 0.57 0.535 0.475
+illum 1
+
+newmtl surface_5
+Ka 0.58 0.61 0.63
+Kd 0.58 0.61 0.63
+illum 1
+
+newmtl surface_6
+Ka 0.24 0.14 0.07
+Kd 0.24 0.14 0.07
+illum 1
+
+newmtl surface_7
+Ka 0.118 0.26 0.103
+Kd 0.118 0.26 0.103
+illum 1
+
+newmtl surface_8
+Ka 0.075 0.219 0.119
+Kd 0.075 0.219 0.119
+illum 1
+
+newmtl surface_9
+Ka 0.121 0.305 0.143
+Kd 0.121 0.305 0.143
+illum 1
+
+newmtl surface_10
+Ka 0.169 0.298 0.122
+Kd 0.169 0.298 0.122
+illum 1
+
+newmtl surface_11
+Ka 0.96 0.96 0.82
+Kd 0.96 0.96 0.82
+illum 1
+
+newmtl surface_12
+Ka 0.234 0.309 0.197
+Kd 0.234 0.309 0.197
+illum 1
+
+newmtl surface_13
+Ka 0.176 0.272 0.207
+Kd 0.176 0.272 0.207
+illum 1
+
+newmtl surface_14
+Ka 0.056 0.351 0.52
+Kd 0.056 0.351 0.52
+illum 1
+
+newmtl surface_15
+Ka 0.685 0.67 0.631
+Kd 0.685 0.67 0.631
+illum 1
+
+newmtl surface_16
+Ka 0.306 0.353 0.41
+Kd 0.306 0.353 0.41
+illum 1
+
+newmtl surface_17
+Ka 0.637 0.533 0.303
+Kd 0.637 0.533 0.303
+illum 1
+
+newmtl surface_18
+Ka 0.089 0.305 0.446
+Kd 0.089 0.305 0.446
+illum 1
+
+newmtl surface_19
+Ka 0.691 0.681 0.562
+Kd 0.691 0.681 0.562
+illum 1
+
+newmtl surface_20
+Ka 0.14 0.246 0.212
+Kd 0.14 0.246 0.212
+illum 1
+
+newmtl surface_21
+Ka 0.048 0.317 0.241
+Kd 0.048 0.317 0.241
+illum 1
+
+newmtl surface_22
+Ka 0.81 0.804 0.74
+Kd 0.81 0.804 0.74
+illum 1
+
+newmtl surface_23
+Ka 0.43 0.397 0.35
+Kd 0.43 0.397 0.35
+illum 1
+
+newmtl surface_24
+Ka 0.061 0.203 0.306
+Kd 0.061 0.203 0.306
+illum 1
+
+newmtl surface_25
+Ka 0.116 0.158 0.168
+Kd 0.116 0.158 0.168
+illum 1
+
+newmtl surface_26
+Ka 0.371 0.367 0.342
+Kd 0.371 0.367 0.342
+illum 1
+
+newmtl surface_27
+Ka 0.56 0.543 0.5
+Kd 0.56 0.543 0.5
+illum 1
+
+newmtl surface_28
+Ka 0.191 0.257 0.294
+Kd 0.191 0.257 0.294
+illum 1
+
+newmtl surface_29
+Ka 0.726 0.704 0.644
+Kd 0.726 0.704 0.644
+illum 1
+
+newmtl surface_30
+Ka 0.693 0.679 0.64
+Kd 0.693 0.679 0.64
+illum 1
+
+newmtl surface_31
+Ka 0.135 0.245 0.292
+Kd 0.135 0.245 0.292
+illum 1
+
+newmtl surface_32
+Ka 0.029 0.153 0.264
+Kd 0.029 0.153 0.264
+illum 1
+
+newmtl surface_33
+Ka 0.505 0.468 0.409
+Kd 0.505 0.468 0.409
+illum 1
+
+newmtl surface_34
+Ka 0.639 0.562 0.457
+Kd 0.639 0.562 0.457
+illum 1
+
+newmtl surface_35
+Ka 0.494 0.283 0.187
+Kd 0.494 0.283 0.187
+illum 1
+
+newmtl surface_36
+Ka 0.353 0.378 0.38
+Kd 0.353 0.378 0.38
+illum 1
+
+newmtl surface_37
+Ka 0.6 0.597 0.542
+Kd 0.6 0.597 0.542
+illum 1
+
+newmtl surface_38
+Ka 0.175 0.272 0.142
+Kd 0.175 0.272 0.142
+illum 1
+
+newmtl surface_39
+Ka 0.198 0.248 0.171
+Kd 0.198 0.248 0.171
+illum 1
+
+newmtl surface_40
+Ka 0.207 0.304 0.166
+Kd 0.207 0.304 0.166
+illum 1
+
+newmtl surface_41
+Ka 0.154 0.245 0.114
+Kd 0.154 0.245 0.114
+illum 1
+
+newmtl surface_42
+Ka 0.194 0.277 0.171
+Kd 0.194 0.277 0.171
+illum 1
+
+newmtl surface_43
+Ka 0.198 0.318 0.197
+Kd 0.198 0.318 0.197
+illum 1
+
+newmtl surface_44
+Ka 0.226 0.303 0.121
+Kd 0.226 0.303 0.121
+illum 1

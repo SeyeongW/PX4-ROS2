@@ -42,6 +42,17 @@ def test_encoder_rejects_non_bgr8(frame):
         bgr_to_image(frame,Time(sec=1),'camera')
 
 
+@pytest.mark.parametrize('layout', ['readonly','padded','reversed'])
+def test_image_message_owns_exact_bgr_pixels_even_after_input_reuse(layout):
+    source = np.arange(90, dtype=np.uint8).reshape(5,6,3)
+    frame = source.view() if layout == 'readonly' else source[:,1:4] if layout == 'padded' else source[:,::-1]
+    frame.setflags(write=False)
+    expected = frame.copy()
+    message = bgr_to_image(frame, Time(sec=5), 'camera')
+    source.fill(0)
+    np.testing.assert_array_equal(image_to_bgr(message), expected)
+
+
 def test_stop_joins_capture_before_node_destruction():
     joined=[]
     fake=SimpleNamespace(_run=True,_stop_event=threading.Event(),
@@ -101,6 +112,7 @@ def test_calibration_does_not_silently_resize_images(calibration_file):
 @pytest.fixture
 def camera(monkeypatch, request):
     captures=[]
+    initialized=threading.Event()
     class Capture:
         def __init__(self,*args):
             self.args=args;self.released=False;self.reads=0
@@ -110,7 +122,9 @@ def camera(monkeypatch, request):
             self.reads+=1
             if self.reads<=3:
                 return True,np.full((2,3,3),self.reads,np.uint8)
-            time.sleep(.01)
+            # Keep this fake connection open until the test stops the node.
+            assert initialized.wait(1.)
+            node._stop_event.wait()
             return False,None
         def release(self):self.released=True
     monkeypatch.setattr(cv2,'VideoCapture',Capture)
@@ -119,6 +133,7 @@ def camera(monkeypatch, request):
         arguments.extend(['-p',f'{key}:={value}'])
     rclpy.init(args=arguments)
     node=SiyiCameraNode();images=[];infos=[]
+    initialized.set()
     node.pub=SimpleNamespace(publish=images.append)
     node.info_pub=SimpleNamespace(publish=infos.append)
     deadline=time.monotonic()+1.
@@ -138,6 +153,37 @@ def test_reader_uses_timeouts_and_only_latest_frame_then_joins(camera):
     node.stop()
     node._publish_latest()
     assert not node._thread.is_alive() and captures[0].released and len(images)==1
+
+
+@pytest.mark.parametrize('error', ['eof', 'decode'])
+def test_rtsp_disconnect_invalidates_queued_and_inflight_images(camera,monkeypatch,error):
+    node,images,_,_=camera
+    node.stop()
+    node._stop_event.clear()
+    node.reconnect_interval=.001
+    previews=[]
+    node.preview_pub=SimpleNamespace(publish=previews.append,get_subscription_count=lambda:1)
+    before=node._latest
+    assert before is not None
+    def no_input():
+        if error=='decode':
+            raise cv2.error('decoder error')
+        return False,None
+    def release():
+        node._stop_event.set()
+    monkeypatch.setattr(cv2,'VideoCapture',lambda *args:SimpleNamespace(
+        isOpened=lambda:True,read=no_input,release=release))
+    node._loop()
+    assert node._latest is None and node._preview_latest is None
+    node._stop_event.clear()
+    # The publisher already took a reference when the connection dropped.
+    node._latest=node._preview_latest=before
+    node._publish_latest()
+    assert not previews and not images
+    node._latest=node._preview_latest=(before[0],node.get_clock().now().nanoseconds,
+                                       time.monotonic(),node._zoom_generation)
+    node._publish_latest()
+    assert len(images)==len(previews)==1
 
 
 @pytest.mark.parametrize('camera',[{'expected_image_width':1920,'expected_image_height':1080}],indirect=True)

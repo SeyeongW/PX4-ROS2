@@ -4,6 +4,7 @@ No physical camera/gimbal/FC, YOLO inference, SSH host or RF modem is exercised.
 Calibration/boxes and the encoded fake FC are fixtures, not measured accuracy.
 """
 import copy
+import gc
 import json
 import os
 import threading
@@ -27,7 +28,7 @@ from balloon_locator.balloon_locator_node import BalloonLocatorNode
 from balloon_locator.field_trajectory import sample_fc
 from balloon_locator.hardware_ui import CONNECTION_CHECKS, StationDashboard
 from balloon_locator.ros_utils import bgr_to_image
-from balloon_locator.station_execution import TERMINAL_GRACE_SECONDS
+from balloon_locator.station_execution import ExecutionClient
 from jol_perception.observation_path import sample_plan
 from test_field_execution import inputs
 from test_field_profile import write_profile
@@ -40,6 +41,8 @@ from test_station_prepare_transport import (
 
 @pytest.fixture
 def field_observer(screen, monkeypatch, tmp_path):
+    # Collect earlier Qt/ROS test cycles before starting the wall-clock PTY peer.
+    gc.collect()
     state = SimpleNamespace(app=None, locator=None, timer=None, executor=None,
                             video=True, sequence=0, created=[], errors=[])
 
@@ -65,14 +68,17 @@ def field_observer(screen, monkeypatch, tmp_path):
     monkeypatch.setattr(usb_capture, 'UsbCapture', Capture)
     monkeypatch.setattr(usb_gimbal_control, 'GimbalControl', Control)
 
+    # The persistent test relay reads its configuration once, before the UI starts.
+    path, document = write_profile(tmp_path)
+    document['mission_context']['home_world'] = [3., 0., -1.]
+    document['mission_context']['plan_options']['standoff'] = 3.
+    document['locator'].update(min_samples=30, max_sigma_m=2.)
+    path.write_text(json.dumps(document))
+    args = usb_balloon_tracker.arguments(['--field-profile', str(path),
+        '--gimbal-serial', '/never/open', '--no-view', '--track-grace-sec', '0'])
+    state.profile = args.loaded_field_profile
+
     def start(node):
-        path, document = write_profile(tmp_path)
-        document['mission_context']['home_world'] = [3., 0., -1.]
-        document['mission_context']['plan_options']['standoff'] = 3.
-        document['locator'].update(min_samples=30, max_sigma_m=2.)
-        path.write_text(json.dumps(document))
-        args = usb_balloon_tracker.arguments(['--field-profile', str(path),
-            '--gimbal-serial', '/never/open', '--no-view', '--track-grace-sec', '0'])
         state.locator = BalloonLocatorNode(parameter_overrides=[Parameter(name, value=value)
             for name, value in args.loaded_field_profile.locator_parameters.items()])
         state.app = app = usb_balloon_tracker.UsbBalloonTracker(args,
@@ -135,8 +141,10 @@ def field_observer(screen, monkeypatch, tmp_path):
     try:
         yield state
     finally:
+        del state.start
         if state.timer is not None:
             state.timer.stop()
+            state.timer.timeout.disconnect()
         if state.executor is not None:
             state.executor.shutdown()
         if state.app is not None:
@@ -206,7 +214,7 @@ def test_observed_path_ui_manual_start_and_land(
             super().run()
 
     monkeypatch.setattr(ground_tests, 'SerialFC', DelayedFC)
-    rig_owner = ground_tests.ground_rig.__wrapped__(inputs, tmp_path)
+    rig_owner = ground_tests.ground_rig.__wrapped__(inputs, tmp_path, field_profile=field_observer.profile)
     rig = next(rig_owner)
     peer, window, pulse = rig['peer'], None, QtCore.QTimer()
     try:
@@ -229,19 +237,17 @@ def test_observed_path_ui_manual_start_and_land(
 
         field_observer.start(node)
         app, frozen = field_observer.app, field_observer.fixed_mission
-        # This is an explicit mock FC origin at the synthetic manual home,
-        # sharing the profile's north axis. It is not a surveyed field reference.
         config = json.loads(Path(rig['config_path']).read_text())
-        config['field_profile_revision'] = frozen['field_profile_revision']
-        config['reference'].update(origin_world=frozen['path']['home'],
-            north_yaw_world_rad=app.mission_context['ned_reference']['north_yaw_world_rad'])
-        Path(rig['config_path']).write_text(json.dumps(config))
+        assert config['field_profile_revision'] == frozen['field_profile_revision']
+        assert config['reference']['origin_world'] == frozen['path']['home']
+        assert config['reference']['north_yaw_world_rad'] == app.mission_context['ned_reference']['north_yaw_world_rad']
         window.refresh()
         assert window.field_path.planned == [row['position'] for row in frozen['path']['samples']]
         assert window.field_path.target == frozen['target_world']
         assert node.display_image() is not None
         window.prepare_button.click()
         pump_until(execution.ready, timeout=12.)
+        assert execution.config_hash == ground_tests.ground.config_digest(config)
         request = window._execution_binding['request']
         expected_hash = prepare.digest(request)
         assert request['target_world'] == frozen['target_world']
@@ -265,10 +271,6 @@ def test_observed_path_ui_manual_start_and_land(
         window.preflight.completed_at = now
         window.preflight.results = {key: dict(state='pass', checked_at=now,
             detail='private mock transport; synthetic field profile') for key in CONNECTION_CHECKS}
-        pump_until(lambda: window.static_buttons['static_launch'].isEnabled(), timeout=3.)
-        evidence = window._execution_observation()
-        assert evidence and evidence[0]['ground_truth_used'] is False
-        assert evidence[0]['measurement_stamp'] >= frozen['measurement_stamp']
         pid = int(rig['pidfile'].read_text())
         assert ground_tests.process_alive(pid) and os.getsid(pid) == pid
         phases, phase_rows, finished = set(), [], []
@@ -284,16 +286,6 @@ def test_observed_path_ui_manual_start_and_land(
             code=code, normal=status == QtCore.QProcess.NormalExit,
             can_exit=execution.exit_confirmed, armed=peer.armed, landed=peer.landed,
             completed_age=time.monotonic()-execution.completed_at)))
-        started_at = time.monotonic()
-        window.static_buttons['static_launch'].click()
-        pump_until(lambda: peer.armed and not peer.landed and len(peer.points) > 60
-                   and 'tracking' in phases, timeout=6.)
-        assert execution.start_sent and 'tracking' in phases
-        assert not window.static_buttons['static_launch'].isEnabled()
-        assert app.mission['path'] == frozen['path']
-        assert execution.expected_hash == expected_hash
-        assert window._execution_binding['request'] == request
-
         stop_reasons, stop_states, original_stop = [], [], execution.stop
 
         def observe_stop(*args, **kwargs):
@@ -304,8 +296,37 @@ def test_observed_path_ui_manual_start_and_land(
             return original_stop(*args, **kwargs)
 
         monkeypatch.setattr(execution, 'stop', observe_stop)
+        # Check the button and the current observation immediately before a single click.
+        button = window.static_buttons['static_launch']
+        pump_until(lambda: field_observer.errors or (button.isEnabled() and window._execution_ready()), timeout=3.)
+        assert not field_observer.errors, field_observer.errors
+        evidence = window._execution_observation()
+        assert evidence and evidence[0]['ground_truth_used'] is False
+        assert evidence[0]['measurement_stamp'] >= frozen['measurement_stamp']
+        started_at = time.monotonic()
+        button.click()
+        # Encoder startup and the second observation check run asynchronously.
+        assert window._launch_recording_pending or execution.start_sent, execution.detail
+        pump_until(lambda: not window._launch_recording_pending, timeout=4.)
+        assert execution.start_sent, (execution.detail, node.video_recorder.error,
+            node.current_usb_status().get('coordinate_reason'), tuple(stop_reasons))
+        # Save the last live status before window cleanup requests its own stop.
+        def tracking():
+            return peer.armed and not peer.landed and len(peer.points) > 60 and 'tracking' in phases
+
+        try:
+            pump_until(lambda: tracking() or finished or peer.land_requested.is_set(), timeout=6.)
+            assert tracking() and not execution.stop_requested and not peer.land_requested.is_set()
+        except AssertionError as exc:
+            raise AssertionError(dict(phases=[(r['phase'], r.get('reason')) for r in phase_rows],
+                armed=peer.armed, landed=peer.landed, points=len(peer.points),
+                land_request=peer.land_requested.is_set(), errors=list(peer.errors),
+                detail=execution.detail, stops=list(stop_reasons), finished=list(finished))) from exc
+        assert not window.static_buttons['static_launch'].isEnabled()
+        assert app.mission['path'] == frozen['path']
+        assert execution.expected_hash == expected_hash
+        assert window._execution_binding['request'] == request
         assert execution.status['phase'] == 'tracking'
-        assert not execution.stop_requested and not peer.land_requested.is_set()
         arrival_error = return_error = None
         if ending == 'video_loss':
             field_observer.video = False
@@ -325,7 +346,8 @@ def test_observed_path_ui_manual_start_and_land(
             pump_until(lambda: 'stopping' in phases, timeout=2.)
             assert not stop_reasons and not execution.stop_requested, (stop_reasons, stop_states)
             route_phases = [row['phase'] for row in phase_rows if row['phase'] != 'prepared']
-            assert route_phases == ['arming', 'tracking', 'braking', 'returning', 'stopping']
+            assert route_phases == ['arming', 'tracking', 'braking', 'returning', 'stopping'], [
+                (row['phase'], row.get('reason')) for row in phase_rows]
             braking = next(row for row in phase_rows if row['phase'] == 'braking')
             landing = next(row for row in phase_rows if row['phase'] == 'stopping')
             assert landing['reason'] == 'return_home_arrived'[:16]
@@ -352,21 +374,33 @@ def test_observed_path_ui_manual_start_and_land(
         pump_until(lambda: bool(finished), timeout=8.)
         assert finished == [dict(code=0, normal=True, can_exit=True, armed=False,
                                  landed=True, completed_age=pytest.approx(0., abs=.1))]
-        # Fresh ground proof is captured above, separately from the detached
-        # service's documented terminal grace. Neither is replaced by a kill.
-        pump_until(lambda: not ground_tests.process_alive(pid),
-                   timeout=TERMINAL_GRACE_SECONDS+.5)
+        assert not execution.running and execution.exit_confirmed
+        assert phase_rows[-1]['phase'] == ('completed' if ending == 'nominal' else 'cancelled')
+        # The observation process exits. The same relay must release the old
+        # session and answer a new config-bound hello on the private PTY.
+        assert ground_tests.process_alive(pid)
+        with prepare.preflight.open_radio(rig['local_radio'], config['radio']['baud']) as radio:
+            assert execution.nonce != ground_tests.NONCE
+            client = ExecutionClient(radio, ground_tests.NONCE, timeout=.4)
+            def released():
+                try:
+                    return client.open(execution.config_hash)['ok']
+                except prepare.RemoteRejection as error:
+                    if 'busy' not in str(error):
+                        raise
+                    return False
+            ground_tests.until(released, timeout=5.)
+        assert ground_tests.process_alive(pid) and not peer.armed and peer.landed
         assert execution.expected_hash == expected_hash
         assert prepare.digest(window._execution_binding['request']) == expected_hash
         assert window._execution_binding['request']['target_stamp_sec'] == frozen['measurement_stamp']
         assert app.mission['path'] == frozen['path']
-        assert not execution.running and not peer.errors and not field_observer.errors
+        assert not peer.errors and not field_observer.errors
         assert all(point.coordinate_frame == M.MAV_FRAME_LOCAL_NED
             and point.type_mask == 3072 and np.isfinite(
             [point.x, point.y, point.z, point.vx, point.vy, point.vz,
              point.afx, point.afy, point.afz]).all() for point in peer.points)
         if ending == 'nominal':
-            assert phase_rows[-1]['phase'] == 'completed'
             assert not stop_reasons and not execution.stop_requested, (stop_reasons, stop_states)
         assert len(peer.points) == point_count_at_land
         print('FIELD_UI_PIPELINE '+json.dumps(dict(ending=ending,
@@ -383,6 +417,8 @@ def test_observed_path_ui_manual_start_and_land(
             window.close()
             window.execution.shutdown_after_event_loop()
             window.close()
+            window.deleteLater()
+            QtCore.QCoreApplication.sendPostedEvents(window, QtCore.QEvent.DeferredDelete)
         # Stop the owned peer before draining its own slave, including failure
         # cleanup when the detached service no longer reads its FC channel.
         peer.stopped.set()

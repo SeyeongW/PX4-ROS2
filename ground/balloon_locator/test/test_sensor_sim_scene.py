@@ -86,8 +86,13 @@ def test_nominal_camera_info_and_true_optical_mount_are_preserved(profile):
     rig = ET.fromstring(xml).find("world/model[@name='fixed_turret']")
     optics = scene.GROUND_CAMERA_PROFILES[profile]
     sensor = rig.find("link[@name='gimbal_pitch']/sensor[@name='d435_rgb']")
-    assert list(map(float, sensor.findtext('pose').split())) == [.084, 0., 0., 0., 0., 0.]
-    assert list(map(float, rig.findtext("link[@name='gimbal_pitch']/pose").split()))[:3] == [.25, -.145, .760]
+    assert list(map(float, rig.findtext('pose').split())) == [0.]*6
+    for joint in ('gimbal_yaw', 'gimbal_pitch'):
+        pose = list(map(float, rig.findtext(f"link[@name='{joint}']/pose").split()))
+        assert pose == truth['gimbal_origin_world'] + [0.]*3
+    lens = list(map(float, sensor.findtext('pose').split()))
+    assert lens == truth['optical_mount_xyz_m'] + [0.]*3
+    assert lens == list(map(float, rig.findtext("plugin[@name='jol_gimbal']/camera_pose").split()))
     assert float(sensor.findtext('camera/horizontal_fov')) == pytest.approx(math.radians(optics['hfov_deg']))
     assert float(sensor.findtext('update_rate')) == optics['rate_hz']
     assert sensor.findtext('plugin/frame_name') == truth['optical_frame'] == 'jol/camera_optical'
@@ -96,7 +101,6 @@ def test_nominal_camera_info_and_true_optical_mount_are_preserved(profile):
     for axis, dimension in (('cx', 'width'), ('cy', 'height')):
         assert int(sensor.findtext('camera/image/' + dimension)) == optics[dimension]
         assert float(sensor.findtext('plugin/' + axis)) == (optics[dimension] - 1) / 2
-    assert rig.findtext("plugin[@name='jol_gimbal']/camera_pose") == '.084 0 0 0 0 0'
 
 
 def test_virtual_full_yaw_and_pitch_bounds_match_plugin_and_cover_near_high_targets():
@@ -122,11 +126,12 @@ def test_bad_camera_profile_does_not_read_any_source_or_build_a_world():
 def test_720p_default_retains_wide_angle_and_hardware_uncertainty_limits():
     from balloon_locator.sensor_sim import arguments
     args=arguments([])
-    assert args.profile=='a8_mini_720p' and args.mirror_view
+    assert args.profile=='a8_mini_720p' and not args.mirror_view
     optics=scene.GROUND_CAMERA_PROFILES[args.profile]
     assert (optics['width'],optics['height'],optics['hfov_deg'])==(1280,720,81.)
     assert optics['locator']==scene.GROUND_CAMERA_PROFILES['a8_mini_1080p']['locator']
     assert not arguments(['--no-mirror-view']).mirror_view
+    assert arguments(['--mirror-view']).mirror_view
 
 
 def test_allowed_far_high_target_is_not_clipped_when_camera_centers_it():
@@ -169,3 +174,54 @@ def test_optional_sway_keeps_spawn_center_and_moves_only_along_camera_lateral_ax
 def test_invalid_sway_fails_before_reading_world_sources(kwargs):
     with pytest.raises(ValueError, match='sway amplitude'):
         scene.make_sensor_world('/does/not/exist', **kwargs)
+
+
+@pytest.mark.parametrize('azimuth', [-28., 0., 28.])
+@pytest.mark.parametrize('stadium', [False, True])
+def test_camera_world_uses_fixed_lens_and_only_publishes_camera_data(monkeypatch, azimuth, stadium):
+    def angle(self, low, high):
+        assert (low, high) == (-28., 28.)
+        return azimuth
+
+    monkeypatch.setattr(random.SystemRandom, 'uniform', angle)
+    image_topic = '/test/camera_47/image_raw'
+    venue = Path(__file__).resolve().parents[1] / 'worlds/cju_stadium'
+    options = {'stadium_dir': venue} if stadium else {}
+    xml = scene.make_camera_world(SHARE, image_topic=image_topic, **options)
+    world = ET.fromstring(xml).find('world')
+    assert [p.get('filename') for p in world.iter('plugin')] == ['libgazebo_ros_camera.so']
+    assert not world.findall('.//joint') and not world.findall('.//include')
+    assert 'seed' not in xml and 'ground_truth' not in xml
+    assert len(world.findall('.//sensor')) == 1
+    rig = world.find("model[@name='fixed_camera']")
+    assert rig.findtext('static') == 'true'
+    lens = list(map(float, rig.findtext('pose').split()))
+    if stadium:
+        assert lens == pytest.approx([0., 43.85, 2.182, 0., 0., -math.pi/2])
+        assert {m.get('name') for m in world.findall('model')} == {
+            'fixed_camera', 'cju_stadium', 'static_target'}
+        assert len(world.findall('scene')) == len(world.findall('light')) == 1
+        meshes = world.findall(".//model[@name='cju_stadium']//mesh/uri")
+        assert sorted(m.text for m in meshes) == sorted(
+            (venue/name).as_uri() for name in ('grandstand_roof.obj', 'venue.obj', 'oval.obj'))
+        assert 'VIEWPOINT' not in xml
+    else:
+        assert lens == pytest.approx([.334, -.145, .76, 0., 0., 0.])
+    sensor = rig.find('link/sensor')
+    assert list(map(float, sensor.findtext('pose').split())) == [0.]*6
+    assert sensor.findtext('camera/image/width') == '1920'
+    assert sensor.findtext('camera/image/height') == '1080'
+    assert {e.text for e in sensor.findall('plugin/ros/remapping')} == {
+        f'camera/image_raw:={image_topic}', f'camera/camera_info:={image_topic}/camera_info'}
+    target = world.find("model[@name='static_target']")
+    assert target.findtext('static') == 'true'
+    assert target.findtext('link/visual/geometry/sphere/radius') == '0.15'
+    center = list(map(float, target.findtext('pose').split()))[:3]
+    assert center[2] == 10.
+    assert math.dist(lens[:3], center) == pytest.approx(30., abs=1e-10)
+    bearing = math.atan2(center[1]-lens[1], center[0]-lens[0])
+    assert math.degrees(bearing-lens[5]) == pytest.approx(azimuth)
+
+    world.remove(target)
+    empty = ET.fromstring(scene.make_camera_world(SHARE, image_topic=image_topic, empty=True, **options))
+    assert ET.tostring(world) == ET.tostring(empty.find('world'))

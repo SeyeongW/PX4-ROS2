@@ -18,19 +18,7 @@ set -u
 export PYTHONPATH="$BALLOON_ROOT/balloon_locator:$BALLOON_ROOT/support/jol_perception:$BALLOON_ROOT/..${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONDONTWRITEBYTECODE=1
 export ROS_DOMAIN_ID="${BALLOON_USB_DOMAIN_ID:-187}"
-# Humble's localhost-only mode appends a 512 KiB SHM transport, smaller than
-# one 720p BGR frame. Our explicit profile keeps UDP on loopback and provides
-# enough SHM for images. Respect custom middleware/transport configurations.
-if [[ "${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp}" == rmw_fastrtps_cpp \
-      && ! -v FASTRTPS_DEFAULT_PROFILES_FILE && ! -v FASTDDS_DEFAULT_PROFILES_FILE \
-      && ! -v FASTDDS_ENVIRONMENT_FILE && ! -f DEFAULT_FASTRTPS_PROFILES.xml ]]; then
-  video_profile="$BALLOON_ROOT/balloon_locator/config/fastdds_local_video.xml"
-  [[ -f "$video_profile" ]] || { launch_error "Local video transport profile is missing: $video_profile"; exit 2; }
-  export FASTRTPS_DEFAULT_PROFILES_FILE="$video_profile"
-  export ROS_LOCALHOST_ONLY=0
-else
-  export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}"
-fi
+. "$BALLOON_ROOT/tools/local_video_transport.bash"
 export LIBGL_ALWAYS_SOFTWARE=1
 export QT_X11_NO_MITSHM=1
 exec "${BALLOON_PYTHON:-python3}" -m balloon_locator.usb_balloon_tracker "$@"

@@ -31,6 +31,12 @@ export YOLO_AUTOINSTALL=False
 export YOLO_OFFLINE=True
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
 export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+if [[ ${1:-} == view ]]; then
+  shift
+  export PYTHONPATH="$BALLOON_ROOT/balloon_locator${PYTHONPATH:+:$PYTHONPATH}"
+  exec "$yolo_python" -B -m balloon_locator.zoom_review \
+    --model "$yolo_model" --device "${inference_defaults[1]}" "$@"
+fi
 exec "$BALLOON_ROOT/tools/run_usb_balloon.sh" \
   --detector-backend yolo_opencv --yolo-model-path "$yolo_model" \
   --yolo-class-id 0 "${inference_defaults[@]}" "$@"

@@ -11,11 +11,9 @@ import secrets
 from string import Template
 import xml.etree.ElementTree as ET
 
-from .gazebo_scene import GROUND_CAMERA_PROFILES
+from .gazebo_scene import GIMBAL_ORIGIN_WORLD, GROUND_CAMERA_PROFILES, OPTICAL_MOUNT_XYZ_M
 
 
-GIMBAL_ORIGIN_WORLD = (.25, -.145, .760)
-OPTICAL_MOUNT_XYZ_M = (.084, 0., 0.)
 BALLOON_DIAMETER_M = .30
 PITCH_LIMITS_RAD = (-math.pi / 2, math.pi / 2)
 
@@ -149,3 +147,63 @@ def make_sensor_world(share, *, seed=None, radius_m=50., height_min_m=5.,
         ground_truth_topic='/jol/ground_truth',
         scene_kind='sensor_only_no_aircraft_no_flight_controller')
     return ET.tostring(tree, encoding='unicode'), truth
+
+
+def make_camera_world(share, *, image_topic, empty=False, stadium_dir=None, diameter_m=BALLOON_DIAMETER_M):
+    """수평 고정 카메라의 영상 시험 장면만 만든다. 배치 정보는 반환하지 않는다."""
+    if not isinstance(image_topic, str) or not image_topic.startswith('/') or image_topic == '/':
+        raise ValueError('영상 토픽은 절대 경로여야 합니다.')
+    xml, _ = make_sensor_world(share, seed=0, camera_profile='a8_mini_1080p')
+    tree = ET.fromstring(xml)
+    world = tree.find('world')
+    world.remove(world.find("plugin[@name='jol_scenario']"))
+    rig = world.find("model[@name='fixed_turret']")
+    sensor = rig.find("link[@name='gimbal_pitch']/sensor[@name='d435_rgb']")
+    world.remove(rig)
+
+    if stadium_dir is None:
+        x, y, z = (a+b for a, b in zip(GIMBAL_ORIGIN_WORLD, OPTICAL_MOUNT_XYZ_M))
+        yaw = 0
+    else:
+        stadium_dir = Path(stadium_dir)
+        venue = ET.parse(stadium_dir/'stadium.world.in').find('world')
+        stadium = venue.find("model[@name='cju_stadium']")
+        link = stadium.find('link')
+        desk = link.find("visual[@name='seated_station']")
+        mark = link.find("visual[@name='ground_mark']")
+        x, y, deck = map(float, desk.findtext('pose').split()[:3])
+        mx, my = map(float, mark.findtext('pose').split()[:2])
+        yaw = math.atan2(my-y, mx-x)
+        z = deck + 1.03  # desk.obj의 상판 위 렌즈 중심까지 추정한 높이
+        # 배치도용 카메라 모형과 눈금은 영상에서 제외한다.
+        link.remove(desk)
+        link.remove(mark)
+        for uri in stadium.findall('.//mesh/uri'):
+            uri.text = (stadium_dir/uri.text.removeprefix('file://')).resolve(strict=True).as_uri()
+        for tag in ('scene', 'light', "model[@name='ground']"):
+            world.remove(world.find(tag))
+        world.extend([venue.find('scene'), venue.find('light'), stadium])
+
+    camera = ET.SubElement(world, 'model', name='fixed_camera')
+    ET.SubElement(camera, 'pose').text = f'{x} {y} {z} 0 0 {yaw}'
+    ET.SubElement(camera, 'static').text = 'true'
+    ET.SubElement(camera, 'link', name='lens').append(sensor)
+    sensor.find('pose').text = '0 0 0 0 0 0'
+    # gazebo_ros_camera는 상대 토픽 이름 앞에 camera_name을 붙인다.
+    for rule in sensor.findall('plugin/ros/remapping'):
+        name = rule.text.split(':=')[0]
+        topic = image_topic if name == 'image_raw' else image_topic + '/camera_info'
+        rule.text = f'camera/{name}:={topic}'
+
+    balloon = world.find("model[@name='static_target']")
+    if empty:
+        world.remove(balloon)
+    else:
+        for radius in balloon.findall('.//sphere/radius'):
+            radius.text = str(diameter_m / 2)
+        angle = yaw + math.radians(random.SystemRandom().uniform(-28., 28.))
+        height = 10.
+        horizontal = math.sqrt(30.**2 - (height-z)**2)
+        balloon.find('pose').text = (
+            f'{x + horizontal*math.cos(angle)} {y + horizontal*math.sin(angle)} {height} 0 0 0')
+    return ET.tostring(tree, encoding='unicode')

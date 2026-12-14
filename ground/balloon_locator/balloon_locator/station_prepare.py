@@ -93,7 +93,8 @@ def normalize(request):
         raise ValueError('invalid_curve_model')
     if vector(plan.get('home'), 'plan_home') != home:
         raise ValueError('home_mismatch')
-    if 'target_world' in plan and vector(plan['target_world'], 'plan_target') != target:
+    plan_target = vector(plan.get('target_world'), 'plan_target_world')
+    if plan_target != target:
         raise ValueError('target_mismatch')
     goal = vector(plan.get('goal'), 'goal')
     duration = number(plan.get('duration_s'), 'duration', 1e-6, 3600.)
@@ -132,6 +133,7 @@ def normalize(request):
                       home_world=home, target_world=target, local_geometry_ready=True,
                       command_ready=request['command_ready'],
                       plan=dict(model=MODEL, frame_id='world', home=home, goal=goal,
+                                target_world=plan_target,
                                 duration_s=duration, segments=segments))
     if len(compact(normalized).encode()) > MAX_PLAN:
         raise ValueError('prepared_plan_too_large')

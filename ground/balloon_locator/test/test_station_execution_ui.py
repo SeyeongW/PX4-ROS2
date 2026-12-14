@@ -604,14 +604,17 @@ def test_fresh_return_phase_does_not_cancel_on_camera_disconnect(active_executio
     assert window.execution.stop_requested
 
 
+@pytest.mark.parametrize('phase', ['completed', 'cancelled', 'failed'])
 @pytest.mark.parametrize('can_exit', [True, False])
-def test_terminal_message_before_process_exit_keeps_confirmed_completion(active_execution, can_exit):
+def test_terminal_message_before_process_exit_keeps_confirmed_completion(active_execution, can_exit, phase):
     node, window, _, _, _, mono, _ = active_execution
     check = window.execution
-    status(check, phase='completed', can_start=False, can_exit=can_exit)
+    status(check, phase=phase, can_start=False, can_exit=can_exit)
+    assert ('종료 미확인' in check.detail) is (not can_exit)
+    assert ('임무 종료 확인' in check.detail) is (can_exit and phase == 'completed')
     check._handle_packet(dict(event='finished', event_seq=check.event_seq+1, nonce=NONCE,
         config_sha256=check.config_hash, plan_sha256=check.expected_hash,
-        field_profile_revision=check.profile_revision, can_exit=can_exit, reason='completed'))
+        field_profile_revision=check.profile_revision, can_exit=can_exit, reason=phase))
     assert check.running and check.status is None  # JSON arrives before process exit.
     window._target_last_match = mono-3.
     window._validate_prepare_binding()

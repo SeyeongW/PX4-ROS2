@@ -21,6 +21,41 @@ from . import station_preflight as preflight
 RF_RATES = dict(HEARTBEAT=2., SYS_STATUS=1., BATTERY_STATUS=1., ATTITUDE=3.,
     ODOMETRY=5., LOCAL_POSITION_NED=5., ESTIMATOR_STATUS=2., GPS_RAW_INT=1.,
     GLOBAL_POSITION_INT=1., HOME_POSITION=1.)
+RF_REPLY_MAX_AGE_SEC = 4.
+
+
+def reported_airframe(kind):
+    """Display the heartbeat type only. Old and new MAVLink names share a value."""
+    if not isinstance(kind, str):
+        return '미확인'
+    if kind in ('MAV_TYPE_VTOL_QUADROTOR', 'MAV_TYPE_VTOL_TAILSITTER_QUADROTOR'):
+        return '4로터 테일시터'
+    if kind in ('MAV_TYPE_VTOL_DUOROTOR', 'MAV_TYPE_VTOL_TAILSITTER_DUOROTOR'):
+        return '2로터 테일시터'
+    if kind == 'MAV_TYPE_QUADROTOR':
+        return '일반 쿼드'
+    if kind in preflight.SUPPORTED_MULTICOPTERS:
+        return '기타 멀티콥터'
+    if kind == 'MAV_TYPE_VTOL_TILTROTOR':
+        return '틸트로터 VTOL'
+    if kind == 'MAV_TYPE_VTOL_TAILSITTER':
+        return '테일시터 · 로터 수 미확인'
+    if kind == 'MAV_TYPE_FIXED_WING':
+        return '고정익'
+    return '미확인'
+
+
+def rf_reply_current(packet, elapsed):
+    """Display evidence only. Age the original reply, not its JSON wrapper."""
+    count = packet.get('radio_rx_bytes')
+    if (packet.get('transport') != 'telemetry' or packet.get('remote_bridge_state') == 'fail'
+            or packet.get('radio_session_confirmed') is not True
+            or type(count) is not int or not 0 < count <= 10**12):
+        return False
+    # Older execution snapshots only confirmed a reply sometime in the session.
+    age = packet.get('radio_session_age_sec', None if 'fc_messages' in packet else 0.)
+    return (type(age) in (int, float) and 0 <= age <= RF_REPLY_MAX_AGE_SEC
+            and 0 <= elapsed and age+elapsed <= RF_REPLY_MAX_AGE_SEC)
 
 
 def emit(packet):
@@ -31,8 +66,49 @@ def number(value):
     return value if type(value) in (int, float) and math.isfinite(value) else None
 
 
+def battery_notice(packet, elapsed):
+    """주 배터리의 경고는 별도 보고 시각으로 판단한다. 0은 미보고다."""
+    status = packet.get('battery_status')
+    if status is None:
+        return None
+    if not isinstance(status, dict):
+        return 'unknown', '상태 미확인'
+    age, charge, faults = (status.get(k) for k in ('age_sec', 'charge_state', 'fault_bitmask'))
+    if (type(age) not in (int, float) or not 0 <= age <= 5. or not 0 <= elapsed or age+elapsed > 5.
+            or type(charge) is not int or type(faults) is not int or not 0 <= faults < 2**32):
+        return 'unknown', '상태 미확인'
+    # MAV_BATTERY_CHARGE_STATE와 MAV_BATTERY_FAULT는 독립적으로 보고된다.
+    if faults or charge == 5:
+        return 'fault', '고장'
+    if charge in (2, 3, 4, 6):
+        return 'fault', {2: '저전력', 3: '위험', 4: '비상', 6: '이상'}[charge]
+    if charge not in (0, 1):
+        return 'unknown', '충전 중' if charge == 7 else '상태 미확인'
+    return None
+
+
 def vector(values):
     return list(values) if all(number(value) is not None for value in values) else None
+
+
+def gps_sensor_issue(packet, elapsed=0.):
+    """Only explicit, recent SYS_STATUS flags can contradict a displayed GPS fix."""
+    health = packet.get('sensor_health')
+    if not isinstance(health, dict):
+        return None
+    age = health.get('age_sec')
+    components = health.get('components')
+    gps = components.get('gps') if isinstance(components, dict) else None
+    if (not isinstance(gps, dict) or type(age) not in (int, float)
+            or not (0 <= age <= 5. and 0 <= elapsed <= 5.-age)):
+        return None
+    if gps.get('present') is False:
+        return 'gps_absent'
+    if gps.get('enabled') is False:
+        return 'gps_disabled'
+    if gps.get('present') is True and gps.get('enabled') is True and gps.get('healthy') is False:
+        return 'gps_fault'
+    return None
 
 
 def geographic_position(latitude, longitude, altitude):
@@ -161,6 +237,10 @@ class FCStatus:
             if kind == 'ODOMETRY' and kind in self.last:
                 self.reset_changed |= message.reset_counter != self.last[kind].reset_counter
             stamp = getattr(message, 'time_usec', getattr(message, 'time_boot_ms', None))
+            if kind == 'GPS_RAW_INT' and stamp == 0 and message.fix_type == self.M.GPS_FIX_TYPE_NO_GPS:
+                # PX4 emits an unstamped NO_GPS status when sensor updates stop.
+                # Revoke the old fix, but retain its high-water mark against replay.
+                stamp = None
             if (kind == 'HOME_POSITION' and kind in self.last
                     and stamp == self.last[kind].time_usec
                     and home_reference(message) == home_reference(self.last[kind])):
@@ -224,8 +304,23 @@ class FCStatus:
                     enabled=bool(sys_status.onboard_control_sensors_enabled & bit),
                     healthy=bool(sys_status.onboard_control_sensors_health & bit))
                 for key, bit in bits.items()})
+
+        # SYS_STATUS가 더 최신이어도 주 배터리의 고장 보고를 덮어쓰지 않는다.
+        pack = self.last.get('BATTERY_STATUS')
+        if pack is not None:
+            packet['battery_status'] = dict(age_sec=self.age('BATTERY_STATUS', now),
+                                            charge_state=pack.charge_state, fault_bitmask=pack.fault_bitmask)
+
+        def battery_priority(kind):
+            # 한 번에 수신한 두 보고만 측정값 유무로 구분한다. 동률이면 기존 SYS_STATUS 우선.
+            report = self.last[kind]
+            voltage_known = (report.voltage_battery != 65535 if kind == 'SYS_STATUS'
+                             else any(value != 65535 for value in report.voltages))
+            measured = voltage_known or report.current_battery != -1 or 0 <= report.battery_remaining <= 100
+            return self.received[kind], measured
+
         battery_kind = max((kind for kind in ('SYS_STATUS', 'BATTERY_STATUS') if kind in self.last),
-                           key=lambda kind: self.received[kind], default=None)
+                           key=battery_priority, default=None)
         if battery_kind:
             battery = self.last[battery_kind]
             raw = dict(current_battery=battery.current_battery,
@@ -299,6 +394,19 @@ class FCStatus:
             fix_name = M.enums['GPS_FIX_TYPE'].get(gps.fix_type) if 0 <= gps.fix_type <= 8 else None
             age = self.age('GPS_RAW_INT', now)
             geo = geographic_position(gps.lat, gps.lon, gps.alt)
+            in_range = all(value is not None for value in geo.values())
+            if age > 2.:
+                reason = 'stale'
+            elif 0 <= gps.fix_type < 3:
+                reason = ('no_gps', 'no_fix', 'fix_2d')[gps.fix_type]
+            elif not 3 <= gps.fix_type <= 8:
+                reason = 'invalid_fix'
+            elif gps.time_usec <= 0:
+                reason = 'missing_timestamp'
+            elif not in_range:
+                reason = 'invalid_coordinates'
+            else:
+                reason = gps_sensor_issue(packet) or 'ok'
             packet['gps'] = dict(fix_type=gps.fix_type if fix_name else None,
                 fix_name=fix_name.name if fix_name else None,
                 satellites=gps.satellites_visible if gps.satellites_visible != 255 else None,
@@ -307,8 +415,8 @@ class FCStatus:
                 # Zero-filled MAVLink 1/absent extensions do not mean perfect accuracy.
                 horizontal_accuracy_m=gps.h_acc/1000. if 0 < gps.h_acc < 4294967295 else None,
                 vertical_accuracy_m=gps.v_acc/1000. if 0 < gps.v_acc < 4294967295 else None,
-                age_sec=age, valid=bool(3 <= gps.fix_type <= 8 and age <= 2.
-                    and gps.time_usec > 0 and all(value is not None for value in geo.values())))
+                source_time_usec=gps.time_usec, coordinates_in_range=in_range,
+                age_sec=age, valid=reason == 'ok', reason=reason)
         home = self.last.get('HOME_POSITION')
         if home:
             geo = geographic_position(home.latitude, home.longitude, home.altitude)
@@ -428,6 +536,19 @@ class TelemetryReceiver:
                     and (message.get_srcSystem(), message.get_srcComponent()) == self.status.source):
                 self.fc_messages += len(self.status.feed(bytes(message.get_msgbuf()), now))
 
+    def snapshot(self, now, device, *, state=None, detail='FC → Pi → RF 수신 · 비행 승인 아님'):
+        packet = self.status.snapshot(now, device, detail=detail)
+        ping_age = None if self.last_ping_received_at is None else now-self.last_ping_received_at
+        # One-way FC data cannot renew the round-trip observation.
+        fresh = state != 'fail' and ping_age is not None and 0. <= ping_age <= RF_REPLY_MAX_AGE_SEC
+        packet.update(transport='telemetry', ssh_state='disabled',
+            fc_port_state=state or ('pass' if packet['connected'] else 'unknown'),
+            remote_bridge_state='fail' if state == 'fail' else 'ready' if fresh else 'unknown',
+            radio_rx_bytes=self.rx_bytes, radio_fc_messages=self.fc_messages,
+            radio_session_confirmed=fresh, radio_session_age_sec=ping_age,
+            radio_observation_id=self.last_ping_received_at, age_basis='local_radio_receipt_not_fc_capture')
+        return packet
+
 
 def remote_telemetry(settings, device, baud, nonce):
     validate_fc(settings)
@@ -522,20 +643,9 @@ def run_telemetry(args):
     radio_tx_bytes = 0
 
     def report(state=None, detail='FC → Pi → RF 수신 · 비행 승인 아님'):
-        now = time.monotonic()
-        packet = receiver.status.snapshot(now, settings['device'], detail=detail)
-        ping_age = None if receiver.last_ping_received_at is None else now-receiver.last_ping_received_at
-        # Parsing trusts the nonce for this port session. A displayed round trip
-        # requires a recent reply; continued one-way FC frames do not prove it.
-        session_fresh = state != 'fail' and ping_age is not None and 0. <= ping_age <= 4.
-        packet.update(transport='telemetry', ssh_state='disabled',
-            fc_port_state=state or ('pass' if packet['connected'] else 'unknown'),
-            remote_bridge_state='fail' if state == 'fail' else 'ready' if session_fresh else 'unknown',
-            telemetry_device=args.telemetry_device, telemetry_baud=args.telemetry_baud,
-            radio_rx_bytes=receiver.rx_bytes, radio_tx_bytes=radio_tx_bytes,
-            radio_fc_messages=receiver.fc_messages, radio_session_confirmed=session_fresh,
-            radio_session_age_sec=ping_age, radio_observation_id=receiver.last_ping_received_at,
-            age_basis='local_radio_receipt_not_fc_capture')
+        packet = receiver.snapshot(time.monotonic(), settings['device'], state=state, detail=detail)
+        packet.update(telemetry_device=args.telemetry_device, telemetry_baud=args.telemetry_baud,
+                      radio_tx_bytes=radio_tx_bytes)
         emit(packet)
 
     try:

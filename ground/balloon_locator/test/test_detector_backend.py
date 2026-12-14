@@ -88,6 +88,26 @@ def test_default_is_exact_existing_opencv_without_importing_model(monkeypatch):
     assert DetectionPipeline().detect(pixels, RANGES, scale=.5) == detect_balloons(pixels, RANGES, scale=.5)
 
 
+@pytest.mark.parametrize('color_rois', [False, True])
+def test_warmup_never_becomes_an_observation_or_cached_proposal(local_weights, color_rois):
+    DetectionPipeline().warmup()
+    model = Model([[22., 14., 50., 40.]])
+    detector = pipeline(local_weights, model)
+    detector.color_candidate_rois = color_rois
+    detector.warmup()
+    assert len(model.calls) == 1 + int(color_rois)
+    frame = model.calls[0]['source']
+    assert not frame.any() and frame.shape == (detector.imgsz*9//16, detector.imgsz, 3)
+    if color_rois:
+        square = model.calls[1]['source']
+        assert not square.any() and square.shape == (96, 96, 3)
+    assert detector.last_inference_calls == detector.last_processing_ms == 0
+    assert detector.last_aiming_proposals == detector.last_proposals == []
+    assert detector.last_visual_target is None and not detector._inference_cache
+    detector.detect(frame.copy(), RANGES)
+    assert len(model.calls) == 2 + int(color_rois)
+
+
 def test_visual_only_opencv_skips_metric_measurement(monkeypatch):
     def forbidden(*_, **__):
         pytest.fail('visual-only processing must not measure a metric contour')
@@ -444,6 +464,7 @@ def test_ros_retains_source_header_and_drops_late_inference(monkeypatch, delay_k
     node = SimpleNamespace(get_parameter=lambda name: SimpleNamespace(value=parameters[name]),
                            get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=source_now[0])),
                            max_image_age_sec=.5, last_stamp_ns=None, last_clock_ns=None, ranges=RANGES,
+                           require_output_subscriber=False,
                            detector=SimpleNamespace(detect=infer, backend='opencv', reset_tracking=lambda **_: None),
                            pub=SimpleNamespace(publish=messages.append), aiming_pub=SimpleNamespace(publish=lambda _: None))
     implementation.BalloonDetectorNode._on_image(node, message)
@@ -468,7 +489,9 @@ def test_ros_invalid_old_or_future_source_never_runs_inference(source_stamp):
     assert node.last_stamp_ns is None
 
 
-def test_ros_clock_reset_accepts_new_epoch_but_still_rejects_duplicate_stamp():
+@pytest.mark.parametrize('subscribers', [None, (1, 0), (0, 1)])
+def test_ros_clock_reset_accepts_new_epoch_but_still_rejects_duplicate_stamp(subscribers, monkeypatch):
+    from balloon_locator import balloon_detector_node as implementation
     from balloon_locator.balloon_detector_node import BalloonDetectorNode
     from balloon_locator.ros_utils import bgr_to_image
     from rclpy.time import Time
@@ -477,14 +500,27 @@ def test_ros_clock_reset_accepts_new_epoch_but_still_rejects_duplicate_stamp():
     messages = []
     parameters = dict(min_diameter_px=6., max_diameter_px=1000., min_circularity=.6,
                       min_fill=.55, process_scale=.5, max_detections=3)
+    counts = list(subscribers or (0, 0))
     node = SimpleNamespace(get_parameter=lambda name: SimpleNamespace(value=parameters[name]),
                            get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=now[0])),
                            max_image_age_sec=.5, last_stamp_ns=None, last_clock_ns=None, ranges=RANGES,
-                           detector=DetectionPipeline(), pub=SimpleNamespace(publish=messages.append),
-                           aiming_pub=SimpleNamespace(publish=lambda _: None))
+                           require_output_subscriber=subscribers is not None, detector=DetectionPipeline(),
+                           pub=SimpleNamespace(publish=messages.append, get_subscription_count=lambda: counts[0]),
+                           aiming_pub=SimpleNamespace(publish=lambda _: None, get_subscription_count=lambda: counts[1]))
     old = bgr_to_image(image(), Time(nanoseconds=10_000_000_000).to_msg(), 'camera_optical')
     BalloonDetectorNode._on_image(node, old)
     assert len(messages) == 1 and messages[-1].detections
+    if subscribers:
+        counts[:] = [0, 0]
+        now[0] = 900_000_000
+        idle = bgr_to_image(image(), Time(nanoseconds=850_000_000).to_msg(), 'camera_optical')
+        with monkeypatch.context() as patch:
+            patch.setattr(implementation, 'image_to_bgr', lambda _: pytest.fail('converted idle frame'))
+            BalloonDetectorNode._on_image(node, idle)
+        assert node.last_stamp_ns == 850_000_000
+        counts[:] = subscribers
+        BalloonDetectorNode._on_image(node, idle)
+        assert len(messages) == 1
     now[0] = 1_100_000_000
     fresh = bgr_to_image(image(), Time(nanoseconds=1_000_000_000).to_msg(), 'camera_optical')
     BalloonDetectorNode._on_image(node, fresh)
@@ -1668,6 +1704,7 @@ def test_ros_aiming_is_single_observed_bbox_with_source_stamp_not_a_diameter(loc
     node = SimpleNamespace(get_parameter=lambda name: SimpleNamespace(value=parameters[name]),
                            get_clock=lambda: SimpleNamespace(now=lambda: Time(nanoseconds=2_100_000_000)),
                            max_image_age_sec=.5, last_stamp_ns=None, last_clock_ns=None, ranges=RANGES,
+                           require_output_subscriber=False,
                            detector=detector, pub=SimpleNamespace(publish=metric.append),
                            aiming_pub=SimpleNamespace(publish=aiming.append))
     msg = bgr_to_image(image(), Time(nanoseconds=2_000_000_000).to_msg(), 'original_optical')

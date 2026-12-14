@@ -172,9 +172,17 @@ def test_freshness_copies_reused_capture_buffer_before_in_place_changes():
     assert not check.update(pixels,14.2,14.2)
 
 
+def test_red_hsv_defaults_match_ros_usb_and_saved_video():
+    from balloon_locator.balloon_detector_node import PARAMS
+    from balloon_locator.zoom_review import RED
+
+    assert isinstance(PARAMS['hsv_ranges'], list)
+    assert parse_hsv_ranges(PARAMS['hsv_ranges']) == target_ranges('red-balloon') == RED
+
+
 def test_small_red_spot_is_not_an_indoor_balloon_target():
     pixels=np.zeros((200,300,3),np.uint8)
-    ranges=parse_hsv_ranges([0,120,70,10,255,255,170,120,70,180,255,255])
+    ranges=target_ranges('red-balloon')
     cv2.circle(pixels,(100,100),5,(0,0,255),-1)
     assert not detect_balloons(pixels,ranges,min_diameter_px=24.,scale=.5)
     cv2.circle(pixels,(200,100),25,(0,0,255),-1)
@@ -1823,8 +1831,11 @@ def test_dashboard_command_preserves_mirror_choice_and_separates_sensor_mode():
         command=viewer_command(arguments([flag]))
         assert command[1:]==['-m','balloon_locator.hardware_ui','--mode','usb',flag,
                             '--status-transport','telemetry']
-    command = viewer_command(arguments(['--status-transport','ssh']))
-    assert command[-2:] == ['--status-transport','ssh']
+    command = viewer_command(arguments(['--status-transport','telemetry']))
+    assert command[-2:] == ['--status-transport','telemetry']
+    with pytest.raises(SystemExit) as rejected:
+        arguments(['--status-transport','ssh'])
+    assert rejected.value.code == 2
     assert viewer_command(arguments(['--viewer','rqt']))[-1]=='/balloon/image_annotated'
 
 
@@ -2714,6 +2725,53 @@ def test_diameter_change_recomputes_photo_and_frozen_rough_path_only_on_new_fram
     assert node.rough_preview['frozen']
     assert node.rough_preview['raw_target_world'] == pytest.approx(np.asarray(old_rough['raw_target_world'])*2/3)
     assert node.rough_preview['target_world'] == [round(v) for v in node.rough_preview['raw_target_world']]
+
+
+@pytest.mark.parametrize('period,expected', [(.06, [0,4,8,12,13]), (.2, list(range(14)))])
+def test_metric_status_keeps_up_with_fresh_frames_and_reports_loss(calibrated_app, monkeypatch, period, expected):
+    from balloon_locator import usb_balloon_tracker as module
+    node = calibrated_app[0]
+    packets = []
+    node.status_pub = SimpleNamespace(publish=lambda msg: packets.append(json.loads(msg.data)))
+    clock = [1000.]
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    node.continuity.clock = node.selector.clock = module.time.monotonic
+    start = clock[0]
+    stamps = [10**9 + seq*round(period*1e9) for seq in range(14)]
+    for seq in range(14):
+        clock[0] = start + seq*period
+        frame = SimpleNamespace(sequence=seq, received_monotonic=clock[0]-.05,
+                                received_ns=stamps[seq])
+        node.apply_detection(frame, scene(), ([candidate()] if seq<13 else [], None, [], {}))
+        packet = packets[-1]
+        assert packet['result_received_ns'] == stamps[packet['result_source_sequence']]
+        if seq < 13:
+            age = packet['result_age_sec'] + (seq-packet['result_source_sequence'])*period
+            assert packet['coordinate_valid'] and age < .5, (seq, packet['coordinate_reason'], age)
+        else:
+            assert not packet['coordinate_valid'] and packet['result_source_sequence'] == seq
+    assert [msg['result_source_sequence'] for msg in packets] == expected
+
+
+def test_capture_receipt_and_reader_id_are_reported_independently_of_result(calibrated_app):
+    node, frame = calibrated_app[:2]
+    packets = []
+    node.status_pub = SimpleNamespace(publish=lambda message: packets.append(json.loads(message.data)))
+    frame[0] = SimpleNamespace(image=np.zeros((240,320,3),np.uint8), sequence=12,
+        received_monotonic=time.monotonic()-.1, received_ns=time.time_ns(), native_size=(320,240),
+        capture_session=4)
+    node.process()
+    node._result_frame = None
+    node.last_status_time = 0.
+    node.report('live')
+    assert packets[-1]['capture_session'] == 4 and packets[-1]['source_sequence'] == 12
+    assert .09 <= packets[-1]['source_age_sec'] < .5
+    assert packets[-1]['result_age_sec'] is None
+    assert packets[-1]['result_received_ns'] is None
+    frame[0] = None
+    node.last_status_time = 0.
+    node.process()
+    assert packets[-1]['source_age_sec'] is None and packets[-1]['video'] == 'waiting'
 
 
 def test_usb_status_reports_current_diameter_and_profile_editability(calibrated_app):

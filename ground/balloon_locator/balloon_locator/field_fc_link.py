@@ -403,7 +403,10 @@ class FieldFCLink:
                     return False
                 if type(msg.result) is not int or not 0 <= msg.result < M.MAV_RESULT_ENUM_END:
                     return False
-                self.last_control_ack = now
+                # Progress is not a final reply. A later timeout must not make
+                # STOP treat an unresolved ARM as acknowledged and complete.
+                if msg.result != M.MAV_RESULT_IN_PROGRESS:
+                    self.last_control_ack = now
                 if msg.result == M.MAV_RESULT_ACCEPTED:
                     pending['accepted'] = now
                     if pending['event'] == dict(kind='mode', value='AUTO.LAND'):

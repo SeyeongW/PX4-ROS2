@@ -6,6 +6,7 @@ static_flight_mode에서는 별도 락·미리보기·발사 서비스로 Gazebo
 from collections import deque
 import csv
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import json
 import math
@@ -18,7 +19,7 @@ import uuid
 from PyQt5 import QtCore, QtGui, QtWidgets
 import rclpy
 from rclpy.node import Node
-from rclpy.executors import SingleThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor, TimeoutException
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import Image, JointState
@@ -37,7 +38,7 @@ TOPICS = {'pointing': '/jol/pointing/status', 'tracks': '/jol/tracks',
 STATIC_PHASES = {'detecting': '물체 검출 대기', 'coordinate_ready': '좌표 확인 · 락 가능',
                  'locked': '좌표 락 · 경로 미리보기 대기', 'preview_ready': '경로 준비 · 발사 대기',
                  'arming': 'PX4 OFFBOARD · 시동 확인 중',
-                 'takeoff': '3m 수직 이륙', 'spline_tracking': '스플라인 추종',
+                 'takeoff': '수직 이륙', 'spline_tracking': '스플라인 추종',
                  'arrived': '도달 · 목표 주변 정지', 'abort_braking': '비행 중단 · 감속', 'abort_landing': '비행 중단 · 착륙',
                  'autopilot_landing': 'PX4 자동 착륙',
                  'aborted': '비행 중단 완료'}
@@ -60,7 +61,8 @@ CSV_FIELDS = ['wall_time', 'monotonic_ns', 'sim_stamp', 'status_stamp', 'track_s
               'camera_centered', 'camera_alignment_error_deg', 'gimbal_tracking',
               'coordinate_frame', 'coordinate_valid', 'coordinate_reason',
               'optical_x_m', 'optical_y_m', 'optical_z_m', 'range_m',
-              'photo_range_m', 'photo_range_basis', 'result_source_sequence']
+              'photo_range_m', 'photo_range_basis', 'result_source_sequence',
+              'flight_path_cross_track_error_m']
 
 
 def utc_now():
@@ -78,19 +80,153 @@ def number(value, digits=2):
     return f'{float(value):.{digits}f}' if finite(value) else '—'
 
 
+def flight_distances(status):
+    """기존 기준점 거리와 진행 구간에 투영한 경로 횡오차를 독립적으로 읽는다."""
+    def distance(key):
+        value = status.get(key)
+        return value if type(value) in (int, float) and 0 <= value < math.inf else None
+    return distance('tracking_error_m'), distance('path_cross_track_error_m')
+
+
 def static_autopilot_text(status):
     mode = status.get('autopilot_mode')
-    mode = mode if isinstance(mode, str) and mode else '모드 미수신'
+    mode = mode.strip() if isinstance(mode, str) else ''
     armed = status.get('armed')
     arm_text = '무장' if armed is True else '비무장' if armed is False else '무장 미확인'
-    connection = '' if status.get('autopilot_connected') is True else '연결 두절 · ' \
-        if status.get('autopilot_connected') is False else '연결 미확인 · '
     vtol = ''
-    if status.get('aircraft_type') == 'tailsitter20cm_reference':
+    if (status.get('aircraft_type') == 'tailsitter20cm_reference'
+            or status.get('aircraft_type') == 'stl_pacer_quad' and status.get('native_vtol') is True):
         state = status.get('vtol_state')
         label = {1: '전진 전환 중', 2: '호버 복귀 중', 3: '호버', 4: '전진 비행'}.get(state) if type(state) is int else None
         vtol = ' · '+(label or 'VTOL 미수신')
-    return 'PX4 · '+connection+mode+' · '+arm_text+vtol
+    report = (mode or '모드 미수신')+' · '+arm_text+vtol
+    if status.get('autopilot_connected') is True:
+        return 'PX4 · '+report
+    connection = '연결 두절' if status.get('autopilot_connected') is False else '연결 미확인'
+    current = 'PX4 · '+connection+(' · 모드 미확인' if mode else ' · 모드 미수신')+' · 무장 미확인'
+    return current+(' (보고값 · '+report+')' if mode or type(armed) is bool or vtol else '')
+
+
+def static_backend_text(status):
+    backend = status.get('flight_backend')
+    if backend == 'mavros_px4':
+        aircraft = status.get('aircraft_type')
+        if aircraft == 'stl_pacer_quad':
+            vtol = status.get('native_vtol')
+            model = 'STL 테일시터' if vtol is True else 'STL 4로터' if vtol is False else 'STL 기체'
+            mass = status.get('simulation_mass_kg')
+            if type(mass) in (int, float) and finite(mass) and mass > 0:
+                model += f' · {mass:g} kg'
+        elif aircraft == 'tailsitter20cm_reference':
+            model = '20cm 테일시터(가정)'
+        elif aircraft == 'iris_proxy':
+            model = 'Iris 대리 모델'
+        else:
+            model = '기종 미확인'
+        return 'PX4 · MAVROS · '+model
+    if backend == 'native' or status.get('own_pose_source') == 'ideal_gazebo_self_odometry':
+        return 'Gazebo · native 제어'
+    return 'Gazebo · 제어 상태 대기'
+
+
+def sim_recovery_display(status):
+    """중단 단계, 귀환 결과와 FC 지상·시동 보고는 서로 다른 정보다."""
+    phase = status.get('phase')
+    if phase == 'abort_braking':
+        return STATIC_PHASES[phase], 'neutral', '감속 중'
+    if phase == 'abort_landing':
+        return STATIC_PHASES[phase], 'neutral', '착륙 중'
+    if status.get('flight_backend') != 'mavros_px4':
+        return '비행 중단', 'neutral', '중단'
+    stage = status.get('return_stage')
+    # 요청이 거부되면 어댑터의 귀환 단계가 시작되지 않고 발행 사유에만 코드가 붙는다.
+    reason = status.get('reason')
+    rejected = isinstance(reason, str) and reason.endswith('; return_rejected_emergency_local_landing')
+    failure = '귀환 요청 거부' if rejected else '귀환 실패' if stage == 'failed_emergency_landing' else None
+    # 귀환 중 현지 착륙으로 전환해도 최초 귀환 사유와 이전 FC 단계가 남을 수 있다.
+    local = (status.get('emergency_local_landing') is True or reason in
+             ('own_or_controller_lost_watchdog_descent', 'NED_reference_changed_watchdog_descent'))
+    if phase == 'autopilot_landing':
+        if failure:
+            return failure+' · 비상 착륙 단계', 'warning', '귀환 실패'
+        if local:
+            return '현지 비상착륙 요청', 'warning', '비상착륙'
+        if stage in ('reacquire_offboard', 'transition_mc'):
+            return '귀환 준비', 'neutral', '귀환 준비'
+        if stage == 'braking':
+            return '귀환 감속', 'neutral', '감속 중'
+        if stage == 'returning':
+            return '출발점 귀환 중', 'neutral', '귀환 중'
+        if status.get('armed') is True and status.get('landed_state') != 1 and status.get('autopilot_mode') != 'AUTO.LAND':
+            if stage == 'landing':
+                return '자동 착륙 모드 확인 대기', 'neutral', '착륙 대기'
+            return 'PX4 모드 전환 대기', 'neutral', '전환 대기'
+        return STATIC_PHASES[phase], 'neutral', '착륙 중'
+
+    # static_status에는 착륙 센서 원본 시각이 없다. FC 보고를 완료 판정으로 쓰지 않는다.
+    landed = status.get('landed_state')
+    if type(landed) is not int or landed != 1:
+        detail, card, tone = '착륙 미확인', '중단', 'warning'
+    elif status['armed']:
+        detail, card, tone = '착륙 보고 · 시동 유지', '시동 유지', 'warning'
+    elif stage == 'landing_position_unknown' and status.get('return_landed_at_home') is None:
+        return '착륙 위치 미확인 · 시동 해제 보고', 'warning', '위치 미확인'
+    else:
+        detail, card, tone = '착륙·시동 해제 보고', '시동 해제', 'neutral'
+        at_home = status.get('return_landed_at_home')
+        if stage == 'failed_emergency_landing' and type(at_home) is not bool:
+            detail = '착륙 위치 미확인 · 시동 해제 보고'
+        elif stage in ('complete', 'failed_emergency_landing') and at_home is True:
+            detail = '출발점 '+detail
+        elif stage in ('landed_away_from_takeoff', 'failed_emergency_landing') and at_home is False:
+            failure, detail = '귀환 실패', '출발점 외 '+detail
+    if failure:
+        return failure+' · '+detail, 'warning', '귀환 실패'
+    if local:
+        return '현지 비상착륙 전환 · '+detail, 'warning', '비상착륙'
+    return '비행 중단 · '+detail, tone, card
+
+
+def static_phase_display(status, simulation_display=False):
+    """상단 상태, 색상, 준비 안내 대신 표시할 상태 카드 문구를 함께 정한다."""
+    phase = status.get('phase')
+    text = STATIC_PHASES.get(phase, '비행 상태 미수신 / 원본 시각 확인')
+    if not status:
+        return text, 'warning', '상태 미확인' if simulation_display else None
+    recovery = status.get('simulation_only') is True and phase in (
+        'abort_braking', 'abort_landing', 'autopilot_landing', 'aborted')
+    checkpoint = status.get('checkpoint')
+    course = (status.get('simulation_only') is True and status.get('flight_backend') == 'mavros_px4'
+              and isinstance(checkpoint, dict))
+    course_arrival = course and phase == 'arrived'
+    if course_arrival:
+        text = '출구 도달 보고'
+    mode = status.get('autopilot_mode')
+    if status.get('flight_backend') == 'mavros_px4' and (
+            status.get('autopilot_connected') is not True or type(status.get('armed')) is not bool
+            or not isinstance(mode, str) or not mode.strip()):
+        if recovery and phase == 'aborted':
+            text = '비행 중단'
+        elif recovery and phase == 'autopilot_landing':
+            # FC 수신이 끊겨도 관제의 비상착륙 요청과 귀환 실패 사유는 유효하다.
+            message, tone, _ = sim_recovery_display(status)
+            if tone == 'warning':
+                text = message
+        return 'FC 상태 미확인 · 보고 단계 '+text, 'warning', '상태 미확인' if recovery else None
+    if recovery:
+        message, tone, card = sim_recovery_display(status)
+        if (phase == 'aborted' and status.get('flight_backend') == 'mavros_px4'
+                and status.get('reason') in ('PX4_landing_timeout', 'PX4_landing_timeout_unverified')):
+            message = '착륙 확인 시간 초과 · '+message.removeprefix('비행 중단 · ')
+            return message, 'warning', '시간 초과' if tone == 'neutral' else card
+        if (course and tone == 'neutral' and checkpoint.get('outcome') == 'missed'
+                and status.get('reason') == 'checkpoint_missed_return_to_takeoff'):
+            message = '검사면 미통과 · '+message.removeprefix('비행 중단 · ')
+        return message, tone, card
+    if course_arrival:
+        # arrived는 첫 추정 도달 사건이다. 정지 여부는 종료 후 ULog와 대조한다.
+        return text+' · 정지 검증 전', 'neutral', '도달 보고'
+    return text, 'good' if phase == 'arrived' else 'neutral', None
 
 
 def vector(values):
@@ -138,6 +274,8 @@ def fused_state(track, packet):
 
 class SessionRecorder:
     """새 세션에만 기록하고 디스크 오류는 화면에 남긴다."""
+    _encode = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode
+
     def __init__(self):
         self.directory = None
         self.handles = {}
@@ -157,11 +295,19 @@ class SessionRecorder:
             session = datetime.now(timezone.utc).strftime('ui_%Y%m%dT%H%M%S_%fZ_') + uuid.uuid4().hex[:6]
             self.directory = root / session
             self.directory.mkdir(exist_ok=False)
+            compressed = (context or {}).get('gzip_telemetry') is True
+            telemetry_name = 'telemetry.jsonl.gz' if compressed else 'telemetry.jsonl'
             for name in ('telemetry.jsonl', 'events.jsonl', 'selected_target.csv'):
-                self.handles[name] = (self.directory/name).open('x', encoding='utf-8', newline='', buffering=1)
+                if name == 'telemetry.jsonl' and compressed:
+                    self.handles[name] = gzip.open(self.directory/telemetry_name, 'xt', compresslevel=1,
+                                                   encoding='utf-8', newline='')
+                    self.handles[name].reconfigure(line_buffering=True)
+                else:
+                    self.handles[name] = (self.directory/name).open('x', encoding='utf-8', newline='', buffering=1)
             self.csv = csv.DictWriter(self.handles['selected_target.csv'], fieldnames=CSV_FIELDS)
             self.csv.writeheader()
-            self.manifest = dict(format_version=4, created_utc=utc_now(), use_sim_time=use_sim_time,
+            self.manifest = dict(format_version=5 if compressed else 4, created_utc=utc_now(), use_sim_time=use_sim_time,
+                    recording_id=session, trial_id=(context or {}).get('trial_id'), telemetry_file=telemetry_name,
                     clocks={'sim_stamp': 'ROS clock seconds; simulation time only if use_sim_time=true',
                             'stamp': 'source message acquisition/status stamp in ROS seconds',
                             'monotonic_ns': 'local monotonic receive/write clock, not a ROS stamp',
@@ -182,7 +328,7 @@ class SessionRecorder:
             with (self.directory/'manifest.json').open('x', encoding='utf-8') as stream:
                 json.dump(self.manifest, stream, ensure_ascii=False, allow_nan=False, indent=2)
             return True
-        except OSError as error:
+        except (OSError, ValueError, TypeError) as error:
             self.fail(error)
             return False
 
@@ -209,7 +355,7 @@ class SessionRecorder:
             if filename.endswith('.csv'):
                 self.csv.writerow(row)
             else:
-                self.handles[filename].write(json.dumps(row, ensure_ascii=False, allow_nan=False)+'\n')
+                self.handles[filename].write(self._encode(row)+'\n')
             self.rows += 1
         except (OSError, ValueError, TypeError) as error:
             self.fail(error)
@@ -232,12 +378,12 @@ class ExperimentNode(Node):
         self.stale_timeout = float(self.declare_parameter('stale_timeout', 2.).value)
         self.service_timeout = float(self.declare_parameter('service_timeout', 3.).value)
         self.static_flight_mode = bool(self.declare_parameter('static_flight_mode', False).value)
+        self.simulation_display = self.static_flight_mode and self.get_parameter('use_sim_time').value
         if not .2 <= self.stale_timeout <= 60 or not .1 <= self.service_timeout <= 60:
             raise ValueError('Invalid UI stale/service timeout')
         self.packets, self.received = {}, {}
         self.latest_image = None
         self.image_history = deque(maxlen=20)
-        self.image_sequence = 0
         self.background_ready = None
         self.joints = {}
         self.joint_stamp = None
@@ -249,6 +395,7 @@ class ExperimentNode(Node):
         self.history = {}
         self.last_track_stamp = None
         self.last_ros_stamp = None
+        self._display_samples = {}
         self.last_observer_plan = None
         self.static_launch_latched = False
         self.static_refresh_after_ns = 0
@@ -298,6 +445,18 @@ class ExperimentNode(Node):
         age = source_age(self.clocks()['sim_stamp'], self.packets.get(key, {}).get('stamp'))
         return self.fresh(key) and finite(age) and -.05 <= age <= self.stale_timeout
 
+    def display_fresh(self, key):
+        """모의 화면은 같은 원본 시각의 첫 수신만 사용한다. 명령 판정과 분리한다."""
+        if not self.simulation_display or key not in ('static_status', 'static_estimate'):
+            return self.state_fresh(key)
+        stamp, received = self._display_samples.get(key, (None, None))
+        if received is None or self.packets.get(key, {}).get('stamp') != stamp or not self.fresh(key):
+            return False
+        # ROS 시각 차이를 나노초 정밀도로 비교한다. 10.05 - 10은 부동소수점에서 50ms보다 크다.
+        age = source_age(self.clocks()['sim_stamp'], stamp)
+        return (finite(age) and -.05 <= round(age, 9) <= self.stale_timeout
+                and 0 <= time.monotonic_ns() - received <= self.stale_timeout * 1e9)
+
     def fusion_packet(self):
         camera = self.packets.get('camera', {})
         if (not self.fresh('fused') or (camera and not self.state_fresh('camera'))
@@ -313,11 +472,11 @@ class ExperimentNode(Node):
                        previous_stamp=self.last_ros_stamp, current_stamp=now)
             self.packets.clear()
             self.received.clear()
+            self._display_samples.clear()
             self.history.clear()
             self.last_track_stamp = None
             self.latest_image = None
             self.image_history.clear()
-            self.image_sequence += 1
             self.joints.clear()
             self.joint_stamp = None
             self.background_ready = None
@@ -402,9 +561,15 @@ class ExperimentNode(Node):
                 if ('can_lock' in packet and type(packet['can_lock']) is not bool
                         or 'lock_block_reason' in packet and not isinstance(packet['lock_block_reason'], str)):
                     raise ValueError('좌표 락 준비 상태·사유 형식 오류')
+                # 모의 FC 상태가 만료되면 기종·비상 단계는 남고 측위 출처는 null이다.
+                missing_pose = (packet.get('simulation_only') is True
+                                and packet.get('flight_backend') == 'mavros_px4'
+                                and packet.get('autopilot_connected') is False
+                                and not packet['controller_ready'] and not packet['can_launch']
+                                and packet.get('own_pose_source', '') is None)
                 if ('flight_backend' in packet and packet['flight_backend'] not in ('native', 'mavros_px4')
-                        or any(field in packet and not isinstance(packet[field], str)
-                               for field in ('feedback_controller', 'own_pose_source'))):
+                        or not isinstance(packet.get('feedback_controller', ''), str)
+                        or not missing_pose and not isinstance(packet.get('own_pose_source', ''), str)):
                     raise ValueError('비행 제어·측위 출처 형식 오류')
                 error = packet.get('camera_alignment_error_deg')
                 if error is not None and (type(error) not in (int, float) or not finite(error) or not 0 <= error <= 180):
@@ -452,11 +617,30 @@ class ExperimentNode(Node):
                 raise ValueError('detections invalid')
             self.packets[key] = packet
             self.received[key] = time.monotonic_ns()
+            new_path_sample = True
+            if self.simulation_display and key in ('static_status', 'static_estimate'):
+                prior = self._display_samples.get(key)
+                age = round(self.last_ros_stamp - packet['stamp'], 9)
+                newer = prior is None or packet['stamp'] > prior[0]
+                if age >= -.05 and newer:
+                    self._display_samples[key] = packet['stamp'], self.received[key]
+                new_path_sample = newer and -.05 <= age <= self.stale_timeout
             if key == 'static_status':
                 if packet['phase'] != 'preview_ready':
                     self.static_launch_latched = False
-                if packet['phase'] in STATIC_ACTIVE and vector(packet.get('position_world')):
-                    self.static_actual_path.append(packet['position_world'])
+                if (new_path_sample and not missing_pose and packet['phase'] in STATIC_ACTIVE
+                        and vector(packet.get('position_world'))):
+                    # The same odometry can appear in several newer status packets.
+                    if self.simulation_display and 'own_stamp' in packet:
+                        pose_stamp = packet['own_stamp']
+                        last = self._display_samples.get('static_position') if self.static_actual_path else None
+                        new_path_sample = (type(pose_stamp) in (int, float) and finite(pose_stamp)
+                                           and -.05 <= round(self.last_ros_stamp - pose_stamp, 9) <= self.stale_timeout
+                                           and (last is None or pose_stamp > last[0]))
+                        if new_path_sample:
+                            self._display_samples['static_position'] = pose_stamp, self.received[key]
+                    if new_path_sample:
+                        self.static_actual_path.append(packet['position_world'])
             if key == 'observer_plan' and packet['valid']:
                 self.last_observer_plan = packet
             if key in ('camera', 'fused') and not self.fusion_packet():
@@ -474,9 +658,11 @@ class ExperimentNode(Node):
                     while points and stamp-points[0][0] > 15.:
                         points.popleft()
                 self.history = {k: v for k, v in self.history.items() if v and stamp-v[-1][0] <= 15.}
-            self.recorder.write('telemetry.jsonl', dict(self.clocks(), topic=TOPICS[key], data=packet))
-            if key in ('camera', 'fused', 'detections'):
-                self.recorder.update_context(self.recording_context())
+            if self.recorder.active:
+                self.recorder.write('telemetry.jsonl', dict(self.clocks(), topic=TOPICS[key], data=packet))
+                context = self.recording_update(key, self.recorder.manifest['context'])
+                if context is not None:
+                    self.recorder.update_context(context)
         except (ValueError, KeyError, TypeError, OverflowError) as error:
             if key in ('observer', 'observer_plan', 'static_status', 'static_plan'):
                 self.packets.pop(key, None)
@@ -488,10 +674,22 @@ class ExperimentNode(Node):
 
     def receive_image(self, msg):
         self.check_clock()
+        self._store_image(msg)
+
+    def _store_image(self, msg):
         self.latest_image = msg
-        self.image_history.append(msg)
-        self.image_sequence += 1
         self.received['image'] = time.monotonic_ns()
+        self.image_history.append((msg, self.received['image']))
+
+    def image_received_ns(self, msg):
+        if msg is None:
+            return None
+        if msg is self.latest_image:
+            return self.received.get('image')
+        if msg is getattr(self, 'preview_image', None):
+            return self.preview_received
+        return next((received for image, received in reversed(self.image_history)
+                     if image is msg), None)
 
     def static_lock_annotation(self):
         """백엔드가 현재 락에 대응시킨 실제 검출만 사용하며 과거 박스를 투영하지 않는다."""
@@ -507,9 +705,11 @@ class ExperimentNode(Node):
     def display_image(self):
         annotation = self.static_lock_annotation()
         if annotation:
-            for image in reversed(self.image_history):
+            now = time.monotonic_ns()
+            for image, received in reversed(self.image_history):
                 stamp = image.header.stamp.sec+image.header.stamp.nanosec*1e-9
-                if abs(stamp-annotation['lock_bbox_stamp']) <= 1e-6:
+                if (abs(stamp-annotation['lock_bbox_stamp']) <= 1e-6
+                        and 0 <= now - received <= self.stale_timeout * 1e9):
                     return image
         return self.latest_image
 
@@ -542,6 +742,11 @@ class ExperimentNode(Node):
             self.record_dir = str(directory)
             self.event('recording', 'start', method=method, success=True)
         return ok
+
+    def recording_update(self, key, previous):
+        if key in ('camera', 'fused', 'detections'):
+            return self.recording_context()
+        return None
 
     def recording_context(self):
         camera = self.packets.get('camera', {})
@@ -644,6 +849,8 @@ class ExperimentNode(Node):
                 or self.received.get('static_status', 0) < self.static_refresh_after_ns):
             return False
         status = self.packets['static_status']
+        if status.get('own_pose_source', '') is None:
+            return False
         phase = status['phase']
         if action == 'static_start_acquisition':
             sensor=self.packets.get('static_sensor',{})
@@ -676,19 +883,29 @@ class ExperimentNode(Node):
         if ('own_stamp' not in status and type(reported_age) in (int, float)
                 and finite(reported_age) and reported_age >= 0):
             age = source_age(self.clocks()['sim_stamp'], status['stamp'])+reported_age
-        # Match Mission's causal_odometry (.2 s), ground height and speed guard.
+        # Mission checks fresh, stationary odometry for every reset.
         if (type(age) not in (int, float) or not finite(age) or not 0 <= age <= .2
                 or not vector(position) or not vector(velocity)
-                or position[2] > .25 or math.hypot(*velocity) > .15):
+                or math.hypot(*velocity) > .15):
             return False
-        return (status.get('flight_backend') != 'mavros_px4' or
-                status.get('autopilot_connected') is True and status.get('armed') is False
+        if status.get('flight_backend') != 'mavros_px4':
+            return position[2] <= .25
+        # PX4's simulated EKF can retain a world-Z offset on the ground.
+        if status.get('simulation_only') is True and 'can_reset' in status:
+            if (status['can_reset'] is not True or status.get('controller_ready') is not True
+                    or not self.display_fresh('static_status')):
+                return False
+        elif position[2] > .25:
+            return False
+        return (status.get('autopilot_connected') is True and status.get('armed') is False
                 and type(status.get('landed_state')) is int and status['landed_state'] == 1)
 
     def static_launch_block_reason(self):
         if not self.state_fresh('static_status'):
             return '비행 상태 수신 / 원본 시각 확인'
         status = self.packets['static_status']
+        if status.get('own_pose_source', '') is None:
+            return 'FC 측위 미수신'
         if self.pending is not None:
             return '명령 응답 대기'
         if self.received.get('static_status', 0) < self.static_refresh_after_ns:
@@ -726,10 +943,66 @@ class ExperimentNode(Node):
         joint_age = source_age(clocks['sim_stamp'], self.joint_stamp)
         joint_current = (self.fresh('joints') and finite(joint_age)
                          and -.05 <= joint_age <= self.stale_timeout)
+        camera = self.packets.get('camera', {})
+        displayed_image = self.display_image()
+        image_stamp = (displayed_image.header.stamp.sec+displayed_image.header.stamp.nanosec*1e-9
+                       if displayed_image is not None else None)
+        detection = self.packets.get('detections', {})
+        image_age = self.age('image')
+        row = dict(clocks, joint_stamp=self.joint_stamp,
+                   yaw_deg=math.degrees(self.joints['yaw_joint']) if joint_current else None,
+                   elevation_deg=-math.degrees(self.joints['pitch_joint']) if joint_current else None,
+                   yolo_ready=bool(camera.get('ready')) if self.state_fresh('camera') else None,
+                   inference_ms=camera.get('inference_ms'),
+                   image_stamp=image_stamp, image_exposure_age_s=source_age(clocks['sim_stamp'], image_stamp),
+                   image_rx_age_s=image_age if finite(image_age) else None,
+                   detection_stamp=detection.get('stamp'),
+                   detection_age_s=source_age(clocks['sim_stamp'], detection.get('stamp')),
+                   detection_count=len(detection.get('detections', [])) if self.fresh('detections') else None,
+                   parse_error_count=sum(self.parse_errors.values()))
+        if not self.static_flight_mode:
+            return self._tracking_snapshot(row)
+
+        mission = self.packets.get('static_status', {}) if self.display_fresh('static_status') else {}
+        estimate = self.packets.get('static_estimate', {}) if self.display_fresh('static_estimate') else {}
+        coordinate = mission.get('target_world') if mission.get('coordinate_valid') else None
+        ned = mission.get('target_ned') if mission.get('coordinate_valid') else None
+        # 잠긴 좌표의 시각은 현재 검출이나 상태 메시지의 시각과 다르다.
+        valid = vector(coordinate)
+        locked = mission.get('locked') is True
+        stamp = mission.get('target_stamp') if valid else None
+        if type(stamp) not in (int, float) or not finite(stamp):
+            stamp = None
+        reason = 'locked_snapshot' if locked else 'valid'
+        if not valid:
+            reason = 'measurement_stale_or_invalid' if mission else 'status_stale_or_waiting'
+        position = mission.get('position_world')
+        reference, cross_track = flight_distances(mission)
+        row.update(static_phase=mission.get('phase'), target_id=1 if valid else None,
+                   coordinate_frame='world', coordinate_valid=valid, coordinate_reason=reason,
+                   position_observed=valid and not locked, position_stamp=stamp,
+                   position_source_age_s=source_age(row['sim_stamp'], stamp),
+                   state=mission.get('phase'), mode='static_flight',
+                   status_stamp=mission.get('stamp'), takeoff_height_m=mission.get('takeoff_height_m'),
+                   flight_tracking_error_m=reference, flight_path_cross_track_error_m=cross_track,
+                   camera_centered=mission.get('camera_centered'),
+                   camera_alignment_error_deg=mission.get('camera_alignment_error_deg'),
+                   gimbal_tracking=mission.get('gimbal_tracking'))
+        row.update(nearest_surface_m=estimate.get('nearest_distance_m') if estimate.get('valid') is True else None,
+                   surface_stamp=estimate.get('stamp') if estimate.get('valid') is True else None,
+                   surface_age_s=source_age(row['sim_stamp'],estimate.get('stamp')) if estimate.get('valid') is True else None)
+        for values, keys in ((coordinate, ('x_m', 'y_m', 'z_m')),
+                             (ned, ('ned_x_m', 'ned_y_m', 'ned_z_m')),
+                             (position, ('drone_x_m', 'drone_y_m', 'drone_z_m'))):
+            row.update(zip(keys, values if vector(values) else (None, None, None)))
+        return row
+
+    def _tracking_snapshot(self, row):
+        """기존 LiDAR 추적 화면에서만 추적·융합 항목을 채운다."""
         status = self.packets.get('pointing', {})
         packet = self.packets.get('tracks', {})
-        camera = self.packets.get('camera', {})
-        identity = status.get('target_id') if self.state_fresh('pointing') else None
+        pointing_fresh = self.state_fresh('pointing')
+        identity = status.get('target_id') if pointing_fresh else None
         tracks = packet.get('tracks', [])
         target = next((t for t in tracks if t['id'] == identity), {})
         position = status.get('track_position', target.get('position', []))
@@ -742,14 +1015,11 @@ class ExperimentNode(Node):
         velocity = status.get('track_velocity', target.get('velocity', []))
         source = status.get('turret_state', {}).get('control_state_source', '')
         distance = surface_distance(target, self.fresh('tracks'))
-        displayed_image = self.display_image()
-        image_stamp = (displayed_image.header.stamp.sec+displayed_image.header.stamp.nanosec*1e-9
-                       if displayed_image is not None else None)
-        detection = self.packets.get('detections', {})
         fusion = self.fusion_packet()
         selected_fusion = next((t for t in fusion.get('tracks', []) if t['id'] == identity), {})
         _, fused_stamp, exposure_stamp, current_valid = fused_state(selected_fusion, fusion)
-        row = dict(clocks, status_stamp=status.get('stamp'), track_stamp=packet.get('stamp'),
+        pointing_age, tracks_age = self.age('pointing'), self.age('tracks')
+        row.update(status_stamp=status.get('stamp'), track_stamp=packet.get('stamp'),
                    mode=status.get('mode', ''), state=status.get('state', ''),
                    auto_acquisition_enabled=status.get('auto_acquisition_enabled'),
                    background_ready=self.background_ready, target_id=identity,
@@ -760,13 +1030,9 @@ class ExperimentNode(Node):
                    nearest_surface_m=distance,
                    control_state_source=source,
                    arm_control_state_source=status.get('arm_state', {}).get('control_state_source', ''),
-                   joint_stamp=self.joint_stamp,
-                   yaw_deg=math.degrees(self.joints['yaw_joint']) if joint_current else None,
-                   elevation_deg=-math.degrees(self.joints['pitch_joint']) if joint_current else None,
-                   yolo_ready=bool(camera.get('ready')) if self.state_fresh('camera') else None,
-                   inference_ms=camera.get('inference_ms'), track_count=len(tracks),
-                   pointing_rx_age_s=self.age('pointing') if finite(self.age('pointing')) else None,
-                   tracks_rx_age_s=self.age('tracks') if finite(self.age('tracks')) else None)
+                   track_count=len(tracks),
+                   pointing_rx_age_s=pointing_age if finite(pointing_age) else None,
+                   tracks_rx_age_s=tracks_age if finite(tracks_age) else None)
         row.update(position_stamp=position_stamp if vector(position) else None,
                    position_source_age_s=source_age(row['sim_stamp'], position_stamp) if vector(position) else None,
                    track_source_age_s=source_age(row['sim_stamp'], packet.get('stamp')),
@@ -776,11 +1042,6 @@ class ExperimentNode(Node):
                    last_observation_age_s=source_age(row['sim_stamp'], last_seen),
                    surface_stamp=packet.get('stamp') if distance is not None else None,
                    surface_age_s=source_age(row['sim_stamp'], packet.get('stamp')) if distance is not None else None,
-                   image_stamp=image_stamp, image_exposure_age_s=source_age(row['sim_stamp'], image_stamp),
-                   image_rx_age_s=self.age('image') if finite(self.age('image')) else None,
-                   detection_stamp=detection.get('stamp'),
-                   detection_age_s=source_age(row['sim_stamp'], detection.get('stamp')),
-                   detection_count=len(detection.get('detections', [])) if self.fresh('detections') else None,
                    fusion_stamp=fused_stamp, fusion_geometry_status=fusion.get('fusion_reason'),
                    fusion_exposure_stamp=exposure_stamp,
                    fusion_exposure_age_s=source_age(row['sim_stamp'], exposure_stamp),
@@ -789,35 +1050,14 @@ class ExperimentNode(Node):
                    selected_fusion_accepted=selected_fusion.get('fusion_update', {}).get('accepted'),
                    selected_fusion_current_valid=current_valid if selected_fusion else None,
                    lidar_minus_fused_stamp_s=source_age(position_stamp, fused_stamp)
-                                             if finite(position_stamp) and selected_fusion else None,
-                   parse_error_count=sum(self.parse_errors.values()))
-        if not self.state_fresh('pointing'):
+                                             if finite(position_stamp) and selected_fusion else None)
+        if not pointing_fresh:
             for key in ('x_m', 'y_m', 'z_m', 'speed_m_s', 'nearest_surface_m', 'control_state_source',
                         'position_stamp', 'position_source_age_s', 'position_observed',
                         'last_observation_stamp', 'last_observation_age_s', 'surface_stamp', 'surface_age_s',
                         'selected_fusion_accepted', 'selected_fusion_current_valid',
                         'lidar_minus_fused_stamp_s', 'arm_control_state_source'):
                 row[key] = None
-        if self.static_flight_mode:
-            mission = self.packets.get('static_status', {}) if self.state_fresh('static_status') else {}
-            estimate = self.packets.get('static_estimate', {}) if self.state_fresh('static_estimate') else {}
-            coordinate = mission.get('target_world') if mission.get('coordinate_valid') else None
-            ned = mission.get('target_ned') if mission.get('coordinate_valid') else None
-            position = mission.get('position_world')
-            row.update(static_phase=mission.get('phase'), target_id=1 if vector(coordinate) else None,
-                       state=mission.get('phase'), mode='static_flight',
-                       status_stamp=mission.get('stamp'), takeoff_height_m=mission.get('takeoff_height_m'),
-                       flight_tracking_error_m=mission.get('tracking_error_m'),
-                       camera_centered=mission.get('camera_centered'),
-                       camera_alignment_error_deg=mission.get('camera_alignment_error_deg'),
-                       gimbal_tracking=mission.get('gimbal_tracking'))
-            row.update(nearest_surface_m=estimate.get('nearest_distance_m') if estimate.get('valid') is True else None,
-                       surface_stamp=estimate.get('stamp') if estimate.get('valid') is True else None,
-                       surface_age_s=source_age(row['sim_stamp'],estimate.get('stamp')) if estimate.get('valid') is True else None)
-            for values, keys in ((coordinate, ('x_m', 'y_m', 'z_m')),
-                                 (ned, ('ned_x_m', 'ned_y_m', 'ned_z_m')),
-                                 (position, ('drone_x_m', 'drone_y_m', 'drone_z_m'))):
-                row.update({key: values[index] if vector(values) else None for index, key in enumerate(keys)})
         return row
 
 
@@ -825,7 +1065,7 @@ class WorldPlot(QtWidgets.QWidget):
     def __init__(self):
         super().__init__()
         self.setMinimumSize(300, 135)
-        self.setAccessibleName('월드 좌표 XY 궤적, 20·40·60미터 거리 눈금')
+        self.setAccessibleName('월드 좌표 XY 궤적, 눈금 단위 미터')
         self.history, self.tracks, self.selected = {}, [], None
         self.yaw = None
         self.prediction, self.arm = None, {}
@@ -833,31 +1073,63 @@ class WorldPlot(QtWidgets.QWidget):
         self.flight_path_display = False
         self.static_flight_display = False
         self.actual_path = []
+        self._static_xy = None
         self.setToolTip('황색 점선: 계획 경로 · 마름모: 목표점.\n'
                         'XY 투영만 표시하므로 수직 상승·고도·충돌 안전을 판단할 수 없습니다. '
                         '만료된 경로는 지우며 비행 명령은 보내지 않습니다.')
         self.stale = True
+
+    def refresh_static_xy(self):
+        """모의 XY 탭의 같은 궤적만 생략한다. 노출·크기 변경은 Qt가 다시 그린다."""
+        if not self.isVisible():
+            self._static_xy = None
+            return
+        # 정적 모드는 관측점 1개다. 내부 점을 바꾼 같은 길이의 경로도 구분한다.
+        signature = (self.stale, self.yaw, tuple(self.tracks[0]['position']) if self.tracks else (),
+                     tuple(self.observation_goal or ()), tuple(map(tuple, self.observation_path)),
+                     tuple(map(tuple, self.actual_path)))
+        if signature != self._static_xy:
+            self._static_xy = signature
+            self.update()
+
+    def grid_step(self):
+        """원점과 축 비율을 고정하고 긴 모의 비행 경로에만 눈금을 넓힌다."""
+        if not self.static_flight_display:
+            return 20
+        extent = 60.
+        for path in (self.observation_path, self.actual_path):
+            for x, y, _ in path:
+                extent = max(extent, abs(x), abs(y))
+        if self.observation_goal:
+            extent = max(extent, *map(abs, self.observation_goal[:2]))
+        for track in self.tracks:
+            extent = max(extent, *map(abs, track['position'][:2]))
+        return 10*math.ceil(extent/30)
 
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing)
         painter.fillRect(self.rect(), QtGui.QColor('#202833'))
         width, height = self.width(), self.height()
-        center = QtCore.QPointF(width/2, height/2)
-        scale = min(width-55, height-48)/140
+        step = self.grid_step()
+        span = 3.25*step
+        cx, cy = width/2, height/2 - (9 if self.static_flight_display else 0)
+        center = QtCore.QPointF(cx, cy)
+        scale = min(width-55, height-(74 if self.static_flight_display else 48))/(7*step)
         def point(x, y):
-            return QtCore.QPointF(center.x()+x*scale, center.y()-y*scale)
+            return QtCore.QPointF(cx+x*scale, cy-y*scale)
         painter.setPen(QtGui.QPen(QtGui.QColor('#354252'), 1, QtCore.Qt.DotLine))
-        for coordinate in range(-60, 61, 20):
-            painter.drawLine(point(-65, coordinate), point(65, coordinate))
-            painter.drawLine(point(coordinate, -65), point(coordinate, 65))
+        for coordinate in range(-3*step, 3*step+1, step):
+            painter.drawLine(point(-span, coordinate), point(span, coordinate))
+            painter.drawLine(point(coordinate, -span), point(coordinate, span))
         painter.setPen(QtGui.QPen(QtGui.QColor('#8293a8'), 1))
         # 작은 화면에서는 눈금 글자만 줄이고 월드 범위는 유지한다.
-        for coordinate in ((-40, 40) if scale < 1.2 else (-60, -40, -20, 20, 40, 60)):
+        for tick in ((-2, 2) if scale*step < (32 if step > 20 else 24) else (-3, -2, -1, 1, 2, 3)):
+            coordinate = tick*step
             painter.drawText(point(coordinate, 0)+QtCore.QPointF(2, 14), str(coordinate))
             painter.drawText(point(0, coordinate)+QtCore.QPointF(4, -2), str(coordinate))
-        painter.drawLine(point(-65, 0), point(65, 0))
-        painter.drawLine(point(0, -65), point(0, 65))
+        painter.drawLine(point(-span, 0), point(span, 0))
+        painter.drawLine(point(0, -span), point(0, span))
         painter.setPen(QtGui.QColor('#a9b7c6'))
         painter.drawText(12, 20, 'World XY   /   계획 · 실제 비행' if self.static_flight_display else 'World XY   /   최근 15초')
         painter.drawText(width-36, int(center.y()-7), '+X')
@@ -897,7 +1169,7 @@ class WorldPlot(QtWidgets.QWidget):
             painter.setBrush(QtCore.Qt.NoBrush)
             path = QtGui.QPainterPath()
             for index, position in enumerate(self.observation_path):
-                (path.moveTo if index == 0 else path.lineTo)(point(*position[:2]))
+                (path.moveTo if index == 0 else path.lineTo)(point(position[0], position[1]))
             painter.drawPath(path)
             p = point(*self.observation_goal[:2])
             painter.drawPolygon(QtGui.QPolygonF([p+QtCore.QPointF(x, y)
@@ -908,7 +1180,7 @@ class WorldPlot(QtWidgets.QWidget):
             painter.setPen(QtGui.QPen(QtGui.QColor('#69b1ff'), 2))
             path = QtGui.QPainterPath()
             for index, position in enumerate(self.actual_path):
-                (path.moveTo if index == 0 else path.lineTo)(point(*position[:2]))
+                (path.moveTo if index == 0 else path.lineTo)(point(position[0], position[1]))
             painter.drawPath(path)
         if self.stale:
             painter.setPen(QtGui.QColor('#f0c674'))
@@ -919,14 +1191,31 @@ class WorldPlot(QtWidgets.QWidget):
                              '● 관측  ○ 예측   × 미래점'+('   주황 점선: 막대 방향' if self.arm else ''))
 
 
+def path_canvas(size, background):
+    from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
+    from matplotlib.figure import Figure
+
+    def align_pixels(event):
+        # Qt 픽셀을 인치로 바꿨다가 되돌릴 때 870이 869.999…가 되면
+        # Agg가 끝 한 줄을 버린다. 정수 바로 아래의 반올림 오차만 보정한다.
+        figure = event.canvas.figure
+        inches = tuple(figure.get_size_inches())
+        aligned = tuple(math.nextafter(length, math.inf) if math.nextafter(px, math.inf) == round(px) else length
+                        for length, px in zip(inches, figure.bbox.size))
+        if aligned != inches:
+            figure.set_size_inches(aligned, forward=False)
+
+    canvas = FigureCanvasQTAgg(Figure(figsize=size, facecolor=background))
+    canvas.mpl_connect('resize_event', align_pixels)
+    return canvas
+
+
 class FlightPath3D(QtWidgets.QWidget):
     """World XYZ display only; interaction never publishes a flight command."""
     def __init__(self):
         super().__init__()
-        from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
-        from matplotlib.figure import Figure
         self.setObjectName('flightPath3D')
-        self.canvas = FigureCanvasQTAgg(Figure(figsize=(6, 4), facecolor='#202833'))
+        self.canvas = path_canvas((6, 4), '#202833')
         self.canvas.setMinimumSize(220, 140)
         self.canvas.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Expanding)
         self.axes = self.canvas.figure.add_subplot(111, projection='3d', facecolor='#202833')
@@ -938,7 +1227,7 @@ class FlightPath3D(QtWidgets.QWidget):
             axis.pane.set_edgecolor('#48586b')
         self.plan_line, = self.axes.plot([], [], [], '--', color='#edbd63', label='Planned path', linewidth=1.8)
         self.actual_line, = self.axes.plot([], [], [], color='#69b1ff', label='Actual flight', linewidth=2)
-        self.takeoff_line, = self.axes.plot([], [], [], ':', color='#72d6aa', label='3 m vertical takeoff')
+        self.takeoff_line, = self.axes.plot([], [], [], ':', color='#72d6aa', label='Vertical takeoff')
         self.target_marker, = self.axes.plot([], [], [], 'x', color='#ff8c91', label='Sensor surface', markersize=7)
         self.goal_marker, = self.axes.plot([], [], [], 'D', color='#72d6aa', label='Planned goal', markersize=5)
         legend = self.axes.legend(loc='upper center', bbox_to_anchor=(.5, 1.04), ncol=3, fontsize=7.5,
@@ -1080,14 +1369,44 @@ class MetricCard(QtWidgets.QFrame):
         tone(self.value, state)
 
 
+def camera_pixmap(msg, mirror=False):
+    """ROS 버퍼를 변환 중에만 참조하고, 화면에 필요한 픽스맵만 유지한다."""
+    formats = {'bgr8': (3, QtGui.QImage.Format_BGR888),
+               'rgb8': (3, QtGui.QImage.Format_RGB888),
+               'mono8': (1, QtGui.QImage.Format_Grayscale8)}
+    channels, fmt = formats.get(msg.encoding, (0, None))
+    if (not channels or not 0 < msg.width <= 8192 or not 0 < msg.height <= 8192
+            or msg.step < msg.width*channels or len(msg.data) < msg.step*msg.height):
+        raise ValueError('지원하지 않는 영상 형식 또는 크기')
+    image = QtGui.QImage(memoryview(msg.data), msg.width, msg.height, msg.step, fmt)
+    if mirror:
+        image = image.mirrored(True, False)
+    return QtGui.QPixmap.fromImage(image)
+
+
+class DashboardExecutor(SingleThreadedExecutor):
+    """Humble은 준비된 콜백 묶음의 끝에서도 한 번 타임아웃을 알린다."""
+    empty_polls = 0
+
+    def wait_for_ready_callbacks(self, *args, **kwargs):
+        try:
+            ready = super().wait_for_ready_callbacks(*args, **kwargs)
+        except TimeoutException:
+            self.empty_polls += 1
+            raise
+        self.empty_polls = 0
+        return ready
+
+
 class Dashboard(QtWidgets.QMainWindow):
     def __init__(self, node, start_timer=True):
         super().__init__()
         self.node = node
-        self.executor = SingleThreadedExecutor(context=node.context)
+        self.executor = DashboardExecutor(context=node.context)
         self.executor.add_node(node)
-        self.last_image_sequence = -1
         self.rendered_image = None
+        self.rendered_received_ns = None
+        self._preview_key = self._preview_scaled = self._preview_mirror = None
         self.lock_box_drawn = False
         self.last_csv_write = -math.inf
         self.pixmap = None
@@ -1186,6 +1505,7 @@ class Dashboard(QtWidgets.QMainWindow):
             health.addWidget(label)
         health.addStretch()
         self.record_badge = QtWidgets.QLabel('UI 기록 대기')
+        self._recording_display = None
         self.record_badge.setProperty('role', 'badge')
         health.addWidget(self.record_badge)
         layout.addLayout(health)
@@ -1404,7 +1724,7 @@ class Dashboard(QtWidgets.QMainWindow):
         layout.addWidget(self.command_label)
         self.static_buttons = {}
         if node.static_flight_mode:
-            title.setText('JOL / 정적 물체 · 3m 이륙 / 스플라인 시험')
+            title.setText('JOL / 정적 물체 · 수직 이륙 / 스플라인 시험')
             self.setWindowTitle('NUB · 30cm 풍선 / 카메라 단독 스플라인 비행')
             for widget in (self.stop_button, self.resume_button, self.target_input, self.select_button,
                            self.arm_feedback, self.prediction_label):
@@ -1423,7 +1743,7 @@ class Dashboard(QtWidgets.QMainWindow):
                 button.clicked.connect(lambda checked=False, action=action: self.command('static_'+action))
                 commands.insertWidget(index, button)
                 self.static_buttons['static_'+action] = button
-            self.static_buttons['static_launch'].setToolTip('최신 좌표·락·계획·제어기 준비가 모두 확인되면 3m 이륙과 경로 추종을 시작합니다.')
+            self.static_buttons['static_launch'].setToolTip('최신 좌표·락·계획·제어기 준비가 모두 확인되면 수직 이륙과 경로 추종을 시작합니다.')
             self.static_buttons['static_abort'].setToolTip('비행 제어기에 중단·착륙을 요청합니다. 실제 상태 전이로 완료를 확인합니다.')
             self.static_buttons['static_reset'].setToolTip('최신 자기 위치·속도로 지상 정지를 확인한 뒤 초기화합니다. PX4는 착륙·시동 해제도 확인합니다.')
             self.resume_button.clicked.disconnect()
@@ -1437,7 +1757,8 @@ class Dashboard(QtWidgets.QMainWindow):
             self.plot.static_flight_display = True
             self.tabs.setTabText(1, '정적 물체 · World / NED')
             self.tabs.setTabText(3, '스플라인 비행')
-            self.speed_card.layout().itemAt(0).widget().setText('계획 / 추종 오차')
+            self.speed_card.setToolTip('경로 횡오차는 현재 진행 구간에 투영한 3차원 거리입니다.\n'
+                                       '기준점 거리는 위치 측정 시각의 명령 기준점까지 잰 값으로 선행 거리를 포함할 수 있습니다.')
             self.distance_card.layout().itemAt(0).widget().setText('드론 현재 상대 고도')
             self.observation_card.layout().itemAt(0).widget().setText('비행 제어 상태')
             self.observation_card.detail.setWordWrap(True)
@@ -1465,9 +1786,12 @@ class Dashboard(QtWidgets.QMainWindow):
                      'hold':'목표점 정지','landing':'착륙','abort_landing':'중단 후 착륙','complete':'비행 완료','aborted':'비행 중단'}.get(flight.get('phase'),'상태 확인')
             self.preview_button.setEnabled(False)
             self.observer_policy.setText('Gazebo 시험 비행\n동적 충돌: 미검증')
-            self.observer_summary.setText(phase+('' if fresh else ' · 통신 / 원본 시각 확인')+
+            if not fresh:
+                phase = '현재 비행 상태 미확인 · 통신 / 원본 시각 확인\n마지막 보고 · '+phase
+            self.observer_summary.setText(phase+
                 f"\nID {flight.get('target_id', '—')} · 추종 오차 {number(flight.get('tracking_error_m'), 3)} m")
             tone(self.observer_summary, 'good' if fresh and flight.get('phase')=='complete' else 'neutral' if fresh else 'warning')
+            tone(self.observer_detail, 'neutral' if fresh else 'warning')
             valid = fresh and flight.get('phase') not in ('waiting_for_fusion','aborted') and bool(flight_plan)
             self.plot.observation_path = [row['position'] for row in flight_plan.get('samples', [])] if valid else []
             self.plot.observation_goal = flight_plan.get('goal') if valid else None
@@ -1559,14 +1883,15 @@ class Dashboard(QtWidgets.QMainWindow):
 
     def refresh_static_flight(self, now):
         node = self.node
-        fresh = node.state_fresh('static_status')
+        fresh = node.display_fresh('static_status')
         status = node.packets.get('static_status', {}) if fresh else {}
         phase = status.get('phase')
-        phase_text = STATIC_PHASES.get(phase, '비행 상태 미수신 / 원본 시각 확인')
+        phase_text, phase_tone, card_override = static_phase_display(status, node.simulation_display)
         for action, button in self.static_buttons.items():
             button.setEnabled(node.static_action_allowed(action) and node.control_clients[action].service_is_ready())
         block_reason = node.static_launch_block_reason()
-        self.observer_summary.setText(phase_text+'\n'+(
+        self.observer_summary.setText(phase_text if card_override else phase_text+'\n'+(
+            'FC 연결과 수신값을 확인하세요' if fresh and phase_tone == 'warning' else
             '도달점 위치 유지 중 · 비행 중단으로 착륙' if phase == 'arrived' else
             '발사 버튼 잠금 · 비행 진행 상태 확인' if phase in STATIC_ACTIVE else
             '발사 대기 · '+block_reason if block_reason else
@@ -1578,29 +1903,28 @@ class Dashboard(QtWidgets.QMainWindow):
             'camera_search':'카메라로 풍선 탐색 중', 'lidar_search':'LiDAR에서 물체 후보 탐색 중', 'slewing':'짐벌 선회·고각 이동 중',
             'yaw_slew':'짐벌 우측 선회 중 · 실제 각도 확인', 'pitch_slew':'선회 완료 · 표적 높이로 상향 중',
             'visual_centering':'영상 검출 · 중심 정렬 중','ready':'영상 정렬·카메라 좌표 확인'}.get(acquisition.get('stage'))
-        if sequence_text and phase not in STATIC_ACTIVE and not status.get('locked'):
+        if sequence_text and not card_override and phase not in STATIC_ACTIVE and not status.get('locked'):
             self.observer_summary.setText(sequence_text+'\n'+phase_text)
-        tone(self.observer_summary, 'good' if phase == 'arrived' else 'neutral' if fresh else 'warning')
+        tone(self.observer_summary, phase_tone)
         backend_kind = status.get('flight_backend')
-        backend = ('PX4 · MAVROS · 20cm 테일시터(가정)' if status.get('aircraft_type') == 'tailsitter20cm_reference' else
-                   'PX4 · MAVROS · Iris 대리 모델' if backend_kind == 'mavros_px4' else 'Gazebo · native 제어'
-                   if backend_kind == 'native' or status.get('own_pose_source') == 'ideal_gazebo_self_odometry'
-                   else 'Gazebo · 제어 상태 대기')
-        operation = ('비행 상태: '+phase_text if phase in STATIC_ACTIVE else
+        backend = static_backend_text(status)
+        operation = ('비행 상태: '+phase_text if card_override or phase in STATIC_ACTIVE else
                      '발사 준비: '+('완료' if self.static_buttons['static_launch'].isEnabled() else '대기'))
         self.observer_policy.setText(backend+'\n'+(
             static_autopilot_text(status)+'\n' if backend_kind == 'mavros_px4' else '')+operation)
-        tone(self.observer_policy, 'good' if self.static_buttons['static_launch'].isEnabled() else 'neutral')
+        tone(self.observer_policy, 'warning' if phase_tone == 'warning' else
+             'good' if self.static_buttons['static_launch'].isEnabled() else 'neutral')
         plan = node.packets.get('static_plan', {})
         valid = fresh and status.get('plan_ready') is True and plan.get('valid') is True
         self.plot.flight_path_display = True
         self.plot.observation_path = [row['position'] for row in plan.get('samples', [])] if valid else []
         self.plot.observation_goal = plan.get('goal') if valid else None
+        reference, cross_track = flight_distances(status)
         self.observer_detail.setText(phase_text+f"\n상태 ROS {number(status.get('stamp'))} · {status.get('reason', '')}\n"
-            f"초기 수직 이륙 목표 {number(status.get('takeoff_height', 3.))} m · 현재 출발점 대비 고도 {number(status.get('takeoff_height_m'), 3)} m\n"
-            f"계획 시간 {number(plan.get('duration_s')) if valid else '—'} s · 추종 오차 {number(status.get('tracking_error_m'), 3)} m\n"
+            f"초기 수직 이륙 목표 {number(status.get('takeoff_height'))} m · 현재 출발점 대비 고도 {number(status.get('takeoff_height_m'), 3)} m\n"
+            f"계획 시간 {number(plan.get('duration_s')) if valid else '—'} s · 경로 횡오차 {number(cross_track, 3)} m · 기준점 거리 {number(reference, 3)} m\n"
             f"물체 표면까지 {number(status.get('target_surface_distance_m'), 3)} m · 도달 여유 {number(status.get('standoff_m'))} m\n"
-            f"제어: {status.get('feedback_controller', '수신 대기')}\n측위: {status.get('own_pose_source', '수신 대기')}\n"
+            f"제어: {status.get('feedback_controller', '수신 대기')}\n측위: {status.get('own_pose_source') or '미수신'}\n"
             '미리보기는 위치를 바꾸지 않습니다. 발사는 NED 제어기 경로 명령을 요청합니다.\n'
             '황색 점선: 계획 / 파란 실선: 실제 비행. 메인 3D 보기에서 회전·확대하거나 XY 투영으로 전환하세요.')
 
@@ -1617,7 +1941,7 @@ class Dashboard(QtWidgets.QMainWindow):
         deadline = time.monotonic()+.005
         for _ in range(8):
             self.executor.spin_once(timeout_sec=0.)
-            if time.monotonic() >= deadline:
+            if self.executor.empty_polls >= 2 or time.monotonic() >= deadline:
                 break
         self.node.poll_command()
 
@@ -1641,9 +1965,55 @@ class Dashboard(QtWidgets.QMainWindow):
         node = self.node
         node.poll_command()
         row = node.snapshot()
+        camera = node.packets.get('camera', {})
+        self.clock_label.setText(f"ROS {number(row['sim_stamp'], 2)} s")
+        self.render_image()
+        image_current = (self.pixmap is not None and node.fresh('image') and finite(row['image_exposure_age_s'])
+                         and -.05 <= row['image_exposure_age_s'] <= node.stale_timeout)
+        image_health = self.health_labels['image']
+        if self._preview_format_error:
+            image_health.setText('○  영상 형식 오류')
+        elif image_current:
+            image_health.setText('●  영상 수신 중')
+        else:
+            image_health.setText('○  영상 수신 · 과거 노출' if node.fresh('image') else '○  영상 수신 대기 / 두절')
+        tone(image_health, 'good' if image_current else 'neutral')
+        pending = node.pending is not None
+        for widget in (self.stop_button, self.resume_button, self.select_button, self.target_input):
+            widget.setEnabled(not pending)
+        self.command_label.setText(node.command_message+f" · 입력 파싱 오류 {row['parse_error_count']}건"+
+                                   (' · 최근 '+node.last_error if node.last_error else ''))
+        tone(self.command_label, 'error' if row['parse_error_count'] else node.command_tone)
+        self.refresh_observation(row['sim_stamp'])
+        self.camera_status.setToolTip('노드 수신은 카메라 처리 콜백에 도착한 영상 수입니다. '
+            '원본 rosbag의 영상 수와 같다고 가정하지 않습니다. 거부·제외 사유별 계수는 원시 telemetry에 기록됩니다.')
+        self.health_labels['camera'].setToolTip(
+            f"상태: {camera.get('health_reason', '미수신')} · "
+            f"영상 수신 후 {number(camera.get('image_wall_age_s'))}s / "
+            f"추론 완료 후 {number(camera.get('result_wall_age_s'))}s. "
+            '처리 준비는 검출 성공이나 기종 검증을 뜻하지 않습니다.')
+        tone(self.camera_summary, 'neutral' if image_current else 'warning')
+        tone(self.world_summary, 'neutral' if node.fresh('tracks') else 'warning')
+        self.plot.yaw = row['yaw_deg']
+        if node.static_flight_mode:
+            self.refresh_static_readouts(row)
+        else:
+            self._refresh_tracking_readouts(row, camera, image_current)
+        if node.simulation_display:
+            self.plot.refresh_static_xy()
+        else:
+            self.plot.update()
+        now = row['monotonic_ns']
+        if now-self.last_csv_write >= 100_000_000:
+            node.recorder.write('selected_target.csv', row)
+            self.last_csv_write = now
+        self.refresh_recording()
+
+    def _refresh_tracking_readouts(self, row, camera, image_current):
+        """LiDAR track list and feedback used only by the original tracking view."""
+        node = self.node
         status = node.packets.get('pointing', {})
         packet = node.packets.get('tracks', {})
-        camera = node.packets.get('camera', {})
         active = node.state_fresh('pointing')
         mode = {'background': '배경 학습 · 상향 20° 회전', 'patrol': '360° 순찰 · 상향 20°',
                 'tracking': '객체 추적', 'hold': '상태 대기 / 유지'}.get(status.get('mode'), '상태 확인 중')
@@ -1653,14 +2023,10 @@ class Dashboard(QtWidgets.QMainWindow):
             mode += ' · '+('정렬 유지' if aligned else '선회 중' if measured else '정렬 확인 중')
         self.mode_label.setText(mode if active else '통신 / 원본 시각 확인 · 제어 상태 미확인')
         tone(self.mode_label, 'good' if active and status.get('mode') == 'tracking' and aligned else 'warning')
-        self.clock_label.setText(f"ROS {number(row['sim_stamp'], 2)} s")
-        image_current = (node.fresh('image') and finite(row['image_exposure_age_s'])
-                         and -.05 <= row['image_exposure_age_s'] <= node.stale_timeout)
         health = {
             'tracks': ('LiDAR 통신 수신 · 상태 갱신' if node.state_fresh('tracks') else
                        'LiDAR 통신 수신 · 원본 시각 확인' if node.fresh('tracks') else 'LiDAR 수신 대기 / 두절', node.state_fresh('tracks')),
             'camera': ('YOLO 상태 대기' if not camera else 'YOLO 처리 준비' if row['yolo_ready'] else 'YOLO 준비 미확인 / 오류', bool(row['yolo_ready'])),
-            'image': ('영상 수신 중' if image_current else '영상 수신 · 과거 노출' if node.fresh('image') else '영상 수신 대기 / 두절', image_current),
             'background': ('배경 준비' if node.background_ready else '배경 학습 대기', node.background_ready is True),
         }
         for key, (text, ready) in health.items():
@@ -1674,13 +2040,6 @@ class Dashboard(QtWidgets.QMainWindow):
             f"제어 상태 ROS {number(row['status_stamp'])} s / 나이 {number(row['control_status_age_s'])} s · "
             f"LiDAR 통신 {'수신 중' if row['tracks_communication_fresh'] else '대기 / 두절'} · "
             f"최신 LiDAR 상태 ROS {number(row['track_stamp'])} s / {measurement_age_text(row['track_source_age_s'], '갱신')}")
-        pending = node.pending is not None
-        for widget in (self.stop_button, self.resume_button, self.select_button, self.target_input):
-            widget.setEnabled(not pending)
-        self.command_label.setText(node.command_message+f" · 입력 파싱 오류 {row['parse_error_count']}건"+
-                                   (' · 최근 '+node.last_error if node.last_error else ''))
-        tone(self.command_label, 'error' if row['parse_error_count'] else node.command_tone)
-        self.refresh_observation(row['sim_stamp'])
         target = row['target_id']
         observation = '관측' if row['position_observed'] is True else '예측' if row['position_observed'] is False else '미확인'
         state_tone = ('good' if row['position_observed'] is True and finite(row['last_observation_age_s'])
@@ -1737,7 +2096,6 @@ class Dashboard(QtWidgets.QMainWindow):
         self.prediction_label.setToolTip('World XYZ. 칼만 예측 시간: +'+
             number(status.get('prediction', {}).get('horizon_s'), 2)+' s / 포탑 +'+
             number(status.get('turret_prediction', {}).get('horizon_s'), 2)+' s.')
-        self.render_image()
         yolo = ('상태 대기' if not camera else '처리 준비' if row['yolo_ready'] else
                 '대기 / 오류' if node.state_fresh('camera') else '통신 / 원본 시각 확인')
         self.camera_status.setText(f"YOLO {yolo} · NN 검출 {number(row['detection_count'], 0)}개 "
@@ -1761,13 +2119,6 @@ class Dashboard(QtWidgets.QMainWindow):
                 f"대기 제외 {number(counters.get('queue_dropped'), 0)} / "
                 f"추론 실패 {number(counters.get('inference_failed'), 0)} / "
                 f"결과 폐기 {number(counters.get('result_discarded'), 0)}")
-        self.camera_status.setToolTip('노드 수신은 카메라 처리 콜백에 도착한 영상 수입니다. '
-            '원본 rosbag의 영상 수와 같다고 가정하지 않습니다. 거부·제외 사유별 계수는 원시 telemetry에 기록됩니다.')
-        self.health_labels['camera'].setToolTip(
-            f"상태: {camera.get('health_reason', '미수신')} · "
-            f"영상 수신 후 {number(camera.get('image_wall_age_s'))}s / "
-            f"추론 완료 후 {number(camera.get('result_wall_age_s'))}s. "
-            '처리 준비는 검출 성공이나 기종 검증을 뜻하지 않습니다.')
         image_state = '영상 수신 중' if image_current else '과거 영상 / 수신 시각 확인'
         if self.pixmap is None:
             image_state = '영상 없음 / 수신 대기'
@@ -1775,7 +2126,6 @@ class Dashboard(QtWidgets.QMainWindow):
             f"{image_state} · {measurement_age_text(row['image_exposure_age_s'], '노출')}\n"
             f"NN 검출 {number(row['detection_count'], 0)}개 · {number(camera.get('inference_ms'), 1)} ms 추론 "
             f"· 검출 나이 {number(row['detection_age_s'])} s")
-        tone(self.camera_summary, 'neutral' if image_current and self.pixmap is not None else 'warning')
         tracks = packet.get('tracks', [])
         fusion = node.fusion_packet()
         fused_by_id = {t['id']: t for t in fusion.get('tracks', [])}
@@ -1793,7 +2143,6 @@ class Dashboard(QtWidgets.QMainWindow):
         self.tabs.setTabText(0, f'트랙 목록  {count}')
         self.world_summary.setText(f"트랙 {count}개 · {measurement_age_text(row['track_source_age_s'], '상태 갱신')}\n"
             f"yaw {number(row['yaw_deg'], 1)}° / 고각 {number(row['elevation_deg'], 1)}° · 자동 획득 {auto_text if active else '미확인'}")
-        tone(self.world_summary, 'neutral' if node.fresh('tracks') else 'warning')
         for index, track in enumerate(tracks):
             fused = fused_by_id.get(track['id'], {})
             label = fused.get('class_name', '—')
@@ -1821,63 +2170,72 @@ class Dashboard(QtWidgets.QMainWindow):
                 self.table.setItem(index, column, item)
             self.table.setRowHeight(index, 48)
         self.plot.history, self.plot.tracks, self.plot.selected = node.history, tracks, target
-        self.plot.yaw, self.plot.stale = row['yaw_deg'], not node.state_fresh('tracks')
+        self.plot.stale = not node.state_fresh('tracks')
         self.plot.prediction = predicted
         self.plot.arm = status.get('arm', {}) if active else {}
-        if node.static_flight_mode:
-            self.refresh_static_readouts(row)
-        self.plot.update()
-        now = row['monotonic_ns']
-        if now-self.last_csv_write >= 100_000_000:
-            node.recorder.write('selected_target.csv', row)
-            self.last_csv_write = now
-        self.refresh_recording()
+
+    def _recording_status(self, recorder):
+        tip = ('UI CSV/JSONL 기록입니다. 원시 rosbag 녹화와 별개입니다.\n' +
+               (str(recorder.directory) if recorder.active else '실험 기록 탭에서 저장 위치를 설정합니다.'))
+        if recorder.error:
+            return 'UI 기록 오류 · 실험 기록 탭 확인', '기록 오류 · '+recorder.error, tip, 'error'
+        badge = '●  UI 기록 중' if recorder.active else '○  UI 기록 대기'
+        text = f'기록 중 · {recorder.directory} · {recorder.rows}행' if recorder.active else '기록 대기'
+        return badge, text+' · JSONL / CSV · 원시 rosbag은 별도 녹화', tip, 'good' if recorder.active else 'neutral'
 
     def refresh_recording(self):
         """Shared recorder state for flight and sensor-only dashboards."""
         recorder = self.node.recorder
+        badge, detail, tip, state = self._recording_status(recorder)
+        # Only the detail line changes with every newly logged row.
+        if self.record_label.text() != detail:
+            self.record_label.setText(detail)
+        display = recorder.active, state, badge, tip
+        if display == self._recording_display:
+            return
+        self._recording_display = display
         self.record_button.setText('UI 기록 종료' if recorder.active else 'UI 기록 시작')
         tone(self.record_button, 'warning' if recorder.active else 'neutral')
-        self.record_badge.setText('●  UI 기록 중' if recorder.active else '○  UI 기록 대기')
-        self.record_badge.setToolTip('UI CSV/JSONL 기록입니다. 원시 rosbag 녹화와 별개입니다.\n'+
-            (str(recorder.directory) if recorder.active else '실험 기록 탭에서 저장 위치를 설정합니다.'))
-        tone(self.record_badge, 'good' if recorder.active else 'neutral')
+        self.record_badge.setText(badge)
+        self.record_badge.setToolTip(tip)
+        tone(self.record_badge, state)
         self.directory_input.setEnabled(not recorder.active)
         self.directory_button.setEnabled(not recorder.active)
-        if recorder.error:
-            self.record_badge.setText('UI 기록 오류 · 실험 기록 탭 확인')
-            tone(self.record_badge, 'error')
-            self.record_label.setText('기록 오류 · '+recorder.error)
-            self.record_label.setStyleSheet('color:#ff8c91;')
-        else:
-            text = f'기록 중 · {recorder.directory} · {recorder.rows}행' if recorder.active else '기록 대기'
-            self.record_label.setText(text+' · JSONL / CSV · 원시 rosbag은 별도 녹화')
-            self.record_label.setStyleSheet('color:#c8d4e1;')
+        self.record_label.setStyleSheet('color:#ff8c91;' if state == 'error' else 'color:#c8d4e1;')
+
     def refresh_static_readouts(self, row):
         """단일 정적 센서 좌표와 실제 드론 궤적만 표시한다. 정답 좌표는 구독하지 않는다."""
         node = self.node
-        fresh = node.state_fresh('static_status')
+        fresh = node.display_fresh('static_status')
         mission = node.packets.get('static_status', {}) if fresh else {}
-        estimate = node.packets.get('static_estimate', {}) if node.state_fresh('static_estimate') else {}
+        estimate = node.packets.get('static_estimate', {}) if node.display_fresh('static_estimate') else {}
         world = mission.get('target_world') if mission.get('coordinate_valid') else None
         ned = mission.get('target_ned') if mission.get('coordinate_valid') else None
         phase = mission.get('phase')
-        text = STATIC_PHASES.get(phase, '비행 상태 미수신 / 원본 시각 확인')
+        text, phase_tone, card_override = static_phase_display(mission, node.simulation_display)
         self.mode_label.setText(text)
-        tone(self.mode_label, 'good' if phase == 'arrived' else 'neutral' if fresh else 'warning')
+        tone(self.mode_label, phase_tone)
         self.target_card.update_value('정적 물체 1' if vector(world) else '—',
                                      '좌표 락' if mission.get('locked') else '센서 좌표 확인' if vector(world) else '검출 / 좌표 대기')
-        self.speed_card.update_value(number(mission.get('tracking_error_m'), 3)+' m', '계획 대비 실제 위치 오차')
+        reference, cross_track = flight_distances(mission)
+        projected = 'path_cross_track_error_m' in mission
+        title = '경로 횡오차' if projected else '기준점 거리'
+        if self.speed_card.value.accessibleName() != title:
+            self.speed_card.layout().itemAt(0).widget().setText(title)
+            self.speed_card.value.setAccessibleName(title)
+        self.speed_card.update_value(number(cross_track if projected else reference, 3)+' m',
+                                     f'기준점 거리 {number(reference, 3)} m' if projected else '경로 횡오차 미수신')
         self.distance_card.update_value(number(mission.get('takeoff_height_m'), 3)+' m',
-                                        '출발 높이 기준 · 초기 수직 이륙 '+number(mission.get('takeoff_height', 3.))+' m 후 곡선 접근')
-        control_state = ('도달 유지' if phase == 'arrived' else '시동 중' if phase == 'arming' else
+                                        '출발 높이 기준 · 초기 수직 이륙 '+number(mission.get('takeoff_height'))+' m 후 곡선 접근')
+        control_state = card_override or ('상태 미확인' if fresh and phase_tone == 'warning' else
+                         '도달 유지' if phase == 'arrived' else '시동 중' if phase == 'arming' else
                          '착륙 중' if phase in ('abort_braking', 'abort_landing', 'autopilot_landing') else
                          '비행 중' if phase in STATIC_ACTIVE else
                          '준비' if self.static_buttons['static_launch'].isEnabled() else '대기')
         control_detail = (static_autopilot_text(mission) if mission.get('flight_backend') == 'mavros_px4' else
             '좌표 '+('유효' if vector(world) else '없음')+' / 제어기 '+('준비' if mission.get('controller_ready') else '대기'))
         self.observation_card.update_value(control_state, control_detail)
-        self.distance_card.setToolTip('현재 고도의 출발점 대비 차이입니다. 처음 3m를 수직 이륙한 뒤 곡선에서 목표 높이까지 더 상승합니다.')
+        self.distance_card.setToolTip('현재 고도의 출발점 대비 차이입니다. 초기 수직 이륙 목표는 최신 비행 상태에서 확인합니다.')
         self.observation_card.setToolTip('발사는 유효 좌표·락·계획·제어기와 최신 상태가 모두 준비됐을 때 가능합니다.')
         coordinates = lambda values: '('+', '.join(number(v, 3) for v in values)+')' if vector(values) else '—'
         self.target_label.setText('센서 추정 World XYZ '+coordinates(world)+' m\n제어 기준 NED XYZ '+coordinates(ned)+' m\n'+
@@ -1886,8 +2244,6 @@ class Dashboard(QtWidgets.QMainWindow):
             '드론→목표 중심 '+number(mission.get('target_surface_distance_m'),2)+' m / 도달점 오차 '+number(mission.get('arrival_error_m'),3)+' m\n'+
             f"락 {'확정' if mission.get('locked') else '해제'} · 측정 ROS {number(estimate.get('stamp'))} s")
         self.target_label.setToolTip('유효성은 최신 비행 상태의 coordinate_valid로 판정합니다. 락은 현재 센서 추정 좌표를 확정합니다.')
-        self.arm_feedback.hide()
-        self.prediction_label.hide()
         alignment_error = mission.get('camera_alignment_error_deg')
         tracking, centered = mission.get('gimbal_tracking'), mission.get('camera_centered')
         alignment_state = ('정렬 완료' if centered is True else '정렬 중' if centered is False else '정렬 미확인') \
@@ -1904,8 +2260,12 @@ class Dashboard(QtWidgets.QMainWindow):
             f"상태 ROS {number(mission.get('stamp'))} · 좌표 {mission.get('coordinate_valid', '미수신')} · "
             f"락 {mission.get('locked', '미수신')} · 경로 {mission.get('plan_ready', '미수신')} · 제어기 {mission.get('controller_ready', '미수신')}"+
             ('\n'+static_autopilot_text(mission) if mission.get('flight_backend') == 'mavros_px4' else ''))
+        age = row['image_exposure_age_s']
+        image_current = self.pixmap is not None and finite(age) and -.05 <= age <= node.stale_timeout and node.fresh('image')
+        held = vector(world) and mission.get('coordinate_mode') == 'locked_static_terminal'
+        paired = image_current and vector(world) and estimate.get('valid') is True and not held
         for key, label, ready in (('tracks', '카메라 크기 기반 좌표 수신', estimate.get('valid') is True),
-                                  ('camera', '물체 검출·센서 대응', vector(world)),
+                                  ('camera', '영상·좌표 수신', paired),
                                   ('background', '센서 좌표 유효', vector(world))):
             self.health_labels[key].setText(('●  ' if ready else '○  ')+label+('' if ready else ' · 대기'))
             tone(self.health_labels[key], 'good' if ready else 'neutral')
@@ -1914,59 +2274,78 @@ class Dashboard(QtWidgets.QMainWindow):
             '영상 노출 시각·카메라 보정·짐벌 TF를 반영합니다.\n'
             f"지름 {number(estimate.get('observed_diameter_px'),1)} px / 위치 최대 σ {number(estimate.get('maximum_position_std_m'),3)} m\n"
             '정확한 구형 지름 30cm 가정으로 중심을 추정합니다. 실물 크기·보정 검증 필요.')
-        self.camera_summary.setText('영상 '+('수신 중' if node.fresh('image') else '수신 대기 / 두절')+' · '+
+        self.camera_summary.setText('영상 '+('수신 중' if image_current else '수신 대기 / 두절')+' · '+
             measurement_age_text(row['image_exposure_age_s'], '노출')+'\n'+
-            ('풍선 검출·카메라 좌표 유효' if vector(world) else '물체 검출 / 센서 좌표 대기'))
+            ('좌표 유지 · 실시간 검출 미확인' if held else
+             '영상·센서 좌표 수신' if paired else '검출 상태 미확인'))
         self.world_summary.setText('정적 목표 '+coordinates(world)+' m\n황색: 계획 · 파란색: 실제 드론 궤적 / World XYZ [m]')
-        self.table.setRowCount(1 if vector(world) else 0)
-        self.tabs.setTabText(0, '정적 물체  1' if vector(world) else '정적 물체  —')
-        if vector(world):
+        rows = 1 if vector(world) else 0
+        if self.table.rowCount() != rows:
+            self.table.setRowCount(rows)
+        title = '정적 물체  1' if rows else '정적 물체  —'
+        if self.tabs.tabText(0) != title:
+            self.tabs.setTabText(0, title)
+        if rows:
             values = ['1', '락 확정' if mission.get('locked') else '좌표 확인',
                       *[number(v, 3) for v in world], '정적', number(row['nearest_surface_m'],2), '센서 대응']
             for column, value in enumerate(values):
-                self.table.setItem(0, column, QtWidgets.QTableWidgetItem(value))
+                cell = self.table.item(0, column)
+                if cell is None:
+                    self.table.setItem(0, column, QtWidgets.QTableWidgetItem(value))
+                elif cell.text() != value:
+                    cell.setText(value)
         self.plot.history, self.plot.arm, self.plot.prediction = {}, {}, None
         self.plot.tracks = [dict(id=1, position=world, observed=True)] if vector(world) else []
-        self.plot.selected, self.plot.stale = 1, not fresh
+        self.plot.selected = 1
+        self.plot.stale = not fresh or mission.get('own_pose_source', '') is None
         self.plot.actual_path = list(node.static_actual_path)
         plan = node.packets.get('static_plan', {})
         valid_plan = mission.get('plan_ready') is True and plan.get('valid') is True
-        self.flight_3d.set_path(plan if valid_plan else {}, node.static_actual_path, world, stale=not fresh)
-        self.flight_3d.summary.setToolTip('실제 궤적의 측위 출처: '+mission.get('own_pose_source', '미수신')+
+        self.flight_3d.set_path(plan if valid_plan else {}, node.static_actual_path, world, stale=self.plot.stale)
+        self.flight_3d.summary.setToolTip('실제 궤적의 측위 출처: '+(mission.get('own_pose_source') or '미수신')+
                                         '\n좌표축 눈금은 m이며 축별 표시 비율은 다릅니다.')
-        self.plot.setToolTip('황색 점선: 계획 / 파란 실선: 실제 드론 궤적 / 점: 센서 추정 목표.\n'
+        self.plot.setToolTip('황색 점선은 계획, 파란 실선은 기체 궤적, ●는 센서 추정점, ◇는 정지 계획점입니다.\n'
                              'XY 투영입니다. 수직 상승과 고도는 메인 3D 보기 또는 RViz에서 확인하세요.')
+
+    def scaled_camera_image(self, msg):
+        mirror = getattr(self.node, 'mirror_view', False)
+        if self.rendered_image is not msg or self.pixmap is None or self._preview_mirror != mirror:
+            self.pixmap = camera_pixmap(msg, mirror)
+            self.rendered_image, self._preview_mirror = msg, mirror
+            self.rendered_received_ns = self.node.image_received_ns(msg)
+        key = self.pixmap.cacheKey(), self.camera_label.size()
+        if key != self._preview_key:
+            self._preview_scaled = self.pixmap.scaled(key[1], QtCore.Qt.KeepAspectRatio,
+                                                      QtCore.Qt.FastTransformation)
+            self._preview_key = key
+        # QPainter가 그릴 때만 복사되어 이전 표시가 원본에 남지 않는다.
+        return QtGui.QPixmap(self._preview_scaled)
+
+    def _preview_frame(self):
+        return self.node.display_image()
+
+    def _clear_preview(self, text):
+        self.rendered_image = self.rendered_received_ns = self.pixmap = None
+        self._preview_key = self._preview_scaled = None
+        if self.camera_label.text() != text:
+            self.camera_label.setText(text)
 
     def render_image(self):
         node = self.node
+        self._preview_format_error = False
         self.lock_box_drawn = False
-        msg = node.display_image()
-        if msg is None and self.last_image_sequence != node.image_sequence:
-            self.pixmap = None
-            self.last_image_sequence = node.image_sequence
-            self.camera_label.setText('카메라 영상 수신 대기')
-        if msg is not None and (self.last_image_sequence != node.image_sequence or self.rendered_image is not msg):
-            channels = {'bgr8': 3, 'rgb8': 3, 'mono8': 1}
+        msg = self._preview_frame()
+        if msg is None:
+            self._clear_preview('영상 수신 대기 / 과거 프레임 숨김')
+        else:
             try:
-                if (msg.encoding not in channels or not 0 < msg.width <= 8192 or not 0 < msg.height <= 8192
-                        or msg.step < msg.width*channels[msg.encoding] or len(msg.data) < msg.step*msg.height):
-                    raise ValueError('unsupported or malformed image')
-                fmt = QtGui.QImage.Format_Grayscale8 if msg.encoding == 'mono8' else QtGui.QImage.Format_RGB888
-                image = QtGui.QImage(bytes(msg.data), msg.width, msg.height, msg.step, fmt).copy()
-                if msg.encoding == 'bgr8':
-                    image = image.rgbSwapped()
-                if getattr(node, 'mirror_view', False):
-                    image = image.mirrored(True, False)
-                self.pixmap = QtGui.QPixmap.fromImage(image)
-                self.last_image_sequence = node.image_sequence
-                self.rendered_image = msg
+                scaled = self.scaled_camera_image(msg)
             except (ValueError, TypeError) as error:
-                self.camera_label.setText('영상 형식 오류: '+str(error))
-                self.pixmap = None
-        if self.pixmap is not None:
-            scaled = self.pixmap.scaled(self.camera_label.size(), QtCore.Qt.KeepAspectRatio, QtCore.Qt.FastTransformation)
+                self._preview_format_error = True
+                self._clear_preview('영상 형식 오류: '+str(error))
+                return
             annotation = node.static_lock_annotation()
-            image_stamp = msg.header.stamp.sec+msg.header.stamp.nanosec*1e-9 if msg is not None else None
+            image_stamp = msg.header.stamp.sec+msg.header.stamp.nanosec*1e-9
             if annotation and finite(image_stamp) and abs(image_stamp-annotation['lock_bbox_stamp']) <= 1e-6:
                 x, y, w, h = annotation['lock_bbox']
                 size = annotation.get('detection_image_size')

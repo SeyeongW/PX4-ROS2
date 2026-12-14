@@ -1,4 +1,4 @@
-"""Real prepare CLI/receiver/UI over two PTYs; no USB, SSH, FC or flight IO."""
+"""Real prepare CLI/relay/UI over two PTYs; no USB, SSH, FC or flight IO."""
 import json
 import os
 from contextlib import closing
@@ -6,6 +6,7 @@ from pathlib import Path
 import select
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,11 +20,12 @@ from balloon_locator import station_prepare as prepare
 from test_hardware_ui import fixed_local_path, pump_until, screen
 
 
-# Only device identity/path and SSH transport are substituted. Profiling observes
-# the real Receiver after calls return; it cannot renew a lease or clear memory.
+# Substitute RF device paths and the absent FC, not the relay/Receiver behavior.
+# Profiling observes calls after return; it cannot renew a lease or clear memory.
 RUNNER = r'''
-import json, os, shlex, sys, time
+import json, os, sys, time
 from pathlib import Path
+from types import SimpleNamespace
 from balloon_locator import station_prepare as prepare
 
 role = sys.argv.pop(1)
@@ -45,19 +47,12 @@ def pty_identity(device):
 
 prepare.preflight.port_readiness = pty_identity
 prepare.preflight.open_radio = open_pty
-real_ssh_args = prepare.preflight.ssh_args
-def local_transport(*args):
-    remote_command = real_ssh_args(*args)[-1]
-    return [sys.executable, '-u', __file__, 'remote', remote_command]
-prepare.preflight.ssh_args = local_transport
+def no_ssh(*args):
+    raise AssertionError('persistent RF relay must not use SSH')
+prepare.preflight.ssh_args = no_ssh
 
 def observe(frame, event, result):
     is_prepare = frame.f_globals.get('PAYLOAD_TYPE') == prepare.PAYLOAD_TYPE
-    if event == 'call' and is_prepare and frame.f_code.co_name == 'remote_respond':
-        # The real stdin bootstrap creates fresh modules. Substitute only device
-        # discovery/opening before its remote responder runs, never its math.
-        frame.f_globals['preflight'].port_readiness = pty_identity
-        frame.f_globals['preflight'].open_radio = open_pty
     if (event == 'call' and frame.f_code.co_name == 'cancel'
             and is_prepare
             and 'signum' in frame.f_locals):
@@ -78,21 +73,18 @@ def observe(frame, event, result):
     elif is_prepare and frame.f_code.co_name == 'emit':
         record('emitted', packet=frame.f_locals['value'])
 
-if role == 'remote':
-    source = sys.stdin.read()
-    assert source == prepare.bootstrap()
-    arguments = shlex.split(sys.argv[1])[2:]
-else:
-    assert role == 'local'
-    arguments = sys.argv[1:]
+assert role in ('local', 'remote')
 sys.setprofile(observe)
 try:
     if role == 'remote':
-        sys.argv = [sys.argv[0], *arguments]
-        exec(compile(source, '<ssh-stdin>', 'exec'), {'__name__': '__main__'})
-        raise AssertionError('bootstrap must exit through main')
+        from balloon_locator import station_relay
+        station_relay._open_fc = lambda settings: SimpleNamespace(
+            recv_msg=lambda: None, close=lambda: None)
+        code = station_relay.serve(dict(device='/dev/null', baud=115200,
+            radio_device=prepare.preflight.DEFAULT_DEVICE, radio_baud=57600,
+            system_id=1, component_id=1))
     else:
-        code = prepare.main(arguments)
+        code = prepare.main(sys.argv[1:])
 finally:
     sys.setprofile(None)
     record('exited')
@@ -178,6 +170,8 @@ def transport(screen, prepare_source, monkeypatch, tmp_path):
         for role, path in zip(('LOCAL', 'REMOTE'), bridge.paths):
             monkeypatch.setenv('PREPARE_TEST_' + role + '_PTY', path)
         window.prepare.command = [sys.executable, '-u', str(runner), 'local', '--hold']
+        remote_process = None
+        remote_stderr = root / 'remote.stderr'
 
         def rows(role):
             path = root / (role + '.jsonl')
@@ -185,59 +179,60 @@ def transport(screen, prepare_source, monkeypatch, tmp_path):
             lines = path.read_text().splitlines(keepends=True) if path.exists() else []
             return [json.loads(line) for line in lines if line.endswith('\n')]
 
+        def diagnostics():
+            return dict(detail=window.prepare.detail, stderr=window.prepare._stderr,
+                        local=rows('local'), remote=rows('remote'),
+                        packets=list(bridge.packets), bridge_errors=list(bridge.errors),
+                        remote_exit=remote_process.poll() if remote_process is not None else None,
+                        remote_stderr=remote_stderr.read_text() if remote_stderr.exists() else '')
+
         deadline = time.monotonic() + 15.
 
         def wait(predicate):
             try:
                 pump_until(predicate, timeout=max(0., deadline-time.monotonic()))
             except AssertionError:
-                pytest.fail(repr(dict(detail=window.prepare.detail, stderr=window.prepare._stderr,
-                                      local=rows('local'), remote=rows('remote'))))
+                pytest.fail(repr(diagnostics()))
 
         try:
-            assert window.start_prepare()
+            # The real CLI uses the already running relay; no SSH bootstrap occurs.
+            with remote_stderr.open('w') as stderr:
+                remote_process = subprocess.Popen([sys.executable, '-u', str(runner), 'remote'],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr, start_new_session=True)
+            wait(lambda: remote_process.poll() is not None or any(
+                row['event']=='emitted' and row['packet'].get('state')=='ready' for row in rows('remote')))
+            assert remote_process.poll() is None, diagnostics()
+            assert window.start_prepare(), diagnostics()
             wait(lambda: window.prepare.held or not window.prepare.running)
-            assert window.prepare.held, (window.prepare.detail, window.prepare._stderr)
+            if not window.prepare.held:
+                pytest.fail(repr(diagnostics()), pytrace=False)
             assert window.prepare._heartbeat_seq == 1
             assert window.prepare.success and window.prepare.running
             assert not window.static_buttons['static_launch'].isEnabled()
             yield node, window, packet, bridge, rows, wait
+            assert remote_process.poll() is None, diagnostics()  # Persistent relay outlives a path/client.
         finally:
             try:
                 window.prepare.shutdown_after_event_loop()
                 assert not window.prepare.running
             finally:
-                # SIGKILL leaves the remote in its own session. Tests await its
-                # lease/exit above; this forced cleanup is only a failure fallback.
-                remote = rows('remote')
-                if remote:
-                    pid = remote[0]['pid']
-                    if alive(pid):
-                        os.killpg(pid, signal.SIGTERM)
-                        until = time.monotonic() + .7
-                        while alive(pid) and time.monotonic() < until:
-                            time.sleep(.01)
-                        if alive(pid):
-                            os.killpg(pid, signal.SIGKILL)
-                            until = time.monotonic() + 1.
-                            while alive(pid) and time.monotonic() < until:
-                                time.sleep(.01)
-                    assert not alive(pid)
+                if remote_process is not None:
+                    if remote_process.poll() is None:
+                        remote_process.terminate()
+                    try:
+                        remote_process.wait(timeout=2.)
+                    except subprocess.TimeoutExpired:
+                        remote_process.kill()
+                        remote_process.wait(timeout=2.)
+                    assert not alive(remote_process.pid)
 
 
-def assert_cleared(rows, reason, *, allow_parent_cleanup=False):
+def assert_cleared(rows, reason):
     cleared = next(row for row in rows('remote') if row['event'] == 'memory_cleared')
     elapsed = cleared['at'] - cleared['last_request']
-    if allow_parent_cleanup and cleared['reason'] == 'failed':
-        # RF is cut but the control process is alive: its TERM/finally cleanup
-        # may safely clear memory before the independent receiver lease expires.
-        assert any(row['event'] == 'received_signal' and row['signum'] == signal.SIGTERM
-                   and row['at'] <= cleared['at'] for row in rows('remote'))
-        assert 0. < elapsed <= prepare.LEASE_SECONDS + .5
-    else:
-        assert cleared['reason'] == reason, cleared
-        if reason == 'link_lost':
-            assert prepare.LEASE_SECONDS <= elapsed < prepare.LEASE_SECONDS + .5
+    assert cleared['reason'] == reason, cleared
+    if reason == 'link_lost':
+        assert prepare.LEASE_SECONDS <= elapsed < prepare.LEASE_SECONDS + .5
     assert cleared['envelope'] is None and cleared['expected_hash'] is None
     assert cleared['byte_count'] is None and cleared['finished'] is True
     assert cleared['data_bytes'] == cleared['cache_entries'] == 0
@@ -263,7 +258,8 @@ def test_bidirectional_radio_loss_revokes_ui_and_clears_real_receiver(transport)
     wait(lambda: not window.prepare.running)
     assert window.prepare.release['remote_cleared'] is False
     assert '해제 미확인' in window.prepare_summary.text()
-    assert_cleared(rows, 'link_lost', allow_parent_cleanup=True)
+    wait(lambda: any(row['event'] == 'memory_cleared' for row in rows('remote')))
+    assert_cleared(rows, 'link_lost')
     cancel = [row for row in bridge.packets if row['packet'].get('o') == 'cancel']
     assert cancel and not any(row['forwarded'] for row in cancel)
     assert not any(row['direction'] == 'response' and row['packet'].get('q') == prepare.CANCEL_SEQUENCE
@@ -298,7 +294,7 @@ def test_binding_loss_or_user_stop_clears_remote_via_real_rf_cancel(transport, c
     assert_no_flight(window, bridge)
 
 
-def test_client_sigkill_revokes_ui_and_remote_lease_exits_without_cancel(transport):
+def test_client_sigkill_revokes_ui_and_remote_lease_clears_without_stopping_relay(transport):
     _, window, _, bridge, rows, wait = transport
     remote_pid = rows('remote')[0]['pid']
     os.kill(int(window.prepare.process.processId()), signal.SIGKILL)
@@ -306,8 +302,9 @@ def test_client_sigkill_revokes_ui_and_remote_lease_exits_without_cancel(transpo
     assert window.prepare.release is None
     assert '해제 미확인' in window.prepare_summary.text()
     assert_no_flight(window, bridge)
-    wait(lambda: any(row['event'] == 'exited' for row in rows('remote')))
-    wait(lambda: not alive(remote_pid))
+    wait(lambda: any(row['event'] == 'memory_cleared' for row in rows('remote')))
+    assert alive(remote_pid)
+    assert not any(row['event'] == 'exited' for row in rows('remote'))
     assert_cleared(rows, 'link_lost')
     assert not any(row['event'] == 'received_signal' for row in rows('remote'))
     assert not any(row['packet'].get('o') == 'cancel' for row in bridge.packets)

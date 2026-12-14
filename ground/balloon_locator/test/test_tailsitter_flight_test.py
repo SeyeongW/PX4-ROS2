@@ -31,6 +31,68 @@ def px4_int32_param(name: str, val: int):
     return msg('PARAM_VALUE', param_id=name.encode('ascii'), param_value=fval, param_type=6)
 
 
+@pytest.fixture
+def preflight_check(monkeypatch):
+    mod = load_mod()
+    monkeypatch.setattr(mod, 'main', lambda *a, **k: pytest.fail('main must not run'))
+    monkeypatch.setattr(mod, 'run', lambda *a, **k: pytest.fail('run must not run'))
+    monkeypatch.setattr(mod.mavutil, 'mavlink_connection', lambda *a, **k: pytest.fail('opened I/O'))
+    now = 100.
+    base = mod.REQ_SENSORS | mod.PREARM_BIT
+    sens = dict(HEARTBEAT=msg('HEARTBEAT', autopilot=mod.M.MAV_AUTOPILOT_PX4,
+                    base_mode=0, custom_mode=0, system_status=mod.M.MAV_STATE_STANDBY),
+        SYS_STATUS=msg('SYS_STATUS', onboard_control_sensors_present=base,
+                    onboard_control_sensors_enabled=base, onboard_control_sensors_health=base,
+                    battery_remaining=85, voltage_battery=16200),
+        ESTIMATOR_STATUS=msg('ESTIMATOR_STATUS', flags=mod.REQ_EKF,
+                    vel_ratio=.1, pos_horiz_ratio=.1, pos_vert_ratio=.1),
+        GPS_RAW_INT=msg('GPS_RAW_INT', fix_type=3, satellites_visible=11, eph=110), n_loc=5)
+    sens.update({kind+'_t': now for kind in tuple(sens) if kind != 'n_loc'})
+    values = dict(now=now, a=mod.parse_args([]), sens=sens,
+        rx_t={kind: now for kind in ('GLOBAL_POSITION_INT', 'LOCAL_POSITION_NED',
+              'HEARTBEAT', 'EXTENDED_SYS_STATE', 'ATTITUDE_QUATERNION')},
+        params=dict(FD_FAIL_P=0., FD_FAIL_R=0., SYS_HAS_NUM_ASPD=0., MPC_THR_HOVER=.62),
+        pos_g=(37.5, 127., 0.), vel_ned=np.zeros(3), R_bn=np.eye(3),
+        home=(37.5, 127., 0.), landed=mod.M.MAV_LANDED_STATE_ON_GROUND)
+    return mod.check_px4_preflight, values
+
+
+@pytest.mark.parametrize('field,value', [
+    ('fix_type', 2), ('fix_type', 9), ('fix_type', 255), ('fix_type', None),
+    ('fix_type', 3.), ('fix_type', True),
+    ('satellites_visible', 5), ('satellites_visible', 255), ('satellites_visible', 256),
+    ('satellites_visible', None), ('satellites_visible', 6.), ('satellites_visible', True),
+    ('eph', 0), ('eph', -1), ('eph', 251), ('eph', 65535), ('eph', 65536),
+    ('eph', None), ('eph', 100.), ('eph', True), ('eph', math.nan), ('eph', math.inf),
+])
+def test_preflight_gps_rejects_unknown_invalid_and_outside_quality_values(preflight_check, field, value):
+    check, values = preflight_check
+    if field == 'eph' and value in (65535, 65536):values['a'].max_hdop = 1000.
+    assert check(**values) == []
+    setattr(values['sens']['GPS_RAW_INT'], field, value)
+    errors = check(**values)
+    assert len(errors) == 1 and errors[0].startswith('GPS 불량')
+
+
+@pytest.mark.parametrize('field', ['fix_type', 'satellites_visible', 'eph'])
+def test_preflight_gps_missing_required_value_cannot_approve(preflight_check, field):
+    check, values = preflight_check
+    delattr(values['sens']['GPS_RAW_INT'], field)
+    errors = check(**values)
+    assert len(errors) == 1 and errors[0].startswith('GPS 불량')
+
+
+@pytest.mark.parametrize('fix,satellites,eph,max_hdop', [
+    (3,6,250,2.5), (4,11,110,2.5), (5,11,110,2.5), (6,11,110,2.5),
+    (7,11,110,2.5), (8,254,1,2.5), (3,11,110,2.5), (3,11,65534,1000.),
+])
+def test_preflight_gps_accepts_defined_fix_and_known_quality_boundaries(preflight_check, fix, satellites, eph, max_hdop):
+    check, values = preflight_check
+    values['a'].max_hdop = max_hdop
+    values['sens']['GPS_RAW_INT'] = msg('GPS_RAW_INT', fix_type=fix, satellites_visible=satellites, eph=eph)
+    assert check(**values) == []
+
+
 def test_default_cli_opens_no_transport(monkeypatch):
     mod = load_mod()
     monkeypatch.setattr(mod.mavutil, 'mavlink_connection', lambda *a, **k: pytest.fail('opened I/O'))

@@ -3,13 +3,108 @@ from copy import deepcopy
 import time
 
 import pytest
+from PyQt5 import QtWidgets
 
 from balloon_locator.hardware_ui import PathOverview
+from jol_perception.experiment_ui import FlightPath3D
 from test_hardware_ui import screen, rough_path_packet, usb_workflow
 
 
 def xyz(line):
     return tuple(list(axis) for axis in line.get_data_3d())
+
+
+@pytest.mark.parametrize('view', [FlightPath3D, PathOverview])
+def test_resized_3d_canvas_keeps_last_pixel_row_and_column(screen, view):
+    plot = view()
+    plot.show()
+    for width, height in ((870, 435), (600, 500), (870, 435)):
+        plot.canvas.setFixedSize(width, height)
+        QtWidgets.QApplication.processEvents()
+        figure = plot.canvas.figure
+        assert tuple(map(int, figure.bbox.size)) == (
+            int(width * plot.canvas.device_pixel_ratio), int(height * plot.canvas.device_pixel_ratio))
+    plot.close()
+
+
+def test_path_timing_and_state_change_without_rendering_the_same_plot(screen):
+    plot = PathOverview()
+    plot.resize(780, 540)
+    plot.show()
+    source = rough_path_packet()
+    plan, target = source['path'], source['target_world']
+    plan['planning_ms'] = 3.
+    for i, row in enumerate(plan['samples']):
+        row['time_s'] = float(i)
+    plot.set_path(plan, target)
+    QtWidgets.QApplication.processEvents()
+    QtWidgets.QApplication.processEvents()
+    draws = []
+    plot.canvas.mpl_connect('draw_event', lambda event: draws.append(1))
+    plan['planning_ms'] = 110.
+    plot.set_path(plan, target)
+    assert '계산 110.0 ms' in plot.summary.text()
+    plan['samples'][-1]['time_s'] = 9.
+    plot.set_path(plan, target, '대기')
+    QtWidgets.QApplication.processEvents()
+    assert '예상 이동 9.0 s' in plot.summary.text()
+    assert plot.summary.text().endswith('대기')
+    assert plot.summary.text() in plot.summary.toolTip()
+    assert not draws
+    plot.close()
+
+
+def test_hidden_path_defers_render_and_clears_on_reopen(screen):
+    plot = PathOverview()
+    plot.resize(780, 540)
+    plot.show()
+    source = rough_path_packet()
+    plan, target = source['path'], source['target_world']
+    plot.set_path(plan, target, camera_axes=True)
+    QtWidgets.QApplication.processEvents()
+    QtWidgets.QApplication.processEvents()
+    draws = []
+    plot.canvas.mpl_connect('draw_event', lambda event: draws.append(xyz(plot.xyz_line)))
+    for x in (6., 8.):
+        plot.set_path(plan, target, camera_axes=True, observation=[x, 1., 3.])
+        QtWidgets.QApplication.processEvents()
+    assert len(draws) == 2
+    assert xyz(plot.observation_markers[1]) == ([-1.], [8.], [3.])
+    plot.hide()
+    draws.clear()
+    plan['samples'][1]['position'][0] = 4.
+    plot.set_path(plan, target, camera_axes=True)
+    QtWidgets.QApplication.processEvents()
+    assert not draws
+    assert xyz(plot.xyz_line)[1][1] == 4.
+    plot.show()
+    QtWidgets.QApplication.processEvents()
+    assert draws and draws[-1][1][1] == 4.
+    plot.hide()
+    draws.clear()
+    plot.set_path({}, state='입력 대기')
+    QtWidgets.QApplication.processEvents()
+    assert not draws and plot.summary.text() == '입력 대기'
+    plot.show()
+    QtWidgets.QApplication.processEvents()
+    assert draws and draws[-1] == ([], [], [])
+    plot.close()
+
+
+def test_observation_outside_the_held_path_expands_and_restores_axes(screen):
+    plot = PathOverview()
+    source = rough_path_packet()
+    plan, target = source['path'], source['target_world']
+    plot.set_path(plan, target, camera_axes=True)
+    initial = plot.xy.get_xlim(), plot.xy.get_ylim(), plot.xyz.get_w_lims()
+    plot.set_path(plan, target, camera_axes=True, observation=[60., -50., 28.])
+    assert plot.xy.get_xlim()[1] >= 50. and plot.xy.get_ylim()[1] >= 60.
+    assert plot.xyz.get_xlim()[1] >= 50. and plot.xyz.get_ylim()[1] >= 60.
+    assert plot.xyz.get_zlim()[1] >= 28.
+    plot.set_path(plan, target, camera_axes=True)
+    assert (plot.xy.get_xlim(), plot.xy.get_ylim(), plot.xyz.get_w_lims()) == initial
+    assert xyz(plot.observation_markers[1]) == ([], [], [])
+    plot.close()
 
 
 def test_camera_view_places_drone_ahead_and_left_balloon_at_negative_x(screen):

@@ -285,13 +285,16 @@ def check_px4_preflight(now, a, rx_t, sens, params, pos_g, vel_ned, R_bn, home, 
         if any(not math.isfinite(r) or r >= 1.0 for r in (est.vel_ratio, est.pos_horiz_ratio, est.pos_vert_ratio)):
             errs.append('EKF2 이노베이션 비율 초과(>=1.0)')
 
-    # 4) GPS_RAW_INT: 3D Fix(3) 이상, 최소 위성 수, HDOP 기준 확인
+    # 4) GPS_RAW_INT: 정의된 3D Fix, 알려진 위성 수·HDOP 확인.
+    # 255/65535는 MAVLink 미확인 값이며, HDOP > 0은 이 프로젝트의 품질 정책이다.
     if gps is None or now - sens.get('GPS_RAW_INT_t', -9e9) > 2.5:
         errs.append('GPS 미수신')
     else:
-        hdop_bad = 0 < getattr(gps, 'eph', 0) < 65535 and (gps.eph * 0.01 > a.max_hdop)
-        if gps.fix_type < 3 or gps.satellites_visible < a.min_satellites or hdop_bad:
-            errs.append(f'GPS 불량(fix={gps.fix_type}, sats={gps.satellites_visible})')
+        fix, satellites, eph = (getattr(gps, key, None) for key in ('fix_type', 'satellites_visible', 'eph'))
+        if not (type(fix) is int and 3 <= fix <= 8
+                and type(satellites) is int and a.min_satellites <= satellites < 255
+                and type(eph) is int and 0 < eph < 65535 and eph * 0.01 <= a.max_hdop):
+            errs.append(f'GPS 불량(fix={fix}, sats={satellites}, eph={eph})')
 
     # 5) 인터셉터 기동 필수 PX4 파라미터 확인 (전복 오판 차단, 피토관 비활성, MPC_THR_HOVER)
     missing_p = [p for p in REQ_PARAMS if p not in params]

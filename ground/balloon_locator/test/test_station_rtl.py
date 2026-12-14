@@ -250,8 +250,9 @@ def test_level_calibration_only_when_disarmed_and_sends_one_board_level_command(
 
 
 @pytest.mark.parametrize(('events', 'state'), [
-    ([('ack', M.MAV_RESULT_ACCEPTED), ('text', '[cal] progress <40>'), ('text', '[cal] level calibration: done')], 'confirmed'),
-    ([('ack', M.MAV_RESULT_ACCEPTED), ('text', '[cal] calibration failed: motion')], 'failed'),
+    ([('ack', M.MAV_RESULT_ACCEPTED), ('text', '[cal] calibration started: 2 level'),
+      ('text', '[cal] progress <40>'), ('text', '[cal] calibration done: level')], 'confirmed'),
+    ([('ack', M.MAV_RESULT_ACCEPTED), ('text', '[cal] calibration failed: level')], 'failed'),
     ([('ack', M.MAV_RESULT_DENIED)], 'rejected'),
     ([('ack', M.MAV_RESULT_ACCEPTED), ('armed', None)], 'armed'),
 ])
@@ -282,6 +283,89 @@ def test_level_calibration_times_out_without_result():
     level.receive(heartbeat(), 10.)
     level.request(10.1)
     level.receive(ack(M.MAV_CMD_PREFLIGHT_CALIBRATION), 10.2)
+    for second in range(11, 50):
+        level.receive(heartbeat(), float(second))
     assert not level.status(10.1+LEVEL_TIMEOUT_SEC-.1)['terminal']
     result = level.status(10.2+LEVEL_TIMEOUT_SEC)
     assert result['state'] == 'timeout' and result['reason'] == 'result_unconfirmed'
+
+
+@pytest.mark.parametrize('invalid', ['no_ack', 'no_start', 'other_calibration',
+    'before_request', 'wrong_source', 'wrong_ack_target', 'side_done', 'old_done_format'])
+def test_level_requires_transaction_ack_and_exact_level_start_then_completion(invalid):
+    from balloon_locator.station_rtl import NativeLevelCalibration
+    link, _ = connection()
+    level = NativeLevelCalibration(link)
+    level.receive(heartbeat(), 10.)
+    if invalid == 'before_request':
+        level.receive(statustext('[cal] calibration started: 2 level'), 10.05)
+        level.receive(statustext('[cal] calibration done: level'), 10.06)
+    level.request(10.1)
+    if invalid != 'no_ack':
+        level.receive(ack(M.MAV_CMD_PREFLIGHT_CALIBRATION,
+            target=(99, 191) if invalid == 'wrong_ack_target' else (250, 191)), 10.2)
+    if invalid not in ('no_start', 'before_request'):
+        level.receive(statustext('[cal] calibration started: 2 '+
+            ('gyro' if invalid == 'other_calibration' else 'level'),
+            source=(2, 1) if invalid == 'wrong_source' else (1, 1)), 10.3)
+    text = {'side_done': '[cal] down side done, rotate to a different side',
+            'old_done_format': '[cal] level calibration: done',
+            'other_calibration': '[cal] calibration done: gyro'}.get(invalid, '[cal] calibration done: level')
+    level.receive(statustext(text), 10.4)
+    assert not level.status(10.4)['confirmed']
+    assert not level.status(10.4)['terminal']
+
+
+@pytest.mark.parametrize('failure', ['stale_heartbeat', 'clock_reversed', 'portdead'])
+def test_level_stale_transaction_cannot_confirm_from_delayed_text(failure):
+    from balloon_locator.station_rtl import NativeLevelCalibration
+    link, _ = connection()
+    level = NativeLevelCalibration(link)
+    level.receive(heartbeat(), 10.)
+    level.request(10.1)
+    level.receive(ack(M.MAV_CMD_PREFLIGHT_CALIBRATION), 10.2)
+    level.receive(statustext('[cal] calibration started: 2 level'), 10.3)
+    if failure == 'portdead':
+        link.mav.portdead = True
+    now = 12.1 if failure == 'stale_heartbeat' else 10.2 if failure == 'clock_reversed' else 10.4
+    level.receive(statustext('[cal] calibration done: level'), now)
+    assert level.status(now)['state'] == 'link_lost'
+    assert not level.status(now)['confirmed']
+
+
+@pytest.mark.parametrize('valid_result', [True, False])
+def test_level_radio_client_requires_ordered_evidence_and_closes_owner(monkeypatch, capsys, valid_result):
+    from balloon_locator import station_execution, station_preflight, station_rtl
+    queue, sent, closed = [], [], []
+    tick = [10.]
+    def clock():
+        tick[0] += .01
+        return tick[0]
+    def write(packet):
+        message = M.MAVLink(None).parse_char(packet)
+        sent.append(message)
+        if message.get_type() == 'PING':
+            queue.extend([wire(M.MAVLink_ping_message(message.time_usec, 0, 250, 196), (251, 196)),
+                          heartbeat(), None])
+        else:
+            assert message.command == M.MAV_CMD_PREFLIGHT_CALIBRATION and message.param5 == 2.
+            if valid_result:
+                queue.extend([ack(M.MAV_CMD_PREFLIGHT_CALIBRATION, target=(250, 196)),
+                    statustext('[cal] calibration started: 2 level')])
+            queue.extend([statustext('[cal] calibration done: level'), None])
+        return len(packet)
+    port = SimpleNamespace(reset_input_buffer=lambda: queue.clear(), write=write)
+    conn = SimpleNamespace(mav=M.MAVLink(port, srcSystem=250, srcComponent=196),
+        target_system=1, target_component=1, portdead=False, port=port,
+        recv_msg=lambda: queue.pop(0) if queue else None, close=lambda: closed.append(True))
+    monkeypatch.setattr(station_preflight, 'port_readiness', lambda _: ('pass', '', {}))
+    monkeypatch.setattr(station_execution, '_open_fc', lambda config: conn)
+    monkeypatch.setattr(station_rtl.time, 'monotonic', clock)
+    monkeypatch.setattr(station_rtl.time, 'sleep', lambda _: None)
+    result = run_radio(dict(system_id=1, component_id=1), '/dev/ttyFAKE', 57600, NONCE, 'level')
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert closed == [True]
+    assert len([message for message in sent if message.get_type() == 'COMMAND_LONG']) == 1
+    assert result == (0 if valid_result else 2)
+    assert events[-1]['confirmed'] is valid_result
+    assert events[-1]['state'] == ('confirmed' if valid_result else 'timeout')

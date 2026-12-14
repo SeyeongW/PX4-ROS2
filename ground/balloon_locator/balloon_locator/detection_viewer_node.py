@@ -5,6 +5,7 @@
   - [SPACE]/[ENTER]/[y]: 유효한 좌표 송신 승인 요청
   - [c]/[ESC]: 좌표 송신 승인 취소 요청 (FC 비행 중단 명령이 아님)
 """
+from collections import deque
 import json
 import math
 from pathlib import Path
@@ -12,6 +13,7 @@ import time
 import cv2
 import numpy as np
 import rclpy
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
@@ -39,8 +41,9 @@ class DetectionViewerNode(Node):
         flag_path = self.get_parameter('simulation_approval_file').value
         self.simulation_flag = Path(flag_path) if self.simulation_mode and flag_path else None
 
-        self.latest_detections = []
-        self.ground_detections = []
+        self.detection_batches = {name: deque(maxlen=3) for name in ('ground', 'onboard')}
+        self.image_headers = {}
+        self._last_preview_ns = None
         self.ground_frame = np.zeros((360, 640, 3), dtype=np.uint8)
         self.onboard_frame = np.zeros((360, 640, 3), dtype=np.uint8)
         self.ukf_status = {}
@@ -79,7 +82,9 @@ class DetectionViewerNode(Node):
         self.create_subscription(Bool, approval_topic, self._on_approve_msg, 10)
         self.create_subscription(String, self.get_parameter('bridge_status_topic').value,
                                  self._on_bridge_status, 10)
-        self.create_timer(0.05, self._render_dashboard)
+        # Keep clearing expired previews even while simulation time is paused.
+        self.create_timer(0.05, self._render_dashboard,
+                          clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def _on_approve_msg(self, msg):
         # This is a request, never evidence that the bridge accepted or FC flew.
@@ -155,10 +160,10 @@ class DetectionViewerNode(Node):
         return prefix + line, fc_line + ' | SPACE: request, C/ESC: cancel coordinate broadcast'
 
     def _on_detection(self, msg):
-        self.latest_detections = msg.detections
+        self.detection_batches['onboard'].append((msg, time.monotonic()))
 
     def _on_ground_detection(self, msg):
-        self.ground_detections = msg.detections
+        self.detection_batches['ground'].append((msg, time.monotonic()))
 
     def _on_ukf_status(self, msg):
         try:
@@ -177,34 +182,47 @@ class DetectionViewerNode(Node):
             self.ukf_status = {}
             self._last_ukf_wall = None
 
-    def _on_ground_image(self, msg):
+    def _preview_clock_ns(self):
+        now = self.get_clock().now().nanoseconds
+        if self._last_preview_ns is not None and now < self._last_preview_ns:
+            # Both panels belong to the same ROS clock epoch.
+            self.image_headers.clear()
+            self.t_ground = self.t_onboard = None
+        self._last_preview_ns = now
+        return now
+
+    def _current_exposure(self, stamp, now_ns):
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        # Match the main camera display's 50 ms tolerance for clock skew.
+        return stamp_ns > 0 and -50_000_000 <= now_ns - stamp_ns <= self.max_age * 1e9
+
+    def _preview_image(self, channel, msg):
+        stamp = msg.header.stamp
+        if not self._current_exposure(stamp, self._preview_clock_ns()):
+            return None
+        previous = self.image_headers.get(channel)
+        if previous and previous[0].frame_id == msg.header.frame_id:
+            prior = previous[0].stamp
+            if (stamp.sec, stamp.nanosec) <= (prior.sec, prior.nanosec):
+                return None
         try:
-            g_raw = image_to_bgr(msg)
+            frame = image_to_bgr(msg)
         except ValueError:
+            return None
+        # Resize into separate storage before drawing on a native-size BGR8 frame.
+        frame = cv2.resize(frame, (640, 360))
+        self.image_headers[channel] = (msg.header, msg.width, msg.height)
+        return frame
+
+    def _on_ground_image(self, msg):
+        g_vis = self._preview_image('ground', msg)
+        if g_vis is None:
             return
-        h_raw, w_raw = g_raw.shape[:2]
-        g_vis = cv2.resize(g_raw, (640, 360))
-        sx = 640.0 / max(w_raw, 1)
-        sy = 360.0 / max(h_raw, 1)
 
         # 중앙 조준선(Crosshair) 표시
         cv2.drawMarker(g_vis, (320, 180), (140, 140, 140), cv2.MARKER_CROSS, 28, 1)
 
-        for det in self.ground_detections:
-            cx = int(det.bbox.center.position.x * sx)
-            cy = int(det.bbox.center.position.y * sy)
-            diam_orig = (det.bbox.size_x + det.bbox.size_y) * 0.5
-            r = max(6, int(diam_orig * sx * 0.5))
-            score = det.results[0].hypothesis.score if det.results else 0.0
-            cv2.circle(g_vis, (cx, cy), r + 2, (0, 255, 255), 2)
-            cv2.drawMarker(g_vis, (cx, cy), (0, 255, 0), cv2.MARKER_TILTED_CROSS, 12, 1)
-            cv2.putText(
-                g_vis,
-                f'BALLOON VERIFIED (score={score:.2f}, d={diam_orig:.1f}px)',
-                (max(10, cx - 110), max(22, cy - r - 8)),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 255, 255), 1)
-
-        cv2.putText(g_vis, '1. GROUND GIMBAL CAMERA (12deg Telephoto + 6-DOF UKF)',
+        cv2.putText(g_vis, '1. GROUND GIMBAL CAMERA',
                     (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 230, 255), 2)
 
         ned = self.ukf_status.get('ned')
@@ -236,53 +254,79 @@ class DetectionViewerNode(Node):
         self.t_ground = time.monotonic()
 
     def _on_image(self, msg):
-        try:
-            frame = image_to_bgr(msg)
-        except ValueError:
+        frame = self._preview_image('onboard', msg)
+        if frame is None:
             return
 
-        if frame.shape[1] != 640 or frame.shape[0] != 360:
-            frame = cv2.resize(frame, (640, 360))
-
         cv2.drawMarker(frame, (320, 180), (120, 120, 120), cv2.MARKER_CROSS, 24, 1)
-
-        for det in self.latest_detections:
-            cx = int(det.bbox.center.position.x)
-            cy = int(det.bbox.center.position.y)
-            r = max(4, int(det.bbox.size_x / 2))
-            score = det.results[0].hypothesis.score if det.results else 0.0
-            cv2.circle(frame, (cx, cy), r, (0, 255, 0), 2)
-            cv2.putText(frame, f'LOS LOCK {score:.2f} (d={det.bbox.size_x:.0f}px)',
-                        (max(8, cx - r - 20), max(20, cy - r - 6)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 255, 0), 1)
-
         self.frame_count += 1
-        n = len(self.latest_detections)
-        cv2.putText(frame, '2. DRONE ONBOARD NOSE-CONE CAMERA (66deg Wide)',
+        cv2.putText(frame, '2. DRONE ONBOARD CAMERA',
                     (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (80, 255, 120), 2)
-        cv2.putText(frame, f'Onboard Detections={n}  Frame={self.frame_count}',
-                    (10, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 240, 240), 1)
-
         self.onboard_frame = frame
         self.t_onboard = time.monotonic()
         self._render_dashboard()
 
+    def _draw_detections(self, panel, channel, now):
+        header, width, height = self.image_headers[channel]
+        # A neighbouring batch may arrive out of order. Choose the newest
+        # response for this exact image, including an explicitly empty one.
+        batch, received = next(((msg, rx) for msg, rx in reversed(self.detection_batches[channel])
+                                if msg.header == header), (None, None))
+        stamp_ns = header.stamp.sec * 1_000_000_000 + header.stamp.nanosec
+        matched = (batch is not None and header.frame_id
+                   and stamp_ns > 0 and 0 <= now - received <= self.max_age
+                   and 0 <= self.get_clock().now().nanoseconds - stamp_ns <= self.max_age * 1e9)
+        sx, sy = panel.shape[1] / width, panel.shape[0] / height
+        ground = channel == 'ground'
+        color = (0, 255, 255) if ground else (0, 255, 0)
+        count = 0
+        detections = batch.detections if matched else ()
+        for det in detections:
+            box = det.bbox
+            x, y = box.center.position.x, box.center.position.y
+            if not (0 <= x < width and 0 <= y < height
+                    and 0 < box.size_x <= width and 0 < box.size_y <= height):
+                continue
+            count += 1
+            cx, cy = int(x * sx), int(y * sy)
+            radius = max(4, round((box.size_x * sx + box.size_y * sy) / 4))
+            cv2.circle(panel, (cx, cy), radius, color, 2)
+            if ground:
+                cv2.drawMarker(panel, (cx, cy), (0, 255, 0), cv2.MARKER_TILTED_CROSS, 12, 1)
+            label = 'DETECTION'
+            if det.results:
+                label += f' {det.results[0].hypothesis.score:.2f}'
+            cv2.putText(panel, label, (max(2, cx-radius), max(16, cy-radius-6)),
+                        cv2.FONT_HERSHEY_SIMPLEX, .46, color, 1)
+        if not ground:
+            summary = f'Detections={count}' if matched else 'No matching observation'
+            cv2.putText(panel, f'{summary}  Frame={self.frame_count}', (10, 46),
+                        cv2.FONT_HERSHEY_SIMPLEX, .48, (240, 240, 240), 1)
+
     def _render_dashboard(self):
+        ros_now = self._preview_clock_ns()
         now = time.monotonic()
-        frames = []
-        for frame, received in ((self.ground_frame, self.t_ground), (self.onboard_frame, self.t_onboard)):
-            if received is None or not 0 <= now - received <= self.max_age:
-                frame = np.zeros((360, 640, 3), dtype=np.uint8)
-                cv2.putText(frame, 'IMAGE UNAVAILABLE / STALE', (30, 180),
+        canvas = np.empty((428, 1280, 3), dtype=np.uint8)
+        feeds = (('ground', self.ground_frame, self.t_ground),
+                 ('onboard', self.onboard_frame, self.t_onboard))
+        for index, (channel, frame, received) in enumerate(feeds):
+            panel = canvas[:360, index*640:(index+1)*640]
+            if (received is None or not 0 <= now - received <= self.max_age
+                    or not self._current_exposure(self.image_headers[channel][0].stamp, ros_now)):
+                panel.fill(0)
+                cv2.putText(panel, 'IMAGE UNAVAILABLE / STALE', (30, 180),
                             cv2.FONT_HERSHEY_SIMPLEX, .7, (180, 200, 255), 1)
-            frames.append(frame)
-        top = np.hstack(frames)
-        banner = np.zeros((68, 1280, 3), dtype=np.uint8)
+            else:
+                # Compose on a copy so a late match or empty result can update
+                # the current overlay without modifying or rewinding the image.
+                panel[:] = frame
+                self._draw_detections(panel, channel, now)
+        banner = canvas[360:]
         banner[:] = (45, 35, 25)
         for i, line in enumerate(self._status_lines()):
             cv2.putText(banner, line, (14, 25 + i * 27),
                         cv2.FONT_HERSHEY_SIMPLEX, .53, (200, 210, 255), 1)
-        cv2.imshow('onboard', np.vstack((top, banner)))
+        cv2.imshow('onboard', canvas)
         key = cv2.waitKey(1) & 0xFF
         if key in (32, 13, 10, ord('y'), ord('Y')):
             self._request_approval(True)

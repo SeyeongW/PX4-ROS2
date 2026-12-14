@@ -170,8 +170,8 @@ def inspect_configuration(parameters, range_m=40., include_bridge=False):
     maximum = number(detector, 'max_diameter_px', 1000., positive=True)
     require(minimum is not None and maximum is not None and minimum <= maximum, 'invalid detector diameter bounds')
     try:
-        from .balloon_detector import parse_hsv_ranges
-        parse_hsv_ranges(detector.get('hsv_ranges', [0,120,70,10,255,255,170,120,70,180,255,255]))
+        from .balloon_detector import RED_HSV_RANGES, parse_hsv_ranges
+        parse_hsv_ranges(detector.get('hsv_ranges', RED_HSV_RANGES))
     except (ValueError, TypeError, OverflowError):
         errors.append('invalid detector HSV ranges')
     try:

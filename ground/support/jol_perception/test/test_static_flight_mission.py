@@ -13,17 +13,22 @@ from jol_perception import static_flight
 from jol_perception.static_flight_core import build_static_plan
 
 
-@pytest.fixture
-def mission(tmp_path):
+@pytest.fixture(scope='module')
+def mission_code():
     tree = ast.parse(Path(static_flight.__file__).read_text())
     main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'main')
     cls = next(node for node in main.body if isinstance(node, ast.ClassDef))
     cls.bases = []
+    return compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])),
+                   static_flight.__file__, 'exec')
+
+
+@pytest.fixture
+def mission(tmp_path, mission_code):
     namespace = dict(vars(static_flight))
     namespace['String'] = lambda **values: SimpleNamespace(**values)
     namespace['Trigger'] = SimpleNamespace(Request=SimpleNamespace)
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])),
-                 static_flight.__file__, 'exec'), namespace)
+    exec(mission_code, namespace)
     obj = namespace['Mission'].__new__(namespace['Mission'])
     obj.target_source='camera_bbox_lidar';obj.backend='native';obj.start_client=None;obj.stop_client=None
     obj.return_client=None;obj.return_future=None;obj.checkpoint=dict(outcome='pending');obj.gate_feedback=None

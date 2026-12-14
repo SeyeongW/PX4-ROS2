@@ -76,6 +76,28 @@ def test_execution_raw_fc_frames_require_matching_session_then_keep_source_units
     assert {value['o'] for value in radio.commands} <= {'status', 'pose'}
 
 
+def test_display_reply_time_only_renews_on_a_matched_response(monkeypatch):
+    now = [10.]
+    monkeypatch.setattr(execution.time, 'monotonic', lambda: now[0])
+    radio = StatusRadio()
+    client = execution.ExecutionClient(radio, NONCE)
+    client.status()
+    first = client.fc_status()
+    assert first['radio_observation_id'] == 10.
+    assert first['radio_session_age_sec'] == 0.
+    assert first['fc_port_state'] == 'unknown'
+    now[0] = 14.
+    assert client.fc_status()['radio_session_confirmed']
+    now[0] = 14.01
+    old = client.fc_status()
+    assert not old['radio_session_confirmed']
+    assert old['radio_observation_id'] == first['radio_observation_id']
+    assert old['radio_session_age_sec'] == pytest.approx(4.01)
+    client.status()
+    assert client.fc_status()['radio_session_confirmed']
+    assert client.fc_status()['radio_observation_id'] == 14.01
+
+
 def test_execution_bad_nonce_and_new_session_never_reuse_previous_fc_status():
     radio = StatusRadio()
     radio.frames = packed(heartbeat(), gps(), home(), global_position())

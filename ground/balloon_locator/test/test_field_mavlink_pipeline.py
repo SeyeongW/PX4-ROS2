@@ -317,6 +317,41 @@ def test_dropped_arm_ack_does_not_prevent_compensating_stop(inputs):
     assert not peer.armed
 
 
+def test_progress_only_arm_reply_cannot_complete_stop_without_final_disarm_ack(inputs):
+    peer, execution, now = prepared(inputs)
+    peer.drop_ack.add(M.MAV_CMD_COMPONENT_ARM_DISARM)
+    for _ in range(20):
+        now += .02
+        peer.tick(execution, now)
+        if peer.commands[-1].command == M.MAV_CMD_COMPONENT_ARM_DISARM:
+            break
+    assert peer.commands[-1].param1 == 1
+    # Model an ARM that is still processing, with fresh disarmed/ground reports.
+    # Current PX4 ARM is synchronous; this exercises the protocol boundary.
+    peer.armed = False
+    execution.stop('user_stop', now=now)
+    peer.port.receive_from_fc(M.MAVLink_command_ack_message(
+        M.MAV_CMD_COMPONENT_ARM_DISARM, M.MAV_RESULT_IN_PROGRESS,
+        target_system=1, target_component=191))
+    for _ in range(170):
+        now += .02
+        result = peer.tick(execution, now)
+    assert result['phase'] == 'landing', (result, peer.link.feedback(now))
+    assert [(message.command, message.param1) for message in peer.commands] == [
+        (M.MAV_CMD_DO_SET_MODE, 1.),
+        (M.MAV_CMD_COMPONENT_ARM_DISARM, 1.),
+        (M.MAV_CMD_COMPONENT_ARM_DISARM, 0.)]
+    peer.port.receive_from_fc(M.MAVLink_command_ack_message(
+        M.MAV_CMD_COMPONENT_ARM_DISARM, M.MAV_RESULT_ACCEPTED,
+        target_system=1, target_component=191))
+    now += .02
+    assert peer.tick(execution, now)['phase'] == 'landing'
+    now += .02
+    assert peer.tick(execution, now)['phase'] == 'landing'
+    now += .02
+    assert peer.tick(execution, now)['phase'] == 'cancelled'
+
+
 def test_failed_prestream_write_never_enables_start(inputs):
     peer = Peer()
     peer.prime()

@@ -117,8 +117,11 @@ class ExecutionCheck(ConnectionCheck):
             self.exit_confirmed = packet['can_exit']
             phase = {'prepared': '출발 조건 확인', 'arming': '시동 확인', 'tracking': '경로 추종',
                      'braking': '감속', 'returning': '복귀', 'landing': '착륙 확인 중',
-                     'stopping': '정지·착륙 확인 중', 'completed': '임무 종료 확인',
-                     'cancelled': '중단 확인', 'failed': '실행 종료'}.get(packet['phase'], packet['phase'])
+                     'stopping': '정지·착륙 확인 중',
+                     'completed': '임무 종료 확인' if self.exit_confirmed else '완료 보고 · 종료 미확인',
+                     'cancelled': '중단 확인' if self.exit_confirmed else '중단 보고 · 종료 미확인',
+                     'failed': '실행 종료' if self.exit_confirmed else '실패 보고 · 종료 미확인',
+                     }.get(packet['phase'], packet['phase'])
             self.detail = 'Pi 실행기 · ' + phase
             if packet['phase'].startswith('rtl_'):
                 from .station_rtl_ui import rtl_detail

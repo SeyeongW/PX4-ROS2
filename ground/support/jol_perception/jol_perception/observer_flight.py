@@ -67,7 +67,13 @@ def bounded_landing_start(position, home):
 
 def causal_odometry(history, now, max_age=.2):
     # /clock and odometry have independent DDS delivery; defer future samples.
-    return next((item for item in reversed(history) if 0 <= now-item['stamp'] <= max_age), None)
+    # ROS 시각을 먼저 나노초로 복원해야 10.4 - 10.2 같은 경계에서 만료되지 않는다.
+    if not math.isfinite(now) or not max_age >= 0:
+        return None
+    end = round(now*1e9)
+    start = end-round(max_age*1e9) if math.isfinite(max_age) else -math.inf
+    return next((item for item in reversed(history) if math.isfinite(item['stamp'])
+                 and start <= round(item['stamp']*1e9) <= end), None)
 
 
 def nearest_approach(own_position, own_velocity, packet, now, horizon=1.5):

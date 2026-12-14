@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 
 HsvRange = Tuple[Tuple[int, int, int], Tuple[int, int, int]]
+RED_HSV_RANGES = (0, 120, 70, 10, 255, 255, 170, 120, 70, 180, 255, 255)
 
 
 @dataclass

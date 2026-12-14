@@ -1,0 +1,65 @@
+<sdf version="1.6">
+  <world name="default">
+    <scene>
+      <ambient>0.63 0.65 0.69 1</ambient>
+      <background>0.72 0.83 0.94 1</background>
+      <shadows>false</shadows>
+      <grid>false</grid>
+      <origin_visual>false</origin_visual>
+    </scene>
+    <light name="daylight" type="directional">
+      <cast_shadows>false</cast_shadows>
+      <pose>0 0 40 0 0 0</pose>
+      <diffuse>0.79 0.77 0.73 1</diffuse>
+      <specular>0.12 0.12 0.12 1</specular>
+      <direction>0.35 0.48 -0.83</direction>
+    </light>
+    <gui>
+      <camera name="user_camera">
+        <pose>VIEWPOINT</pose>
+        <view_controller>orbit</view_controller>
+      </camera>
+    </gui>
+    <model name="cju_stadium">
+      <static>true</static>
+      <link name="stadium_link">
+        <visual name="stand_canopy">
+          <pose>0 -9.98 0 0 0 1.5708</pose>
+          <geometry>
+            <mesh>
+              <uri>file://grandstand_roof.obj</uri>
+              <scale>.64 .655 1</scale>
+            </mesh>
+          </geometry>
+          <material>
+            <ambient>0.07 0.28 0.58 1.0</ambient>
+            <diffuse>0.07 0.28 0.58 1.0</diffuse>
+          </material>
+        </visual>
+        <visual name="oval_track">
+          <geometry>
+            <mesh>
+              <uri>file://oval.obj</uri>
+            </mesh>
+          </geometry>
+        </visual>
+        <visual name="field_stands_and_park">
+          <geometry>
+            <mesh>
+              <uri>file://venue.obj</uri>
+            </mesh>
+          </geometry>
+        </visual>
+        <!-- Illustration only. Local origins lie on the podium and track surfaces. -->
+        <visual name="seated_station">
+          <pose>0 43.85 1.152 0 0 0</pose>
+          <geometry><mesh><uri>file://desk.obj</uri></mesh></geometry>
+        </visual>
+        <visual name="ground_mark">
+          <pose>0 40.85 0.012 0 0 0</pose>
+          <geometry><mesh><uri>file://ground_mark.obj</uri></mesh></geometry>
+        </visual>
+      </link>
+    </model>
+  </world>
+</sdf>

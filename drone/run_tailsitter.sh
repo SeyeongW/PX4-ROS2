@@ -1,7 +1,7 @@
 #!/bin/bash
 # 실기체 쿼드 테일시터(Quad-Tailsitter) 온보드 통합 런처 (드론 탑재 컴퓨터 Jetson/Pi에서 실행)
 # - detector.py (/dev/video0 노즈콘 카메라 풍선 검출 -> UDP 127.0.0.1:15760)
-# - tailsitter_onboard.py (지상국 SiK COMMAND_INT 수신 + 50Hz SO(3) 자세/추력 + 3D LOS/PN 종말 유도)
+# - tailsitter_onboard.py (지상국 SiK COMMAND_INT 수신 + 50Hz SO(3) 자세/추력, 현재 영상 LOS는 자세 제어 입력에서 제외)
 # 기본 실행은 오프라인 파라미터 검사만 수행하며, --execute 인자를 주어야 실제 카메라/FCU 제어가 시작됩니다.
 set -euo pipefail
 export PYTHONDONTWRITEBYTECODE=1

@@ -24,6 +24,74 @@ source install/local_setup.bash
 `ros2 run balloon_locator hardware_ui --help`로 설치된 관측 UI 옵션을 확인할 수 있다.
 일반 실행은 종료 처리·중복 실행 잠금이 있는 루트의 `tools/run_*.sh`를 사용한다.
 
+## 장비 없이 관제 화면과 표시 필터 확인
+
+기종 불일치와 GPS 누락, 재연결 표시는 [`balloon-sim replay`](../README.md#관제-상태-모의-재생)로 확인한다.
+합성한 수신 메시지를 메모리에서 해석하고 화면 표시를 검사한다. ROS나 실물 장비는 필요하지 않다.
+
+빌드를 마친 뒤 `ground`에서 실행한다. 아래 명령은 카메라나 직렬 포트를 열지 않으며 비행 명령을 보내지 않는다.
+
+```bash
+source /opt/ros/humble/setup.bash
+source install/local_setup.bash
+python3 -m balloon_locator.display_response
+QT_QPA_PLATFORM=offscreen ROS_LOCALHOST_ONLY=1 python3 -m pytest -q \
+  balloon_locator/test/test_display_response.py \
+  balloon_locator/test/test_camera_display.py \
+  balloon_locator/test/test_hardware_ui.py \
+  -k 'display_model or receive_to_paint or ros_pump or preview_reuses or field_fps'
+```
+
+시뮬·USB·이더넷 관제에서 주 영상에 마우스를 올리면 최근 2초 동안 처음 그린 프레임 수와 수신 후 지연의 중앙값·95백분위가 나온다.
+같은 프레임을 다시 그린 경우는 집계하지 않는다. 수신 시각을 확인할 수 없는 과거 영상은 지연 계산에서 제외한다.
+측정 구간은 관제 노드의 ROS 수신부터 Qt 그리기 이벤트 시작까지다. 카메라 노출, 디코딩, 네트워크 전송과 모니터 출력 시간은 포함하지 않는다.
+
+### 표시 필터의 안정성 해석
+
+`display_response`는 위치·속도 숫자 표시용 칼만 필터를 1·2·5·10·20·30 Hz로 비교한다.
+입력은 측정값이고 출력은 해당 표본의 보정 직후 값이다. 일정 주기, 전송 지연 없음, 정상상태 이득, 변화율 제한이 작동하지 않는 경우를 가정한다.
+화면 보간과 반올림, 실제 통신, FC 및 짐벌의 동역학은 포함하지 않는다.
+
+표본율은 비교용 가정값이다. 일반 RF 상태 관측기의 보고 간격은 약 0.5초이며 관제 상태창은 최소 0.2초 간격으로 갱신한다.
+실제 필터는 새 원본 표본의 시각 차이를 사용한다. 같은 메시지의 재보고와 화면 갱신은 새 표본이 아니다.
+1·2 Hz에서는 1 Hz 사인파 응답을 생략한다. 영상 FPS로 숫자 필터의 표본율을 정하지 않는다.
+
+여유 목표는 위상여유 30~60°와 이득여유 6 dB 이상으로 정하고 반올림 전에 비교한다.
+고정 표본율 5~30 Hz를 1 Hz 간격으로 검사했을 때 두 표시 필터가 모두 목표를 충족했다.
+5 Hz에서 위치 표시는 40.15°와 7.37 dB, 속도 표시는 36.72°와 6.22 dB였다.
+1·2 Hz에서는 두 필터 모두 극점이 단위원 안에 있지만 여유 목표에는 미달한다.
+이 결과만으로 실제 RF 수신 주기나 비행제어기의 안정성을 판단할 수 없다.
+60° 초과는 지정 범위를 벗어난 것으로 표시한다. 이 판정만으로 불안정하다고 볼 수 없다.
+
+| 출력 항목 | 의미 |
+| --- | --- |
+| 위상여유 | 필터 내부의 예측 오차 피드백이 단위 이득을 지나는 주파수에서 측정한다. |
+| 이득여유 | 나이퀴스트 주파수에서 극점 하나가 −1에 도달하는 양의 이득 배수를 dB로 환산한다. 직류의 개루프 중복 극점은 위상교차에서 제외한다. |
+| 대역폭 | 측정값에서 표시값까지의 응답이 직류 이득보다 처음 3.000 dB 낮아지는 주파수다. 표본율의 절반까지 교차하지 않으면 `None`을 반환한다. |
+| BIBO | 선형 모델의 모든 폐루프 극점 크기가 1 미만이면 유계 입력에 대한 출력도 유계다. |
+
+주기 Δt, 정상상태 이득 p = K₀와 d = Δt·K₁을 사용한다. 내부 개루프와 표시 전달함수는 각각
+`L(z) = ((p+d)z−p)/(z−1)²`, `H(z) = (L(z)+p)/(1+L(z))`이다.
+이득여유와 위상여유는 L에서, 대역폭과 극점은 H에서 구한다. 관제 앱의 필터 이득을 바꾸지 않는다.
+
+상태창은 위치·속도·홈 거리·고도·지상 속력의 예측 구간이나 표시값이 원본과 다를 때 `EST`를 붙인다. 예측 종료 후에는 마지막 원본 보고값을 회색으로 유지하고
+툴팁에서 마지막 보고를 확인할 수 있다. GPS의 위치 유효성은 위성 수·HDOP·수신기 고정 상태와 구분한다.
+USB 진단의 색상 ROI 개수는 처리 결과다. 0개는 해당 보고에서 처리한 영역이 없음을 뜻하며 미보고는 미확인으로 표시한다.
+
+중첩 시험은 같은 초기 상태와 시각에서 두 계단 입력에 대해 `|y(a+b)−y(a)−y(b)|`를 구한다.
+변화율 제한이 개입하면 중첩은 깨질 수 있다. 중첩은 선형성 검사이고 BIBO 안정성은 별도로 판정한다.
+주기 변동·표본 누락·3.5초 중단은 유한 시계열을 별도 재생해 검사한다. 실기체 안정성과 비행 가능 여부는 미확인이다.
+
+### 비교한 공개 구현
+
+- [ROS 2 image_view](https://github.com/ros-perception/image_pipeline/blob/humble/image_view/src/image_view_node.cpp)와
+  [rqt_image_view](https://github.com/ros-visualization/rqt_image_view/blob/rolling-devel/src/rqt_image_view/image_view.cpp)의 최신 영상 보관 방식을 참고했다.
+  관제에서는 한 번의 ROS 처리에서 받은 마지막 영상만 표시하고, 같은 프레임의 화면 크기가 유지되면 크기 변환을 생략한다.
+- [QGroundControl 영상 수신부](https://github.com/mavlink/qgroundcontrol/blob/master/src/VideoManager/VideoReceiver/GStreamer/GstVideoReceiver.cc)는
+  수신과 영상 출력 단계의 시간을 구분한다. 관제에서는 각 프레임의 수신 시각과 처음 그린 시각을 연결하고, 보조 뷰어에서는 ROS 시간이 멈춰도 단조 시계로 만료를 판별한다.
+- 필터 모델은 [python-control 0.10.2의 dlqe](https://python-control.readthedocs.io/en/0.10.2/generated/control.dlqe.html)와
+  [margin](https://python-control.readthedocs.io/en/0.10.2/generated/control.margin.html) 계산 및 실제 필터에 합성 사인파를 넣은 결과로 대조했다. 일반 실행에 python-control 설치는 필요 없다.
+
 ## 장비 연결 전 설정 검사
 
 USB 영상과 별도 USB-UART 짐벌 제어를 함께 쓰는 현재 책상 시험은 다음으로 연다.

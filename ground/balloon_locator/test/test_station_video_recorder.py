@@ -46,6 +46,53 @@ def test_real_encoder_preserves_gap_and_final_pending_frame_without_overwriting(
     assert (tmp_path / 'gimbal_video.mkv').read_bytes() == original
 
 
+@pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='FFmpeg required')
+@pytest.mark.parametrize('failure', ['csv_write', 'truncated_image'])
+def test_recording_failure_finalizes_video_and_allows_new_session(tmp_path, monkeypatch, failure):
+    real_writer = csv.writer
+
+    def failing_writer(*args, **kwargs):
+        writer = real_writer(*args, **kwargs)
+
+        def write_row(row):
+            if row[0] == 2:
+                raise OSError('synthetic CSV write failure')
+            return writer.writerow(row)
+
+        return NS(writerow=write_row)
+
+    recorder = StationVideoRecorder()
+    second = frame(90)
+    if failure == 'truncated_image':
+        second.data = second.data[:-1]
+    with monkeypatch.context() as patch:
+        if failure == 'csv_write':
+            patch.setattr(csv, 'writer', failing_writer)
+        try:
+            assert recorder.start(tmp_path, frame()), recorder.error
+            time.sleep(.09)
+            recorder.submit(second)
+        finally:
+            recorder.close()
+    expected = 'synthetic CSV write failure' if failure == 'csv_write' else '지원하지 않는 영상 형식 또는 크기'
+    assert recorder.error == expected
+    assert not recorder.active and not recorder.prepared and recorder._process is None
+    decoded = subprocess.check_output([
+        'ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+        '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0',
+        str(tmp_path / 'gimbal_video.mkv')], text=True, timeout=5.)
+    assert int(decoded) == 2
+
+    fresh = tmp_path / 'next'
+    fresh.mkdir()
+    try:
+        assert recorder.start(fresh, frame()), recorder.error
+        assert recorder.prepared and not recorder.error
+    finally:
+        recorder.close()
+    assert not recorder.error and not recorder._thread.is_alive()
+
+
 def test_queue_has_one_frame_and_accounts_for_throttling_and_replacement(monkeypatch):
     from balloon_locator import station_video_recorder as module
     now = [10.]

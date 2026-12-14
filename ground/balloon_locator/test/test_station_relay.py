@@ -199,6 +199,26 @@ def test_display_requires_live_selected_FC_nonce_and_idle_owner(rig, guard):
     assert not connection.data and relay.display_request_count == 0
 
 
+def test_px4_gps_loss_survives_relay_and_laptop_decoder_without_replay(rig):
+    from balloon_locator.station_live_status import FCStatus
+    relay, connection, radio, now = rig
+    laptop = FCStatus(1, 1)
+    for stamp, fix, expected in ((1000000, 3, 3), (0, 0, 0),
+                                  (0, 0, 0), (999999, 3, 0), (2000000, 3, 3)):
+        display_ready(relay, now[0])
+        message = M.MAVLink_gps_raw_int_message(stamp, fix, 370000000, 1270000000, 50000,
+            125 if fix else 65535, 170 if fix else 65535, 0, 65535, 12 if fix else 255)
+        relay.observe(decoded(message), now[0])
+        relay.output.flush()
+        for _ in range(3):relay._forward_display(now[0])
+        laptop.feed(radio.drain(), now[0])
+        packet = laptop.snapshot(now[0], None)
+        assert packet['gps']['fix_type'] == expected
+        assert packet['gps']['valid'] is (expected == 3)
+        now[0] += 1.1
+    assert not connection.data  # No command or stream request sent to the FC.
+
+
 def test_display_observation_presence_never_fabricates_or_upgrades_no_fix(rig):
     relay, connection, radio, now = rig
     display_ready(relay, now[0])
@@ -340,6 +360,141 @@ def test_stale_heartbeat_blocks_RTL(rig):
     assert not connection.data
 
 
+def level_command():
+    return M.MAVLink_command_long_message(1, 1, M.MAV_CMD_PREFLIGHT_CALIBRATION,
+        0, 0., 0., 0., 0., 2., 0., 0.)
+
+
+def level_ack(result=M.MAV_RESULT_ACCEPTED):
+    return decoded(M.MAVLink_command_ack_message(M.MAV_CMD_PREFLIGHT_CALIBRATION,
+        result, target_system=250, target_component=196))
+
+
+def cal_text(text):
+    return decoded(M.MAVLink_statustext_message(M.MAV_SEVERITY_INFO, text.encode()))
+
+
+def test_level_exact_request_and_transaction_evidence_roundtrip(rig):
+    relay, connection, radio, now = rig
+    display_ready(relay, now[0])
+    relay.output.pending.clear()
+    payload = wire(level_command())
+    relay.receive_radio(payload, now[0])
+    relay.receive_radio(payload, now[0]+.01)
+    assert bytes(connection.data) == payload
+    ignored = [cal_text('[cal] calibration done: level'),
+        cal_text('[cal] calibration started: 2 level'),
+        decoded(M.MAVLink_command_ack_message(M.MAV_CMD_PREFLIGHT_CALIBRATION,
+            M.MAV_RESULT_ACCEPTED, target_system=99, target_component=196))]
+    for message in ignored:
+        relay.observe(message, now[0]+.1)
+    assert not relay.output.pending
+    accepted = [level_ack(), cal_text('[cal] calibration started: 2 level'),
+        cal_text('[cal] progress <40>'), cal_text('[cal] calibration done: level')]
+    for message in accepted:
+        now[0] += .2
+        relay.observe(message, now[0])
+        relay.observe(message, now[0]+.01)  # Duplicates do not flood RF.
+    relay.output.flush()
+    assert radio.drain() == b''.join(bytes(message.get_msgbuf()) for message in accepted)
+    assert relay.level.status(now[0]+.01)['confirmed']
+    relay.receive_radio(payload, now[0]+.02)
+    assert bytes(connection.data) == payload
+
+
+@pytest.mark.parametrize('guard', ['no_ping', 'stale_ping', 'future_ping', 'no_heartbeat',
+    'stale_heartbeat', 'armed', 'wrong_fc', 'wrong_sender', 'wrong_target', 'wrong_component',
+    'confirmation', 'gyro_param', 'accel_param', 'nan_param', 'upload', 'execution', 'RTL',
+    'restart', 'dead_port', 'RF_failed'])
+def test_level_relay_is_exact_idle_disarmed_nonce_gated(rig, guard):
+    relay, connection, radio, now = rig
+    display_ready(relay, now[0])
+    request = level_command()
+    if guard == 'no_ping': relay.ping_nonce = None
+    elif guard == 'stale_ping': relay.last_ping -= 4.1
+    elif guard == 'future_ping': relay.last_ping += 1.
+    elif guard == 'no_heartbeat': relay.fc_latest.clear()
+    elif guard == 'stale_heartbeat': now[0] += 2.1
+    elif guard == 'armed': relay.observe(decoded(heartbeat(armed=True)), now[0])
+    elif guard == 'wrong_fc':
+        relay.fc_latest.clear()
+        relay.observe(decoded(heartbeat(), system=2), now[0])
+    elif guard == 'wrong_target': request.target_system = 2
+    elif guard == 'wrong_component': request.target_component = 2
+    elif guard == 'confirmation': request.confirmation = 1
+    elif guard == 'gyro_param': request.param1 = 1.
+    elif guard == 'accel_param': request.param5 = 1.
+    elif guard == 'nan_param': request.param7 = float('nan')
+    elif guard == 'upload': relay.owner = (prepare.PAYLOAD_TYPE, NONCE)
+    elif guard == 'execution': relay.session = object()
+    elif guard == 'RTL': relay.rtl = SimpleNamespace(active=True)
+    elif guard == 'restart': relay.status._restart_candidate = {}
+    elif guard == 'dead_port': connection.portdead = True
+    elif guard == 'RF_failed': relay.radio_failed = True
+    relay.receive_radio(wire(request, system=249 if guard == 'wrong_sender' else 250), now[0])
+    assert not connection.data and relay.level is None
+
+
+@pytest.mark.parametrize('payload_type', [prepare.PAYLOAD_TYPE, rehearsal.PAYLOAD_TYPE, EXECUTION])
+def test_level_blocks_new_session_and_optional_display_requests(rig, payload_type):
+    relay, connection, radio, now = rig
+    display_ready(relay, now[0])
+    relay.receive_radio(wire(level_command()), now[0])
+    reply = exchange(relay, radio, dict(n=NONCE, q=0, o='begin'), payload_type)
+    assert reply['ok'] is False and reply['e'] == 'busy'
+    relay._request_display(now[0])
+    assert len(fc_commands(connection)) == 1
+    assert relay.owner is relay.session is None
+
+
+@pytest.mark.parametrize('failure', ['restart', 'nonce_changed', 'RTL', 'stale_heartbeat'])
+def test_level_invalidated_transaction_does_not_forward_late_completion(rig, failure):
+    relay, connection, radio, now = rig
+    display_ready(relay, now[0])
+    relay.receive_radio(wire(level_command()), now[0])
+    relay.observe(level_ack(), now[0]+.1)
+    relay.observe(cal_text('[cal] calibration started: 2 level'), now[0]+.2)
+    relay.output.pending.clear()
+    now[0] += .3
+    if failure == 'restart':
+        relay.status._restart_candidate = {}
+        relay.observe(decoded(heartbeat()), now[0])
+    elif failure == 'nonce_changed':
+        relay.receive_radio(wire(ping(456)), now[0])
+        relay.output.pending.clear()
+    elif failure == 'RTL':
+        relay.receive_radio(wire(command()), now[0])
+        assert [m.command for m in fc_commands(connection)] == [M.MAV_CMD_PREFLIGHT_CALIBRATION,
+            M.MAV_CMD_NAV_RETURN_TO_LAUNCH]
+    else:
+        now[0] += 3.
+    relay.observe(cal_text('[cal] calibration done: level'), now[0]+.1)
+    assert relay.level.status(now[0]+.1)['state'] == 'link_lost'
+    assert not relay.output.pending
+
+
+@pytest.mark.parametrize('failure', ['nonce_changed', 'stale_heartbeat', 'partial_write'])
+def test_unconfirmed_level_keeps_busy_until_existing_transaction_deadline(rig, failure):
+    from balloon_locator.station_rtl import LEVEL_TIMEOUT_SEC
+    relay, connection, radio, now = rig
+    display_ready(relay, now[0])
+    if failure == 'partial_write':
+        connection.write = lambda payload: 1  # It is unknown how much reached the FC.
+    relay.receive_radio(wire(level_command()), now[0])
+    first = relay.level
+    if failure == 'stale_heartbeat':
+        now[0] += 2.1
+        assert first.status(now[0])['terminal']
+    relay.receive_radio(wire(ping(456)), now[0])
+    relay.observe(decoded(heartbeat()), now[0])
+    relay.receive_radio(wire(level_command()), now[0])
+    assert relay.level is first
+    request = dict(n=NONCE, q=0, o='begin', b=100, h='0'*64)
+    assert exchange(relay, radio, request)['e'] == 'busy'
+    now[0] = first.started+LEVEL_TIMEOUT_SEC+.1
+    assert exchange(relay, radio, request)['ok']
+
+
 def test_raw_RTL_handover_stops_existing_execution_owner_and_does_not_land(rig, inputs):
     from test_field_session import SessionHarness
     relay, connection, radio, now = rig
@@ -420,6 +575,34 @@ def test_path_receipt_session_cannot_be_stolen_or_replayed(rig):
     now[0] += 4.1
     assert exchange(relay, radio, request)['e'] == 'session_expired'
     assert exchange(relay, radio, other)['ok']
+    assert not connection.data
+
+
+@pytest.mark.parametrize('delayed', ['begin', 'part'])
+def test_prepare_expiry_clears_memory_before_releasing_owner(rig, monkeypatch, delayed):
+    relay, connection, radio, now = rig
+    handle = prepare.Receiver.handle
+
+    def delayed_handle(receiver, request):
+        if request['o'] == delayed:
+            now[0] += .020  # Tick started before the receiver accepted the packet.
+        return handle(receiver, request)
+
+    monkeypatch.setattr(prepare.Receiver, 'handle', delayed_handle)
+    request = dict(n=NONCE, q=0, o='begin', b=1, h='0'*64)
+    assert exchange(relay, radio, request)['ok']
+    if delayed == 'part':
+        assert exchange(relay, radio, dict(n=NONCE, q=1, o='part', d='YQ=='))['ok']
+    receiver = relay.receiver
+    now[0] = receiver.last_request + prepare.LEASE_SECONDS - .010
+    relay.tick()
+    assert relay.receiver is receiver and receiver.cache
+    now[0] += .020
+    relay.tick()
+    assert receiver.release_reason == 'link_lost'
+    assert not receiver.data and not receiver.cache and receiver.expected_hash is None
+    assert relay.owner is relay.receiver is None
+    assert exchange(relay, radio, request)['e'] == 'session_expired'
     assert not connection.data
 
 
@@ -520,7 +703,8 @@ def test_display_budget_and_latest_only_are_bounded(rig):
     assert not connection.data
 
 
-def test_cli_two_real_PTY_ports_ping_HOME_RTL_ACK_and_exclusive_lock():
+@pytest.mark.parametrize('action', ['rtl', 'level'])
+def test_cli_two_real_PTY_ports_ping_HOME_RTL_ACK_and_exclusive_lock(action):
     import serial
     import tty
     fc_master, fc_slave = os.openpty()
@@ -557,11 +741,12 @@ def test_cli_two_real_PTY_ports_ping_HOME_RTL_ACK_and_exclusive_lock():
         assert request.command == M.MAV_CMD_REQUEST_MESSAGE and request.param1 == 24.
         assert all(getattr(request, 'param'+str(i)) == 0. for i in range(2, 8))
         assert ready['display_read_requests'] and ready['fc_request_attempts'] == 0
-        original = wire(command())
+        original = wire(command() if action == 'rtl' else level_command())
         os.write(rf_master, original)
         assert select.select([fc_master], [], [], 2.)[0]
         assert os.read(fc_master, 4096) == original
-        ack = wire(M.MAVLink_command_ack_message(M.MAV_CMD_NAV_RETURN_TO_LAUNCH,
+        command_id = M.MAV_CMD_NAV_RETURN_TO_LAUNCH if action == 'rtl' else M.MAV_CMD_PREFLIGHT_CALIBRATION
+        ack = wire(M.MAVLink_command_ack_message(command_id,
             M.MAV_RESULT_ACCEPTED, target_system=250, target_component=196), 1, 1)
         os.write(fc_master, ack)
         deadline = time.monotonic()+2.
@@ -570,6 +755,18 @@ def test_cli_two_real_PTY_ports_ping_HOME_RTL_ACK_and_exclusive_lock():
             if select.select([rf_master], [], [], .1)[0]:
                 received.extend(parser.parse_buffer(os.read(rf_master, 4096)) or [])
         assert any(m.get_type() == 'COMMAND_ACK' and m.target_system == 250 for m in received)
+        if action == 'level':
+            texts = [cal_text('[cal] calibration started: 2 level'),
+                     cal_text('[cal] calibration done: level')]
+            os.write(fc_master, b''.join(bytes(message.get_msgbuf()) for message in texts))
+            received = []
+            deadline = time.monotonic()+2.
+            while time.monotonic() < deadline and len(received) < 2:
+                if select.select([rf_master], [], [], .1)[0]:
+                    received.extend(message for message in
+                        (parser.parse_buffer(os.read(rf_master, 4096)) or [])
+                        if message.get_type() == 'STATUSTEXT')
+            assert [message.text for message in received] == [message.text for message in texts]
         process.terminate()
         process.communicate(timeout=3.)
         assert process.returncode == 0
