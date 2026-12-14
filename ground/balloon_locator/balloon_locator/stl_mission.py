@@ -1260,7 +1260,16 @@ def main(args=None):
                         # not a departure from the bounded, monotone path window.
                         tracking_error=(path_tracking_error if path_tracking_error is not None
                                         else float(np.linalg.norm(p-sample['position'])))
-                        if self.phase in ('takeoff','spline_tracking') and tracking_error>(5. if self.options.get('max_speed',1.5)>5. else 2.):self.begin_landing('tracking_error_exceeded')
+                        limit = 5. if self.options.get('max_speed', 1.5) > 5. else 2.
+                        if self.phase in ('takeoff','spline_tracking') and tracking_error > limit:
+                            # 이 주기부터 착륙 행을 쓰므로 판단에 쓴 거리는 전환 전에 한 번만 남긴다.
+                            event = dict(stamp=now, own_stamp=self.own['stamp'], action='tracking_error_exceeded',
+                                         metric='command_point', distance_m=tracking_error, limit_m=limit)
+                            if path_tracking_error is not None:
+                                event.update(metric='path_window', path_time_s=self.progress_time,
+                                             advance_capped=progress['advance_capped'])
+                            self.events.append(event)
+                            self.begin_landing('tracking_error_exceeded')
                         if self.plan.get('continuous_takeoff') and self.phase in ('takeoff','spline_tracking') and now-self.start>self.plan['duration_s']+60:
                             self.begin_landing('continuous_path_progress_timeout')
                         if self.phase in ('abort_braking','abort_landing'):sample=sample_braking_landing(self.landing,0.)

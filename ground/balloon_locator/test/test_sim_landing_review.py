@@ -513,6 +513,21 @@ def test_exit_reserve_applies_to_each_measured_pair(tmp_path, reserve, speed, fa
         assert '이격과 1초 이동거리 합 최대 0.245 m' in label
 
 
+@pytest.mark.parametrize('changes, expected', [
+    ({}, '진행 구간 거리 5.235 m · 한계 5.000 m · 진행량 상한 도달'),
+    ({'advance_capped': False}, '진행 구간 거리 5.235 m · 한계 5.000 m'),
+    ({'metric': 'command_point'}, '명령점 거리 5.235 m · 한계 5.000 m'),
+    ({'limit_m': True}, '거리 미확인'),
+    ({'distance_m': 5.}, '거리 미확인'),
+    ({'advance_capped': 'false'}, '거리 미확인'),
+])
+def test_landing_notes_preserve_trigger_distance_after_switch(changes, expected):
+    event = dict(action='tracking_error_exceeded', distance_m=5.23486, limit_m=5.,
+                 metric='path_window', advance_capped=True)
+    event.update(changes)
+    assert review._landing_notes([event]) == ['추종 오차 중단 · '+expected]
+
+
 def reference_mission(tmp_path, side=.297):
     mission = tmp_path/'mission'
     mission.mkdir()
@@ -1053,6 +1068,78 @@ def test_braking_speed_check_preserves_crossing_and_requires_evidence(tmp_path, 
     assert '모의 기준 통과' in summary and '감속 가정 15.000 m/s' in summary
     assert label in summary
     assert ok is (fault in ('', 'ulog', 'initial', 'matching', 'between', 'same_tick'))
+
+
+@pytest.mark.parametrize('fault', [
+    '', 'exact', 'roundoff', 'legacy', 'clock_swap', 'false_zero', 'rewritten_feedback', 'command_time',
+    'position', 'velocity', 'acceleration', 'clamped', 'missing',
+])
+def test_gate_checks_command_and_delayed_feedback_against_progress_clock(tmp_path, fault):
+    from jol_perception.observation_path import sample_plan
+
+    tmp_path, truth = reference_mission(tmp_path)
+    write_mission(tmp_path, 'curve')
+    path = tmp_path/'plan.json'
+    plan = json.loads(path.read_text())
+    plan.update(target_is_pass_through_gate=True, reference_clock_policy='measured_EKF_path_progress')
+    path.write_text(json.dumps(plan))
+    path = tmp_path/'telemetry.jsonl'
+    rows = list(map(json.loads, path.read_text().splitlines()))
+    # 측정은 10.0, 10.1초로 고정하고 지령은 최대 40ms 뒤에 보낸다.
+    delay = 0. if fault in ('exact', 'roundoff') else .04
+    for i, row in enumerate(rows[:2]):
+        measured = .9+.15*i
+        command = measured+1.5*delay
+        row.update(phase='spline_tracking', stamp=row['own_stamp']+delay,
+                   reference_time_s=command, trajectory_time_s=measured)
+        sample = sample_plan(plan, command)
+        for key in ('position', 'velocity', 'acceleration'):
+            row['desired_'+key] = sample[key]
+        ref = sample_plan(plan, measured)['position']
+        row.update(desired_position_at_feedback_stamp=ref, tracking_error_m=math.dist(row['position'], ref))
+    row = rows[1]
+    if fault == 'roundoff': row['stamp'] = math.nextafter(row['stamp'], 0.)
+    if fault == 'legacy':
+        for entry in rows:
+            if entry.get('phase') != 'autopilot_landing':
+                del entry['own_pose_source']
+        rows[0]['trajectory_time_s'] = rows[0]['reference_time_s']
+    if fault in ('legacy', 'clock_swap', 'rewritten_feedback'):
+        row['trajectory_time_s'] = row['reference_time_s']
+    if fault in ('false_zero', 'rewritten_feedback'):
+        ref = row['position'] if fault == 'false_zero' else row['desired_position']
+        row.update(desired_position_at_feedback_stamp=ref, tracking_error_m=math.dist(row['position'], ref))
+    if fault == 'command_time': row['reference_time_s'] += .02
+    if fault in ('position', 'velocity', 'acceleration'): row['desired_'+fault][1] += .5
+    if fault == 'clamped': row['trajectory_time_s'] = plan['duration_s']+1.
+    if fault == 'missing': del row['reference_time_s']
+    path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+    if fault in ('', 'exact', 'roundoff', 'legacy'):
+        summary, complete = review.review_mission(tmp_path, truth=truth)
+        assert complete
+        if fault == 'legacy':
+            assert '관제 주기 지령' not in summary
+        else:
+            # 모의 교차 시각은 10.05초다. 지연된 명령은 10.04~10.14초를 보간한다.
+            fraction = .1 if delay else .5
+            a, b = (r['desired_velocity'][0] for r in rows[:2])
+            speed = a + fraction*(b-a)
+            assert f'관제 주기 지령 {speed:.3f} m/s' in summary
+            assert f'모의−관제 {-speed:+.3f} m/s' in summary
+    else:
+        with pytest.raises(ValueError, match='검사면 경로'):
+            review.review_mission(tmp_path)
+
+
+@pytest.mark.parametrize('shift_ns, gap_ns, expected', [
+    (0, 100_000_001, 3.), (50_000_000, 100_000_000, 2.5),
+    (50_000_000, 100_000_001, None), (-1, 100_000_000, None),
+    (100_000_001, 100_000_000, None), (100_000_000, 100_000_000, 4.),
+])
+def test_command_speed_uses_bracketing_control_ticks(shift_ns, gap_ns, expected):
+    ticks = [10_000_000_000, 10_000_000_000+gap_ns]
+    velocities = [[0., 0., 3.], [0., 4., 0.]]
+    assert review._command_speed((ticks, velocities), 10.+shift_ns/1e9) == expected
 
 
 @pytest.mark.parametrize('defect', ['', 'reset', 'invalid', 'nonfinite', 'missing'])

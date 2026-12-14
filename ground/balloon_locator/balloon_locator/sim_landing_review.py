@@ -971,6 +971,51 @@ def _xyz(value):
     return isinstance(value, list) and len(value) == 3 and all(map(_finite, value))
 
 
+def _check_crossing_clock(plan, samples, decision_stamp):
+    """검사면 부근의 명령과 측정 시점 기준점을 각각 같은 경로에서 복원한다."""
+    if plan.get('reference_clock_policy') != 'measured_EKF_path_progress' or 'segments' not in plan:
+        return
+    from jol_perception.observation_path import sample_plan
+
+    duration = plan.get('duration_s')
+    stamps, clocks, velocities = [], [], []
+    for row in samples:
+        if row['stamp'] > decision_stamp:
+            break
+        if row.get('phase') != 'spline_tracking':
+            # 이륙과 자동 착륙의 기록은 추종 명령의 보간 구간에 넣지 않는다.
+            stamps.clear()
+            clocks.clear()
+            velocities.clear()
+            continue
+        command, feedback = row.get('reference_time_s'), row.get('trajectory_time_s')
+        if (not _finite(duration) or not _finite(command) or not _finite(feedback)
+                or not 0 <= feedback <= command <= duration or clocks and command < clocks[-1]):
+            raise ValueError('검사면 경로 시각 누락·역행 또는 범위 오류')
+        stamps.append(round(row['stamp']*1e9))
+        clocks.append(command)
+        # 창 앞쪽에 필요한 지령이 없으면 외삽하지 않는다.
+        own = round(row['own_stamp']*1e9)
+        if own >= stamps[0]:
+            i = bisect_left(stamps, own)
+            expected = clocks[i]
+            if stamps[i] != own:
+                fraction = (own-stamps[i-1])/(stamps[i]-stamps[i-1])
+                expected = clocks[i-1]+fraction*(clocks[i]-clocks[i-1])
+            if abs(expected-feedback) > 1e-9:
+                raise ValueError('검사면 경로 시각과 측정 시각 보간 불일치')
+        sample = sample_plan(plan, command)
+        for key in ('position', 'velocity', 'acceleration'):
+            value = row.get('desired_'+key)
+            if not _xyz(value) or math.dist(value, sample[key]) > 1e-6:
+                raise ValueError('검사면 경로와 관제 명령 불일치')
+        reference = sample if command == feedback else sample_plan(plan, feedback)
+        if math.dist(row['desired_position_at_feedback_stamp'], reference['position']) > 1e-6:
+            raise ValueError('검사면 경로와 측정 시점 기준 위치 불일치')
+        velocities.append(row['desired_velocity'])
+    return stamps, velocities
+
+
 def _planned_crossing_speed(plan):
     """경로 시계 기준의 계획 교차점을 곡선에서 복원한다."""
     from jol_perception.observation_path import sample_plan
@@ -1198,17 +1243,29 @@ def _reference_position(world, truth, takeoff, until=None):
 
 def _vector_at(vector, times, stamp, *, until=None):
     """같은 실행의 인접 표본만 보간하고 사건 뒤의 표본은 쓰지 않는다."""
-    t = _ros_time_us(stamp)
+    return _interpolate_vector(vector, times, _ros_time_us(stamp), max_gap=2*MAX_SKEW_US,
+                               until=None if until is None else _ros_time_us(until))
+
+
+def _interpolate_vector(vector, times, t, *, max_gap, until=None):
+    """시간과 간격은 모두 호출부의 정수 단위로 비교한다."""
     i = bisect_left(times, t)
-    if i == len(times) or (until is not None and int(times[i]) > _ros_time_us(until)):
+    if i == len(times) or (until is not None and int(times[i]) > until):
         return None
     point = vector(i)
     if times[i] != t:
-        if not i or int(times[i])-int(times[i-1]) > 2*MAX_SKEW_US:
+        if not i or int(times[i])-int(times[i-1]) > max_gap:
             return None
         fraction = (t-int(times[i-1]))/(int(times[i])-int(times[i-1]))
         point = [a+fraction*(b-a) for a,b in zip(vector(i-1),point)]
     return point if _xyz(point) else None
+
+
+def _command_speed(window, stamp):
+    """관제 주기 시작 시각 기준이다. 실제 MAVROS 전송 시각은 별도 계측한다."""
+    ticks, velocities = window
+    point = _interpolate_vector(velocities.__getitem__, ticks, round(stamp*1e9), max_gap=100_000_000)
+    return math.hypot(*point) if point is not None else None
 
 
 def _transition_lateral_change(position, times, axis, front, fw):
@@ -1534,7 +1591,7 @@ def _in_fixed_wing(stamp, fw, back):
 
 
 def _review_reference(world, truth, cycle, plan, gate, takeoff, arrival, exit_samples, heights, request,
-                      planned_speed=None):
+                      planned_speed=None, command_window=None):
     """같은 실행의 기체 모드·위치와 대조한다. 관제 판정 자체는 유지한다."""
     parts = []
     valid = True
@@ -1577,6 +1634,11 @@ def _review_reference(world, truth, cycle, plan, gate, takeoff, arrival, exit_sa
         parts.append('모의 3축 속력 미확인' if hit['speed_m_s'] is None else f"모의 3축 속력 {hit['speed_m_s']:.3f} m/s")
         if planned_speed is not None and hit['speed_m_s'] is not None:
             parts.append(f"모의−계획 {hit['speed_m_s']-planned_speed:+.3f} m/s")
+        if command_window is not None:
+            speed = _command_speed(command_window, hit['stamp'])
+            parts.append('관제 주기 지령 미확인' if speed is None else f'관제 주기 지령 {speed:.3f} m/s')
+            if speed is not None and hit['speed_m_s'] is not None:
+                parts.append(f"모의−관제 {hit['speed_m_s']-speed:+.3f} m/s")
         if hit['passed'] != (gate['outcome']=='passed'):
             parts.append('EKF와 모의 기준 판정 불일치')
             valid = False
@@ -1632,12 +1694,23 @@ def _px4_interval(times, start_ns, end_ns):
 
 
 def _landing_notes(events):
-    """위치 기록 검사가 먼저 중단돼도 비상착륙 당시 관측은 남긴다."""
+    """위치 기록 검사가 먼저 중단돼도 중단·착륙 당시의 관측은 남긴다."""
     notes = []
     for event in events:
         action = event.get('action')
         if action == 'abort' and event.get('success') is False:
             notes.append('중단 요청 거절')
+        if action == 'tracking_error_exceeded':
+            distance, limit = event.get('distance_m'), event.get('limit_m')
+            metric, capped = event.get('metric'), event.get('advance_capped')
+            detail = '거리 미확인'
+            if (_finite(distance) and _finite(limit) and distance > limit > 0
+                    and (metric == 'command_point' or metric == 'path_window' and type(capped) is bool)):
+                name = '진행 구간' if metric == 'path_window' else '명령점'
+                detail = f'{name} 거리 {distance:.3f} m · 한계 {limit:.3f} m'
+                if metric == 'path_window' and capped:
+                    detail += ' · 진행량 상한 도달'
+            notes.append('추종 오차 중단 · '+detail)
         if action != 'emergency_local_landing':
             continue
         if event.get('return_response_pending') is True:
@@ -1928,6 +2001,10 @@ def review_mission(path, *, truth=None, airborne_cycle=None, px4_times=None):
                 or any(not _finite(t) or not _in_ros_interval(t, gate['stamp'], previous['stamp']) for t in arrival)):
             raise ValueError('출구 도달 기록 불일치')
         decision_stamp = _check_crossing(plan['gate'],gate,crossing_samples)
+        command_window = None
+        # 구형 임무는 두 시간 열 모두 명령 시각을 기록했다. 값의 일치만으로는 구분할 수 없다.
+        if outbound_has_source or 'exit_motion_reserve_s' in plan:
+            command_window = _check_crossing_clock(plan, crossing_samples, decision_stamp)
         if 'stamp' in decisions[0]:  # 이전 형식은 교차 시각만 기록했다.
             logged = decisions[0]['stamp']
             if not _finite(logged) or _ros_elapsed(logged, decision_stamp) != 0:
@@ -1974,7 +2051,8 @@ def review_mission(path, *, truth=None, airborne_cycle=None, px4_times=None):
             parts.append(braking)
         reference, verified = _review_reference(path.resolve().parent/'balloon.world', truth, airborne_cycle,
                                                  plan, gate, start[0], arrival[0] if arrival else None,
-                                                 exit_samples, heights, request, planned_speed=planned)
+                                                 exit_samples, heights, request, planned_speed=planned,
+                                                 command_window=command_window)
         parts.extend(reference)
         passed = passed and verified and speed_ok and reply_ok
     else:

@@ -1379,8 +1379,8 @@ def test_native_exit_clock_advances_only_with_observed_progress_and_time(stage,m
     assert state.commands[-1]['time_s']-before == pytest.approx(expected,abs=.002)
 
 
-@pytest.mark.parametrize('cross_track_offset', [0., 6.])
-def test_native_progress_guard_excludes_guidance_lead_but_rejects_path_departure(cross_track_offset):
+@pytest.mark.parametrize('cross_track_offset,lag', [(0., .1), (6., .1), (0., 1.)])
+def test_native_progress_guard_excludes_guidance_lead_but_rejects_path_departure(cross_track_offset, lag):
     state = native_progress_state()
     lead = state.reference_flight['path_lookahead_s']
     times = np.linspace(state.plan['segments'][0]['duration_s']+1., state.plan['duration_s']-lead, 100)
@@ -1393,8 +1393,8 @@ def test_native_progress_guard_excludes_guidance_lead_but_rejects_path_departure
     position = np.array(actual['position']);position[1]+=cross_track_offset
     state.clock = state.start+time
     state.own.update(stamp=state.clock,position=position,velocity=actual['velocity'])
-    state.progress_time = time-.1
-    state.reference_history.append((state.clock-.05,time-.1+lead))
+    state.progress_time = time-lag
+    state.reference_history.append((state.clock-.05,state.progress_time+lead))
     state.transfer_start = state.start+state.plan['segments'][0]['duration_s']
     state.checkpoint = {'outcome':'passed'}
     state.fw_observed = True
@@ -1417,12 +1417,20 @@ def test_native_progress_guard_excludes_guidance_lead_but_rejects_path_departure
     assert packets[-1]['position_world'] == position.tolist()
     assert packets[-1]['arrival_error_m'] == pytest.approx(np.linalg.norm(position-state.plan['goal']))
     assert packets[-1]['target_surface_distance_m'] == pytest.approx(np.linalg.norm(position-state.locked['position']))
-    if cross_track_offset:
+    trips = [e for e in state.events if e.get('action') == 'tracking_error_exceeded']
+    if cross_track_offset or lag == 1.:
         assert state.phase=='autopilot_landing'
         assert state.landing_reasons==['tracking_error_exceeded']
         assert not state.commands
         assert 'path_cross_track_error_m' not in packets[-1]
+        trip, = trips
+        assert trip['stamp'] == state.clock and trip['own_stamp'] == state.own['stamp']
+        assert trip['metric'] == 'path_window'
+        assert trip['distance_m'] > trip['limit_m'] == 5.
+        assert trip['advance_capped'] is (lag == 1.)
+        assert trip['path_time_s'] == state.progress_time
     else:
+        assert not trips
         assert state.phase=='spline_tracking' and not state.landing_reasons
         assert state.commands
         assert state.samples[-1]['path_cross_track_error_m']<.01
