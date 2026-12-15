@@ -1063,6 +1063,24 @@ def test_reference_crossing_includes_both_window_edges(tmp_path, start, shift_ns
         assert hit is None
 
 
+@pytest.mark.parametrize('lag_us, expected_us', [
+    ([0, 0], 10_050_000), ([4_000, 0], 10_048_000), ([4_001, 0], None),
+    ([12_000, 12_000], 10_038_000), ([12_001, 12_001], None),
+    ([0, -1], None), ([0, 10_060_000], None),
+])
+def test_crossing_uses_measurement_time_and_rejects_bad_support(tmp_path, lag_us, expected_us):
+    mission, _ = reference_mission(tmp_path)
+    gate = json.loads((mission/'plan.json').read_text())['gate']
+    points = [(-.1, 0., 2.), (.1, 0., 2.)]
+    ticks = [10_040_000, 10_060_000]
+    truth = dict(timestamp=ticks, timestamp_sample=[t-lag for t, lag in zip(ticks, lag_us)])
+    hit = review._reference_crossing(points.__getitem__, truth, gate, 10., 10.05)
+    if expected_us is None:
+        assert hit is None
+    else:
+        assert hit['passed'] and hit['stamp'] == expected_us/1e6
+
+
 @pytest.mark.parametrize('middle,valid', [
     ([(0., 0.), (0., 0.), (-.1, 0.)],False),
     ([(0., 1.85), (-.1, -.25)],False),
@@ -1197,9 +1215,36 @@ def test_gate_checks_command_and_delayed_feedback_against_progress_clock(tmp_pat
             speed = a + fraction*(b-a)
             assert f'관제 주기 지령 {speed:.3f} m/s' in summary
             assert f'모의−관제 {-speed:+.3f} m/s' in summary
+            if not fault:
+                truth['timestamp_sample'] = [t-10_000 for t in truth['timestamp']]
+                corrected, ok = review.review_mission(tmp_path, truth=truth)
+                assert ok and '모의 교차 0.040초' in corrected
+                assert f'관제 주기 지령 {a:.3f} m/s' in corrected
     else:
         with pytest.raises(ValueError, match='검사면 경로'):
             review.review_mission(tmp_path)
+
+
+@pytest.mark.parametrize('second_feedback, valid', [(.90, True), (.89, False), (.91, False)])
+def test_repeated_measurement_before_first_command_keeps_same_progress(tmp_path, second_feedback, valid):
+    from jol_perception.observation_path import sample_plan
+
+    mission, _ = reference_mission(tmp_path)
+    write_mission(mission, 'curve')
+    plan = json.loads((mission/'plan.json').read_text())
+    plan['reference_clock_policy'] = 'measured_EKF_path_progress'
+    def tick(stamp, clock, feedback):
+        command = sample_plan(plan, clock)
+        return dict(phase='spline_tracking', stamp=stamp, own_stamp=10., reference_time_s=clock,
+                    trajectory_time_s=feedback, desired_position=command['position'],
+                    desired_velocity=command['velocity'], desired_acceleration=command['acceleration'],
+                    desired_position_at_feedback_stamp=sample_plan(plan, feedback)['position'])
+    rows = [tick(10.04, .96, .9), tick(10.045, .9675, second_feedback)]
+    if valid:
+        assert review._check_crossing_clock(plan, rows, 10.045)
+    else:
+        with pytest.raises(ValueError, match='검사면 경로 시각'):
+            review._check_crossing_clock(plan, rows, 10.045)
 
 
 @pytest.mark.parametrize('shift_ns, gap_ns, expected', [
@@ -1209,8 +1254,37 @@ def test_gate_checks_command_and_delayed_feedback_against_progress_clock(tmp_pat
 ])
 def test_command_speed_uses_bracketing_control_ticks(shift_ns, gap_ns, expected):
     ticks = [10_000_000_000, 10_000_000_000+gap_ns]
-    velocities = [[0., 0., 3.], [0., 4., 0.]]
-    assert review._command_speed((ticks, velocities), 10.+shift_ns/1e9) == expected
+    commands = [dict(desired_velocity=v) for v in ([0., 0., 3.], [0., 4., 0.])]
+    assert review._command_speed((ticks, commands), 10.+shift_ns/1e9) == expected
+
+
+@pytest.mark.parametrize('fault', [
+    '', 'gap', 'late', 'missing', 'measurement_gap', 'after_back',
+    'command_before_fw', 'command_after_fw', 'sample_before_fw', 'publication_after_fw',
+])
+def test_gate_motion_compares_displacements_over_same_interval(fault):
+    offsets = [-125, -50, 50, 125] if fault.startswith('command') else [-125, -100, 0, 100, 125]
+    ticks = [10_000_000_000+dt*1_000_000 for dt in offsets]
+    commands = [dict(desired_velocity=[1., 0., 0.], desired_position=[.003*dt,.004*dt,2.])
+                for dt in offsets]
+    # 속력을 지령값에서 복사하면 1, 양 끝의 변위를 비교하면 5m/s다.
+    if fault == 'gap': ticks[2] += 1
+    if fault == 'late': ticks, commands = ticks[2:], commands[2:]
+    samples = list(range(9_890_000, 10_110_001, 20_000))
+    truth = dict(timestamp=[t+10_000 for t in samples], timestamp_sample=samples)
+    if fault == 'missing':
+        for values in truth.values(): values.pop()
+    if fault == 'measurement_gap': samples[6] += 4_001
+    def position(i):
+        return [0., 0., 8.*(samples[i]/1e6-10.)]
+    start = {'command_before_fw':9.88, 'sample_before_fw':9.9}.get(fault, 9.8)
+    end = {'after_back':10.1, 'command_after_fw':10.125, 'publication_after_fw':10.12}.get(fault, 10.2)
+    actual = review._crossing_motion(position, truth, (ticks, commands), 10., start, end)
+    if fault:
+        assert actual is None
+    else:
+        assert actual == pytest.approx((5., 8.))
+        assert review._command_speed((ticks, commands), 10.) == 1.
 
 
 @pytest.mark.parametrize('gap_ns, fault, available', [

@@ -997,7 +997,8 @@ def _check_crossing_clock(plan, samples, decision_stamp):
     from jol_perception.observation_path import sample_plan
 
     duration = plan.get('duration_s')
-    stamps, clocks, velocities = [], [], []
+    stamps, clocks, commands = [], [], []
+    feedback_at = {}
 
     def append_command(row):
         command, feedback = row.get('reference_time_s'), row.get('trajectory_time_s')
@@ -1008,6 +1009,8 @@ def _check_crossing_clock(plan, samples, decision_stamp):
         clocks.append(command)
         # 창 앞쪽에 필요한 지령이 없으면 외삽하지 않는다.
         own = round(row['own_stamp']*1e9)
+        if abs(feedback_at.setdefault(own, feedback)-feedback) > 1e-9:
+            raise ValueError('검사면 경로 시각이 같은 측정에서 변경됨')
         if own >= stamps[0]:
             i = bisect_left(stamps, own)
             expected = clocks[i]
@@ -1024,7 +1027,7 @@ def _check_crossing_clock(plan, samples, decision_stamp):
         reference = sample if command == feedback else sample_plan(plan, feedback)
         if math.dist(row['desired_position_at_feedback_stamp'], reference['position']) > 1e-6:
             raise ValueError('검사면 경로와 측정 시점 기준 위치 불일치')
-        velocities.append(row['desired_velocity'])
+        commands.append(row)
 
     for row in samples:
         tracking = row.get('phase') == 'spline_tracking'
@@ -1042,8 +1045,9 @@ def _check_crossing_clock(plan, samples, decision_stamp):
         else:
             stamps.clear()
             clocks.clear()
-            velocities.clear()
-    return stamps[:len(velocities)], velocities
+            commands.clear()
+            feedback_at.clear()
+    return stamps[:len(commands)], commands
 
 
 def _planned_crossing_speed(plan):
@@ -1293,8 +1297,9 @@ def _interpolate_vector(vector, times, t, *, max_gap, until=None):
 
 def _command_speed(window, stamp):
     """관제 주기 시작 시각 기준이다. 실제 MAVROS 전송 시각은 별도 계측한다."""
-    ticks, velocities = window
-    point = _interpolate_vector(velocities.__getitem__, ticks, round(stamp*1e9), max_gap=COMMAND_MAX_GAP_NS)
+    ticks, commands = window
+    point = _interpolate_vector(lambda i: commands[i]['desired_velocity'], ticks, round(stamp*1e9),
+                                max_gap=COMMAND_MAX_GAP_NS)
     return math.hypot(*point) if point is not None else None
 
 
@@ -1321,13 +1326,21 @@ def _velocity_available(truth, window, *, exact_start=False):
             and all(len(set(truth.get(k, ())[resets])) == 1 for k in ('vxy_reset_counter','vz_reset_counter')))
 
 
-def _reference_window(truth, start, end):
-    """보간에 필요한 시작 인덱스와 측정 시각(µs)을 반환한다. 기본 SITL은 발행 시각을 쓴다."""
+def _reference_times(truth):
+    """기본 SITL처럼 원측정 시각이 없거나 모두 0일 때만 발행 시각을 쓴다."""
     published = truth.get('timestamp', ())
     raw = truth.get('timestamp_sample')
     if raw is not None and len(raw) != len(published):
         return None
-    times = raw if raw is not None and any(raw) else published
+    return raw if raw is not None and any(raw) else published
+
+
+def _reference_window(truth, start, end):
+    """보간에 필요한 시작 인덱스와 측정 시각(µs)을 반환한다."""
+    published = truth.get('timestamp', ())
+    times = _reference_times(truth)
+    if times is None:
+        return None
     left = max(0, bisect_right(published, start)-1)
     right = bisect_left(published, end)
     # 끝 시각에 발행된 표본이 더 일찍 측정됐다면 다음 측정까지 필요하다.
@@ -1374,15 +1387,24 @@ def _front_transition_speeds(truth, front, fw):
 def _reference_crossing(position, truth, gate, takeoff, stamp):
     from jol_perception.static_flight_core import checkpoint_crossing
 
-    times = truth['timestamp']
-    # 관제와 같은 ±300ms 닫힌 구간에서만 대조한다.
-    first = bisect_left(times, _ros_time_us(max(takeoff, stamp-.3)))
-    end = bisect_right(times, _ros_time_us(stamp+.3))
+    published = truth['timestamp']
+    times = _reference_times(truth)
+    if times is None:
+        return None
+    # 측정과 발행이 모두 관제 교차 전후 300ms 안에 있는 표본만 쓴다.
+    start = _ros_time_us(max(takeoff, stamp-.3))
+    first = bisect_left(published, start)
+    end = bisect_right(published, _ros_time_us(stamp+.3))
     previous = before = None
     for i in range(first, end):
+        if times is not published and (times[i] <= 0 or not 0 <= int(published[i])-int(times[i]) <= MAX_SKEW_US):
+            return None
+        if previous is None and times[i] < start:
+            continue
         point = position(i)
         if previous is not None:
-            if times[i]-times[i-1] > 2*MAX_SKEW_US:
+            if (not 0 < int(times[i])-int(times[i-1]) <= 2*MAX_SKEW_US
+                    or not 0 < int(published[i])-int(published[i-1]) <= 2*MAX_SKEW_US):
                 return None
             observed = None
             if i-before == 2:
@@ -1660,6 +1682,31 @@ def _in_fixed_wing(stamp, fw, back):
     return _ros_elapsed(stamp, fw) >= 0 and _ros_elapsed(stamp, back) < 0
 
 
+def _crossing_motion(position, truth, window, stamp, fw, back):
+    """교차 전후 100ms의 위치 지령과 모의 위치에서 각각 3축 변위 크기/시간을 구한다."""
+    center = round(stamp*1e9)
+    begin, stop = center-100_000_000, center+100_000_000
+    ticks, commands = window
+    left, right = bisect_right(ticks, begin)-1, bisect_left(ticks, stop)
+    # 양 끝을 보간할 때 쓰는 지령과 위치 표본도 고정익 구간 안에 있어야 한다.
+    if (left < 0 or right >= len(ticks)
+            or ticks[left] < round(fw*1e9) or ticks[right] >= round(back*1e9)
+            or any(b-a > COMMAND_MAX_GAP_NS for a,b in pairwise(ticks[left:right+1]))):
+        return None
+    support = _reference_window(truth, begin/1000, stop/1000)
+    if support is None:
+        return None
+    first, times = support
+    if times[0] < _ros_time_us(fw) or truth['timestamp'][first+len(times)-1] >= _ros_time_us(back):
+        return None
+    desired = [_interpolate_vector(lambda i: commands[i]['desired_position'], ticks, t,
+                                   max_gap=COMMAND_MAX_GAP_NS) for t in (begin, stop)]
+    observed = [_vector_at(lambda i: position(first+i), times, t/1e9) for t in (begin, stop)]
+    if None in desired or None in observed:
+        return None
+    return math.dist(*desired)/.2, math.dist(*observed)/.2
+
+
 def _early_return_rise(world, truth, takeoff, request):
     """검사면 판정 전 귀환 요청부터 6초 동안의 모의 상승폭과 최고점까지 걸린 시간."""
     start = _ros_time_us(request)
@@ -1739,6 +1786,11 @@ def _review_reference(world, truth, cycle, plan, gate, takeoff, arrival, exit_sa
             parts.append('관제 주기 지령 미확인' if speed is None else f'관제 주기 지령 {speed:.3f} m/s')
             if speed is not None and hit['speed_m_s'] is not None:
                 parts.append(f"모의−관제 {hit['speed_m_s']-speed:+.3f} m/s")
+            if cycle is not None and valid:
+                motion = _crossing_motion(position, truth, command_window, hit['stamp'], fw, back)
+                comparison = ('대조 보류' if motion is None else
+                              f'위치 지령 {motion[0]:.3f} m/s · 모의 위치 {motion[1]:.3f} m/s')
+                parts.append('교차 전후 각 100ms 변위/시간 · ' + comparison)
         if hit['passed'] != (gate['outcome']=='passed'):
             parts.append('EKF와 모의 기준 판정 불일치')
             valid = False
